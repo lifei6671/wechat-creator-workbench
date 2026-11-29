@@ -31,6 +31,28 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   await rpc("/sql", [["UPDATE sync_identity SET claimed=1,seed_status='ready'"], ["INSERT INTO sync_devices(id,name,token_hash,created_at,revoked_at) VALUES('gc-device','GC device',?,0,NULL)", "a".repeat(64)]]);
   const [[state]] = await rpc("/sql", [["SELECT * FROM sync_watermarks"]]);
   const client = { instanceId: state.instance_id, epoch: state.epoch, deviceId: "gc-device", tokenHash: "a".repeat(64) };
+  // Match the production incident size, then double it. Budget the actual D1
+  // rows_read of the complete handler, including unchanged repeated feeds.
+  for (const size of [754, 1508]) {
+    await rpc("/sql", [[`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?)
+      INSERT INTO image_gc_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)
+      SELECT printf('cost-%04d',x),'private','cost',printf('key-%04d',x),'legacy',printf('%064d',x),printf('%064d',x),1,0,'live',0,? FROM n`, size, state.epoch],
+      ["INSERT INTO image_gc_private_heads SELECT source_sha256,id FROM image_gc_copies WHERE scope='cost'"]]);
+    const [indexes] = await rpc("/sql", [["PRAGMA index_list('image_gc_private_heads')"]]);
+    assert.equal(indexes.length, 1, "Budget the existing primary-key schema without an extra index");
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const { feed, queries } = await rpc("/feed-cost", { client, timestamp: Date.now() });
+      assert.equal(feed.copies.length, size);
+      assert.ok(feed.copies.every(copy => copy.current && copy.state === "live"));
+      assert.deepEqual(feed.candidates, []);
+      const copyQuery = queries.find(query => query.sql.startsWith("SELECT c.*,p.public_url"));
+      assert.ok(copyQuery.rowsRead <= size * 3, JSON.stringify(copyQuery));
+      const total = queries.reduce((sum, query) => sum + query.rowsRead, 0);
+      assert.ok(total <= size * 10 + 1000, `GC feed read ${total} rows for ${size} copies`);
+      t.diagnostic(`GC feed ${size} copies, repeat ${repeat}: ${total} total rows read, ${copyQuery.rowsRead} copy rows read`);
+    }
+    await rpc("/sql", [["DELETE FROM image_gc_private_heads"], ["DELETE FROM image_gc_copies WHERE scope='cost'"]]);
+  }
   const bytes = Buffer.from("R2 owned immutable render"), hash = createHash("sha256").update(bytes).digest("hex");
   const now = Date.now(), old = now - 40 * 86400000;
   const entity = (type, id, payload) => ["INSERT INTO sync_entities VALUES(?,?,1,?,NULL,?)", type, id, JSON.stringify(payload), old];
@@ -54,6 +76,9 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   const restored = await rpc("/restore", { client, hash });
   assert.notEqual(restored.key, copy.key);
   await rpc("/expire", { client, jobId: job.id, timestamp: now + IMAGE_GC_WAIT_MS + IMAGE_GC_RECOVERY_MS });
+  const generations = await rpc("/feed", { client, timestamp: now });
+  assert.equal(generations.copies.find(item => item.id === copy.copyId).current, false);
+  assert.equal(generations.copies.find(item => item.id === restored.copyId).current, true);
   assert.equal((await rpc("/location", { client, hash })).id, restored.copyId);
   const encoded=Buffer.from("actual public encoding differs from raw");const encodedHash=createHash("sha256").update(encoded).digest("hex");
   const input={client,sha256:hash,contentSha256:encodedHash,bytes:encoded.length,scope:"b".repeat(64),prefix:"test/profile",format:"webp"};

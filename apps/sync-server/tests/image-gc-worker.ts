@@ -21,6 +21,15 @@ export default {
         return Response.json(await putManagedPrivate(db, store, client, request.headers.get("X-Test-Hash")!, Number(request.headers.get("Content-Length")), request.body!));
       }
       const input = await request.json() as { client: Client; hash: string; jobId: string; copyId: string; roundId: string; timestamp: number };
+      if (action === "/feed-cost") {
+        const queries: { sql: string; rowsRead: number }[] = [];
+        const measured = { async batch(statements: Statement[]) {
+          const results = await env.DB.batch(statements.map(([sql, ...values]) => env.DB.prepare(sql).bind(...values))) as { results: object[]; meta: { rows_read: number } }[];
+          results.forEach((result, index) => queries.push({ sql: statements[index][0], rowsRead: result.meta.rows_read }));
+          return results.map(result => result.results);
+        } };
+        return Response.json({ feed: await gcFeed(measured, input.client, input.timestamp), queries });
+      }
       if (action === "/public-reserve") return Response.json(await reservePublic(db,input.client,input as unknown as Record<string,unknown>));
       if (action === "/public-commit") return Response.json(await commitPublic(db,input.client,input as unknown as Record<string,unknown>));
       if (action === "/public-backup") {

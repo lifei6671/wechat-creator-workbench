@@ -12,9 +12,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Feed {
+pub(super) struct Feed {
     capability: u32,
     round_id: String,
     revision: i64,
@@ -42,18 +42,19 @@ fn valid_hash(hash: &str) -> bool {
 
 // The durable barrier is installed before the complete scan and checkpoint. Later writes
 // stay local until the ordinary push fence admits their references or restoration succeeds.
+#[cfg(test)]
 pub(super) async fn maintain(
     db: &Workspace,
     assets: &Assets,
     sync: &super::SyncConnection,
 ) -> Result<()> {
-    maintain_mode(db, assets, sync, true).await
+    maintain_mode(db, assets, sync, true).await.map(|_| ())
 }
 pub(super) async fn refresh(
     db: &Workspace,
     assets: &Assets,
     sync: &super::SyncConnection,
-) -> Result<()> {
+) -> Result<Option<Feed>> {
     maintain_mode(db, assets, sync, false).await
 }
 async fn maintain_mode(
@@ -61,21 +62,45 @@ async fn maintain_mode(
     _assets: &Assets,
     sync: &super::SyncConnection,
     ack: bool,
-) -> Result<()> {
+) -> Result<Option<Feed>> {
     let remote = Remote::open(db, sync).await?;
     if remote.image_gc != 1 {
-        return Ok(());
+        return Ok(None);
     }
     if !progress(db)?.0 && sync.meta(&remote.base).await?.seed_status != "ready" {
-        return Ok(());
+        return Ok(None);
     }
-    refresh_remote(db, &remote, ack).await
+    let feed = read_feed(db, &remote).await?;
+    if ack {
+        acknowledge(db, &remote, &feed).await?;
+    }
+    Ok(Some(feed))
 }
 
 pub(super) async fn refresh_remote(db: &Workspace, remote: &Remote<'_>, ack: bool) -> Result<()> {
     if remote.image_gc != 1 {
         return Ok(());
     }
+    let feed = read_feed(db, remote).await?;
+    if ack {
+        acknowledge(db, remote, &feed).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn maintain_fetched(
+    db: &Workspace,
+    sync: &super::SyncConnection,
+    feed: Option<Feed>,
+) -> Result<()> {
+    if let Some(feed) = feed {
+        let remote = Remote::open(db, sync).await?;
+        acknowledge(db, &remote, &feed).await?;
+    }
+    Ok(())
+}
+
+async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
     let feed: Feed = super::response(remote.request(Method::GET, "v1/sync/image-gc")?).await?;
     if feed.capability != 1
         || feed.revision < 0
@@ -84,7 +109,7 @@ pub(super) async fn refresh_remote(db: &Workspace, remote: &Remote<'_>, ack: boo
     {
         return Err(super::protocol_error());
     }
-    let roots=db.maintenance(|conn| {
+    db.maintenance(|conn| {
         conn.execute("DELETE FROM image_gc_remote WHERE instance_id<>?1 OR epoch<>?2",params![remote.binding.instance_id,remote.binding.epoch])?;
         for copy in &feed.copies {
             let hash=copy["sha256"].as_str().filter(|h|valid_hash(h)).ok_or_else(super::protocol_error)?;
@@ -106,7 +131,13 @@ pub(super) async fn refresh_remote(db: &Workspace, remote: &Remote<'_>, ack: boo
             conn.execute("INSERT INTO image_gc_barriers VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(sha256) DO UPDATE SET instance_id=excluded.instance_id,epoch=excluded.epoch,round_id=excluded.round_id,revision=excluded.revision,cursor=excluded.cursor",
                 params![hash,remote.binding.instance_id,remote.binding.epoch,feed.round_id,feed.revision,feed.cursor])?;
         }
-        if !ack {return Ok(None);}
+        Ok(())
+    })?;
+    Ok(feed)
+}
+
+async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result<()> {
+    let roots=db.maintenance(|conn| {
         let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_dirty) OR EXISTS(SELECT 1 FROM sync_outbox) OR EXISTS(SELECT 1 FROM sync_bootstrap)",[],|row|row.get(0))?;
         if pending {return Ok(None);}
         let roots=scan_remote(conn,crate::db::now())?.files.into_iter().filter(|file|
@@ -120,13 +151,19 @@ pub(super) async fn refresh_remote(db: &Workspace, remote: &Remote<'_>, ack: boo
     if progress(db)?.2 != feed.cursor {
         return Ok(());
     }
-    post(
+    match post(
         remote,
         "checkpoint",
         json!({"roundId":feed.round_id,"revision":feed.revision,"cursor":feed.cursor,
         "capability":1,"complete":true,"barrierPersisted":true,"roots":roots}),
     )
-    .await?;
+    .await
+    {
+        // Ordinary sync or another device can invalidate the fetched round. A later
+        // sync will acknowledge a new round; never delete against this stale one.
+        Err(error) if error.code() == "SYNC_GC_CHECKPOINT_STALE" => return Ok(()),
+        result => { result?; }
+    }
     for candidate in &feed.candidates {
         let copy = feed
             .copies

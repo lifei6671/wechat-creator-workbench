@@ -4,6 +4,51 @@ use std::io::Cursor;
 
 #[tokio::test]
 #[ignore = "requires an isolated fresh sync service from native-client.mjs"]
+async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
+    let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();
+    let setup = std::env::var("WCB_SYNC_TEST_SETUP").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let db = Workspace::open(&root.path().join("sync.db")).unwrap();
+    let assets = Assets::new(root.path().join("assets"), &db).unwrap();
+    let sync = super::super::SyncConnection::new().unwrap();
+    let binding = connect(&db, &sync, &url, "GC request budget", ConnectWith::Claim, &setup)
+        .await.unwrap();
+    struct Key<'a>(&'a Workspace, crate::sync::Binding);
+    impl Drop for Key<'_> {
+        fn drop(&mut self) { self.1.key(self.0).unwrap().delete_credential().unwrap(); }
+    }
+    let _key = Key(&db, binding);
+    async fn requests(url: &str) -> Vec<String> {
+        reqwest::get(format!("{url}__test/gc-requests")).await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap()
+    }
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    requests(&url).await;
+    let acknowledged = vec!["GET /v1/sync/image-gc", "POST /v1/sync/image-gc/checkpoint"];
+    for _ in 0..2 {
+        super::super::run(&db, &assets, &sync).await.unwrap();
+        assert_eq!(requests(&url).await, acknowledged);
+    }
+    db.write(|conn| {
+        conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('changed','article','Changed','draft','body',0,0)", [])?;
+        Ok(())
+    }).unwrap();
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    // The ordinary push changed the cursor: defer GC instead of fetching again
+    // or claiming that the pre-sync barrier covers the new round.
+    assert_eq!(requests(&url).await, vec!["GET /v1/sync/image-gc"]);
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    assert_eq!(requests(&url).await, acknowledged);
+    reqwest::get(format!("{url}__test/gc-stale-next-checkpoint")).await.unwrap()
+        .error_for_status().unwrap();
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    assert_eq!(requests(&url).await, acknowledged);
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    assert_eq!(requests(&url).await, acknowledged);
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated fresh sync service from native-client.mjs"]
 async fn automatic_private_cleanup_between_devices_restores_an_offline_pending_reference() {
     let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();
     let setup = std::env::var("WCB_SYNC_TEST_SETUP").unwrap();
