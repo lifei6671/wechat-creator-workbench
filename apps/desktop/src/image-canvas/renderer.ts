@@ -134,7 +134,23 @@ export async function renderScene(scene: ImageScene, options: ImageExportOptions
     output.add(buildScene(visibleScene, resources, true));
     const mimeType = `image/${options.format}`;
     canvas = output.toCanvas({ x: 0, y: 0, width: scene.artboard.width, height: scene.artboard.height, pixelRatio: options.scale });
-    const blob = await new Promise<Blob | null>(resolve => canvas!.toBlob(resolve, mimeType, options.quality));
+    let blob = await new Promise<Blob | null>(resolve => canvas!.toBlob(resolve, mimeType, options.quality));
+    // WebKit can return PNG when WebP encoding is unavailable.
+    if (options.format === "webp" && blob?.type === "image/png") {
+      const worker = new Worker(new URL("./webp-worker.ts", import.meta.url), { type: "module" });
+      try {
+        const image = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
+        const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+          worker.onmessage = ({ data }: MessageEvent<{ bytes: ArrayBuffer } | { error: string }>) => {
+            if ("error" in data) reject(new Error(`无法编码 WebP 图片：${data.error}`));
+            else resolve(data.bytes);
+          };
+          worker.onerror = event => reject(new Error(`无法加载 WebP 编码器：${event.message}`));
+          worker.postMessage({ image, quality: options.quality }, [image.data.buffer]);
+        });
+        blob = new Blob([bytes], { type: "image/webp" });
+      } finally { worker.terminate(); }
+    }
     if (!blob || blob.type !== mimeType) throw new Error(`当前系统无法编码 ${options.format.toUpperCase()}，请选择其他格式`);
     if (blob.size > 20 * 1024 * 1024) throw new Error("生成的图片超过 20 MB，请调整画板尺寸或导出倍率");
     return new Uint8Array(await blob.arrayBuffer());

@@ -12,6 +12,42 @@ async function open(page: Page, query = "") {
   await expect(page.getByRole("button", { name: "应用到文章", exact: true })).toBeEnabled();
 }
 
+async function withoutNativeWebp(page: Page) {
+  await page.addInitScript(() => {
+    const native = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+      return native.call(this, callback, type === "image/webp" ? "image/png" : type, quality);
+    };
+  });
+}
+
+test("encodes actual WebP with transparency when native canvas encoding is unavailable", async ({ page }) => {
+  await withoutNativeWebp(page);
+  await open(page);
+  await page.getByRole("slider", { name: "圆角", exact: true }).fill("64");
+  await page.getByRole("combobox", { name: "导出倍率" }).selectOption("2");
+  await page.getByRole("button", { name: "复制成品", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).completed).toBe(1);
+  const output = (await snapshot(page)).output!;
+  expect(output).toMatchObject({ width: 2000, height: 1300, mime: "webp" });
+  expect(output.cornerPixel![3]).toBe(0);
+});
+
+test("keeps the draft editable after the WebP codec fails to load", async ({ page }) => {
+  await withoutNativeWebp(page);
+  await page.route("**/webp_enc*.wasm*", route => route.abort());
+  await open(page);
+  await page.getByRole("button", { name: "复制成品", exact: true }).click();
+  await expect(page.locator(".ic-error")).not.toHaveText("");
+  expect((await snapshot(page)).completed).toBe(0);
+  await expect(page.getByRole("button", { name: "应用到文章", exact: true })).toBeEnabled();
+  await page.unroute("**/webp_enc*.wasm*");
+  await page.getByRole("button", { name: "PNG", exact: true }).click();
+  await page.getByRole("button", { name: "复制成品", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).completed).toBe(1);
+  expect((await snapshot(page)).output!.mime).toBe("png");
+});
+
 test("exports WebP by default", async ({ page }) => {
   await open(page);
   await expect(page.getByRole("button", { name: "WebP", exact: true })).toHaveAttribute("aria-pressed", "true");
