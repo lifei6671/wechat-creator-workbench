@@ -4,7 +4,7 @@ export default defineConfig({
   testDir: "./tests/browser",
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
-  workers: 2,
+  workers: process.env.CI && process.platform === "win32" ? 1 : 2,
   timeout: 60_000,
   outputDir: "output/playwright/test-results",
   use: { baseURL: "http://127.0.0.1:1421", trace: "retain-on-failure" },
