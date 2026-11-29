@@ -11,6 +11,7 @@ import { openSqlite } from "../dist/adapters/sqlite.js";
 import { localFiles } from "../dist/adapters/local-files.js";
 
 const cases = [
+  "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds",
   "url_change_between_aliases_preserves_pending_sync",
   "managed_s3_remote_retirement_converges_before_another_device_exports",
   "automatic_private_cleanup_between_devices_restores_an_offline_pending_reference",
@@ -37,9 +38,20 @@ for (const testName of selected) {
   const db = openSqlite(join(directory, "sync.db"));
   const app = createApp(db, await localFiles(join(directory, "blobs")), setup);
   const objects=new Map();
+  const gcRequests = [];
+  let staleCheckpoint = false;
   let pauseDelete=false,deleteWaiting=false,releaseDelete,failNextHead=false;
   const fetch = async request => {
     const path=new URL(request.url).pathname;
+    if (testName === "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds") {
+      if (path === "/__test/gc-requests") return Response.json(gcRequests.splice(0));
+      if (path === "/__test/gc-stale-next-checkpoint") { staleCheckpoint = true; return new Response(null, { status: 204 }); }
+      if (path.startsWith("/v1/sync/image-gc")) gcRequests.push(`${request.method} ${path}`);
+      if (path === "/v1/sync/image-gc/checkpoint" && staleCheckpoint) {
+        staleCheckpoint = false;
+        await db.batch([["UPDATE image_gc_state SET revision=revision+1"]]);
+      }
+    }
     if(testName==="automatic_private_cleanup_between_devices_restores_an_offline_pending_reference"&&path==="/__test/gc-due") {
       await db.batch([["UPDATE image_gc_copies SET due_at=0 WHERE state='waiting'"]]);return new Response(null,{status:204});
     }

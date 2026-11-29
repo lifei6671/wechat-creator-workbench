@@ -323,6 +323,7 @@ async fn send(request: RequestBuilder) -> Result<reqwest::Response> {
             AppError::new("SYNC_OPERATION_MISMATCH", "原操作回执与本地载荷不匹配")
         }
         Some("gc_not_eligible") => AppError::new("SYNC_GC_NOT_ELIGIBLE", "等待其他设备完成图片引用检查"),
+        Some("gc_checkpoint_stale") => AppError::new("SYNC_GC_CHECKPOINT_STALE", "图片清理状态已变化"),
         Some("gc_recovery_retained") => AppError::new("SYNC_GC_RETAINED", "图片仍需要保留"),
         Some("blob_not_found") => AppError::new("SYNC_BLOB_NOT_FOUND", "云端不存在这张图片"),
         Some("gc_restore_required") => AppError::new("SYNC_GC_RESTORE", "图片需要先从回收副本恢复"),

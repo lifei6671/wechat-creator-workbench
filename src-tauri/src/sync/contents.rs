@@ -1028,20 +1028,21 @@ async fn download_changes(db: &Workspace, remote: &Remote<'_>, mut cursor: i64) 
     }
 }
 
-async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Result<()> {
+async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Result<Option<image_gc::Feed>> {
     let remote = Remote::open(db, sync).await?;
-    if remote.image_gc==1 {image_gc::refresh(db,assets,sync).await?;}
+    let feed = image_gc::refresh(db, assets, sync).await?;
     let (initialized, _, cursor, staged) = progress(db)?;
     // Automatic scheduling waits for staged snapshots; manual retry can replace a failed one.
     let failed = db.read(|conn| Ok(conn.query_row(
         "SELECT bootstrap_failed_cursor IS NOT NULL FROM sync_progress", [], |row| row.get::<_, bool>(0),
     )?))?;
     if failed {
-        return download_baseline(db, &remote).await;
+        download_baseline(db, &remote).await?;
+        return Ok(feed);
     }
     // A completed snapshot must be applied before any further conditional writes.
     if staged.is_some() {
-        return Ok(());
+        return Ok(feed);
     }
     let unresolved = lookup_outbox(db, &remote).await?;
     let changed_device = unresolved
@@ -1060,7 +1061,8 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
                 tx.execute("UPDATE sync_progress SET seeding=0", [])?;
                 Ok(())
             })?;
-            return download_baseline(db, &remote).await;
+            download_baseline(db, &remote).await?;
+            return Ok(feed);
         }
         if meta.seed_status == "seeding"
             && meta.seed_device_id.as_deref() != Some(&remote.binding.device_id)
@@ -1096,12 +1098,14 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
         })?;
     }
     if changed_device {
-        return download_baseline(db, &remote).await;
+        download_baseline(db, &remote).await?;
+        return Ok(feed);
     }
     match download_changes(db, &remote, cursor).await {
         Err(error) if error.code() == "SYNC_CURSOR_EXPIRED" => {
             lookup_outbox(db, &remote).await?;
-            return download_baseline(db, &remote).await;
+            download_baseline(db, &remote).await?;
+            return Ok(feed);
         }
         result => result?,
     }
@@ -1113,15 +1117,16 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
             download_baseline(db, &remote).await
         }
         result => result,
-    }
+    }?;
+    Ok(feed)
 }
 
 /// Exchanges persisted data. The caller owns the shared synchronization gate.
 pub(super) async fn run(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Result<()> {
-    let result = exchange(db, assets, sync).await;
-    if result.is_ok() {
-        image_gc::maintain(db, assets, sync).await?;
-    }
+    let result = match exchange(db, assets, sync).await {
+        Ok(feed) => image_gc::maintain_fetched(db, sync, feed).await,
+        Err(error) => Err(error),
+    };
     if result.is_ok() && let Some(binding) = Binding::read(db)? {
         db.set_setting("sync-last-success", &(binding.instance_id,binding.epoch,crate::db::now()))?;
     }

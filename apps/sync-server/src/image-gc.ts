@@ -15,7 +15,7 @@ const unused = (alias = "image_gc_copies") => `${alias}.source_sha256 NOT IN(SEL
  json_each(p.roots_json) root WHERE d.revoked_at IS NULL AND root.value=${alias}.source_sha256)
  AND EXISTS(SELECT 1 FROM image_gc_render_assets r WHERE r.sha256=${alias}.source_sha256)`;
 const unavailable = `c.state IN ('deleting','retired','restoring','expired','unknown') AND (
- (c.backend='private' AND EXISTS(SELECT 1 FROM image_gc_private_heads h WHERE h.copy_id=c.id))
+ (c.backend='private' AND EXISTS(SELECT 1 FROM image_gc_private_heads h WHERE h.sha256=c.source_sha256 AND h.copy_id=c.id))
  OR (c.backend='s3' AND NOT EXISTS(SELECT 1 FROM image_gc_jobs j WHERE j.copy_id=c.id AND j.restored_copy_id IS NOT NULL)))`;
 
 async function requireClient(db: Database, client: Client) {
@@ -48,7 +48,7 @@ export async function gcFeed(db: Database, client: Client, timestamp = Date.now(
        AND r.candidates_json=COALESCE((SELECT json_group_array(json_object('id',id,'generation',generation,'sha256',source_sha256) ORDER BY id)
          FROM image_gc_copies WHERE state='waiting' AND managed=1),'[]'))`, roundId, timestamp, ...credentials(client)],
     ["SELECT r.* FROM image_gc_rounds r CROSS JOIN image_gc_state g CROSS JOIN sync_watermarks s WHERE r.revision=g.revision AND r.cursor=s.head_cursor ORDER BY r.created_at DESC,r.id DESC LIMIT 1"],
-    ["SELECT c.*,p.public_url,p.object_version,EXISTS(SELECT 1 FROM image_gc_private_heads h WHERE h.copy_id=c.id) AS current FROM image_gc_copies c LEFT JOIN image_gc_public_locations p ON p.copy_id=c.id ORDER BY c.id"],
+    ["SELECT c.*,p.public_url,p.object_version,EXISTS(SELECT 1 FROM image_gc_private_heads h WHERE h.sha256=c.source_sha256 AND h.copy_id=c.id) AS current FROM image_gc_copies c LEFT JOIN image_gc_public_locations p ON p.copy_id=c.id ORDER BY c.id"],
     ["SELECT id,copy_id,state,expires_at,error,restored_copy_id,backup_verified,removed_at FROM image_gc_jobs ORDER BY created_at,id"],
   ]);
   await requireClient(db, client);
