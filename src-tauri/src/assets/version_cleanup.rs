@@ -352,7 +352,7 @@ fn scan_mode(conn: &Connection, timestamp: i64, remote: bool) -> Result<Preview>
     }
     for (sql, reason) in [
         (
-            "SELECT sha256 FROM asset_public_protection UNION SELECT l.sha256 FROM asset_locations l WHERE NOT EXISTS(SELECT 1 FROM image_public_copies c WHERE c.sha256=l.sha256 AND c.profile_id=l.storage_profile_id AND c.object_key=l.object_key)",
+            "SELECT sha256 FROM asset_public_protection UNION SELECT c.sha256 FROM image_public_copies c JOIN image_public_registration p ON p.copy_id=c.id UNION SELECT l.sha256 FROM asset_locations l WHERE NOT EXISTS(SELECT 1 FROM image_public_copies c WHERE c.sha256=l.sha256 AND c.profile_id=l.storage_profile_id AND c.object_key=l.object_key)",
             Protection::Public,
         ),
         (

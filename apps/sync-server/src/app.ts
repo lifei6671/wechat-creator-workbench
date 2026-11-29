@@ -9,7 +9,7 @@ import { identity, query, type BlobStore, type Database, type Identity } from ".
 import { apply, bootstrap, checkIdentity, checkPush, getEntity, lookupReceipt, pull, seed, type Client } from "./sync.js";
 import { validateContentBlobs } from "./content-blobs.js";
 import { diagnoseEntities } from "./diagnostics.js";
-import { reservePublic, commitPublic, backupPublic, completePublic, publicBackup, restoredPublic, expirePublic } from "./image-gc-s3.js";
+import { reservePublic, registerPublic, commitPublic, backupPublic, completePublic, publicBackup, restoredPublic, expirePublic } from "./image-gc-s3.js";
 import { gcFeed, gcCheckpoint, gcProtect, gcBeginDelete, gcImportHistory } from "./image-gc.js";
 import { privateLocation, putManagedPrivate, gcRunPrivateJob, gcRestorePrivate, gcExpirePrivate } from "./image-gc-store.js";
 
@@ -55,7 +55,7 @@ export function createApp(db: Database, blobs: BlobStore, setupSecret: string | 
       protocolVersion: PROTOCOL_VERSION, serverInstanceId: state.instance_id, syncEpoch: state.epoch,
       claimed: Boolean(state.claimed), seedStatus: state.seed_status,
       canvasSync: true, connectionRecovery: true, workspaceAccess: true,
-      unifiedConnect: true, operationReceiptLookup: true, seedDeviceId: state.seed_device, imageVersionGc: 1,
+      unifiedConnect: true, operationReceiptLookup: true, seedDeviceId: state.seed_device, imageVersionGc: 1, imagePublicRegistration: 1,
     });
   });
 
@@ -196,6 +196,7 @@ export function createApp(db: Database, blobs: BlobStore, setupSecret: string | 
   app.post("/v1/sync/image-gc/expire", smallBody, async c =>
     c.json(await gcExpirePrivate(db, blobs, c.get("client"), id((await json(c)).jobId))));
   app.post("/v1/sync/image-gc/public/reserve", smallBody, async c => c.json(await reservePublic(db,c.get("client"),await json(c))));
+  app.post("/v1/sync/image-gc/public/register", limitBody(16 * 1024), async c => c.json(await registerPublic(db,c.get("client"),await json(c))));
   app.post("/v1/sync/image-gc/public/commit", smallBody, async c => c.json(await commitPublic(db,c.get("client"),await json(c))));
   app.put("/v1/sync/image-gc/public/backup/:id", limitBody(MAX_BLOB_BYTES), async c => {
     const source=c.req.raw.body; if(!source) invalid("missing_blob");

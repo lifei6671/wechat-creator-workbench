@@ -148,8 +148,8 @@ pub(crate) fn restore(conn: &Connection, root: &Path, hash: &str) -> Result<bool
 }
 
 pub(crate) fn restore_references(conn: &Connection, root: &Path) -> Result<()> {
-    conn.execute("INSERT OR IGNORE INTO asset_public_protection SELECT DISTINCT sha256,?1 FROM image_public_copies WHERE remote=0 AND EXISTS(SELECT 1 FROM sync_binding)",[now()])?;
-    conn.execute("UPDATE image_public_copies SET state='legacy' WHERE remote=0 AND state IN ('uploading','live','waiting') AND EXISTS(SELECT 1 FROM sync_binding)",[])?;
+    conn.execute("INSERT OR IGNORE INTO asset_public_protection SELECT DISTINCT sha256,?1 FROM image_public_copies WHERE remote=0 AND EXISTS(SELECT 1 FROM sync_binding) AND NOT EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id)",[now()])?;
+    conn.execute("UPDATE image_public_copies SET state='legacy' WHERE remote=0 AND state IN ('uploading','live','waiting') AND EXISTS(SELECT 1 FROM sync_binding) AND NOT EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id)",[])?;
     if !conn.query_row("SELECT EXISTS(SELECT 1 FROM image_version_cleanup WHERE state IN ('copying','removed','failed','expired'))",[],|row|row.get::<_,bool>(0))? {
         return Ok(());
     }
