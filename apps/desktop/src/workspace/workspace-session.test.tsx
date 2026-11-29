@@ -16,23 +16,32 @@ import { commandKey } from "../labels";
 import * as markdown from "../../../../packages/markdown-core";
 import { emptyPublication, recommendationFingerprint } from "./wechat-publication";
 import * as publishing from "./Publishing";
+import { imageContext } from "../../../../packages/editor-react/image-view";
 import { wechatThemes } from "../../../../packages/wechat-renderer";
 
-const { editorQueues, editorClipboards } = vi.hoisted(() => ({
+const { editorQueues, editorClipboards, realImageEditors, imageEditorProps } = vi.hoisted(() => ({
   editorQueues: new Map<string, SaveQueue>(),
   editorClipboards: new Map<string, ComponentProps<typeof DocumentEditor>["clipboard"]>(),
+  realImageEditors: new Set<string>(),
+  imageEditorProps: new Map<string, ComponentProps<typeof DocumentEditor>>(),
 }));
-vi.mock(import("./Document"), async importOriginal => ({
-  ...await importOriginal(),
-  DocumentEditor: ({ queue, display, onDisplayChange, clipboard }: ComponentProps<typeof DocumentEditor>) => {
-    editorQueues.set(queue.entry.id, queue);
-    editorClipboards.set(queue.entry.id, clipboard);
-    return (
-    <button data-document={queue.entry.id} data-links={display.convertLinks} data-body={queue.snapshot().fields.contentMd}
-      onClick={() => onDisplayChange("convertLinks", !display.convertLinks)}>切换链接脚注</button>
-    );
-  },
-}));
+vi.mock(import("./Document"), async importOriginal => {
+  const original = await importOriginal();
+  return {
+    ...original,
+    DocumentEditor: (props: ComponentProps<typeof DocumentEditor>) => {
+      const { queue, display, onDisplayChange, clipboard } = props;
+      editorQueues.set(queue.entry.id, queue);
+      editorClipboards.set(queue.entry.id, clipboard);
+      imageEditorProps.set(queue.entry.id, props);
+      if (realImageEditors.has(queue.entry.id)) return <original.DocumentEditor {...props} />;
+      return (
+        <button data-document={queue.entry.id} data-links={display.convertLinks} data-body={queue.snapshot().fields.contentMd}
+          onClick={() => onDisplayChange("convertLinks", !display.convertLinks)}>切换链接脚注</button>
+      );
+    },
+  };
+});
 
 const { flushCanvas } = vi.hoisted(() => ({ flushCanvas: vi.fn<() => Promise<void>>() }));
 
@@ -96,6 +105,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   editorClipboards.clear();
+  realImageEditors.clear();
+  imageEditorProps.clear();
 });
 
 function openTabs() {
@@ -287,6 +298,36 @@ it.each([
     await openMenu();
     expect(menuItems().find(item => item.textContent === label)?.getAttribute("aria-disabled")).not.toBe("true");
   } finally { vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", false); }
+});
+
+it.each(["single", "batch"])("writes a manually hosted canvas output back to the article with automatic upload disabled (%s)", async mode => {
+  const id = "manual-canvas-output";
+  const source = "![成品](asset://output)\n\n![普通图片](asset://original)";
+  const target = { endpoint: "https://s3.example.test", region: "auto", bucket: "images", prefix: "workspace", publicBase: "https://images.example.test", autoUpload: false };
+  vi.mocked(desktop.imageStorageTarget).mockResolvedValue(target);
+  const host = vi.spyOn(desktop, "hostImage").mockImplementation(async src => `https://images.example.test/${src.slice("asset://".length)}.webp`);
+  vi.spyOn(desktop, "assetDetail").mockImplementation(async assetId => ({ id: assetId, preserveSource: assetId === "output" }) as Awaited<ReturnType<typeof desktop.assetDetail>>);
+  vi.spyOn(publishing, "loadLocalImage").mockImplementation(async src => ({ src, width: 1600, height: 800, dispose() {} }));
+  vi.spyOn(desktop, "entry").mockResolvedValue({ ...entry(id), contentMd: source });
+  const save = vi.spyOn(desktop, "save").mockResolvedValue({ version: 2 });
+  realImageEditors.add(id);
+  saveDocumentTabs(workspaceId, { ids: [id], activeId: id });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelectorAll(".rich-image-frame")).toHaveLength(2));
+  await vi.waitFor(() => expect(imageEditorProps.get(id)?.canHost?.("asset://output")).toBe(true));
+  if (mode === "single") {
+    const image = imageContext(container.querySelector(".rich-image"))!;
+    flushSync(() => imageEditorProps.get(id)!.onHostImage!(image));
+  } else {
+    flushSync(() => container.querySelector<HTMLButtonElement>("#document-action-trigger")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+    await vi.waitFor(() => expect(document.querySelector('[role="menuitem"]')?.parentElement?.textContent).toContain("批量上传到图床"));
+    flushSync(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "批量上传到图床")!.click());
+  }
+  const expected = `![成品](https://images.example.test/output.webp#wcb-image=output)\n\n![普通图片](${mode === "batch" ? "https://images.example.test/original.webp" : "asset://original"})`;
+  await vi.waitFor(() => expect(editorQueues.get(id)!.snapshot().fields.contentMd).toBe(expected));
+  await vi.waitFor(() => expect(save).toHaveBeenCalledWith(id, 1, expect.objectContaining({ contentMd: expected }), "auto", expect.objectContaining({ sessionId: expect.any(String) })));
+  expect(host).toHaveBeenCalledTimes(mode === "batch" ? 2 : 1);
+  expect(imageEditorProps.get(id)!.autoUploadImages).toBe(false);
 });
 
 it.each([false, true])("resolves pasted local images through the active host only when automatic upload is %s", async autoUpload => {

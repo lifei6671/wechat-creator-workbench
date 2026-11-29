@@ -92,6 +92,8 @@ export const CanvasWorkspace = forwardRef<WorkspaceHandle, Props>(function Canva
     nodeGesture.current = undefined;
     pressed.current = false;
     clickChoice.current = undefined;
+    // Restore scene geometry even when the completed gesture is rejected by validation.
+    deferredRebuild.current = true;
     refreshDeferred();
   }
 
@@ -316,6 +318,7 @@ export const CanvasWorkspace = forwardRef<WorkspaceHandle, Props>(function Canva
       props.onViewport({ scale, x: pointer.x - point.x * scale, y: pointer.y - point.y * scale });
     }} onMouseDown={event => {
       if (props.locked || event.evt.button !== 0 && event.evt.button !== 1) return;
+      if (event.target.findAncestor("Transformer")) return;
       if (event.target.findAncestor(".image-layer") && !props.pan && event.evt.button !== 1) return;
       const pointer = stage.current!.getPointerPosition()!;
       const pan = props.pan || event.evt.button === 1;

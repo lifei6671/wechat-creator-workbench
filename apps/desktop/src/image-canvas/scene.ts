@@ -11,6 +11,11 @@ export function validateOutput(scene: ImageScene, scale = 1) {
     throw new Error("输出边长不能超过 16000 px，面积不能超过 4000 万像素，请调整画板尺寸或导出倍率");
   }
   if (scene.layers.length > MAX_LAYERS) throw new Error("每个画布最多添加 100 张图片");
+  for (const layer of scene.layers) {
+    if (![layer.width, layer.height].every(value => Number.isFinite(value) && value >= 0.01 && value <= MAX_SIDE)) {
+      throw new Error("图片尺寸每边须在 0.01 至 16000 px 之间，请调整图片尺寸");
+    }
+  }
   if (new TextEncoder().encode(JSON.stringify(scene)).byteLength > 384 * 1024) throw new Error("画布内容超过保存上限，请减少图片数量");
 }
 

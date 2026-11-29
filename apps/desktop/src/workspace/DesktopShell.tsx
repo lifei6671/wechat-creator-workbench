@@ -1807,7 +1807,10 @@ export function DesktopShell() {
       uploaded += 1;
       setImageUpload(previous => previous?.sessionId === sessionId ? { ...previous, src: undefined, completed: previous.completed + 1 } : previous);
       const asset = src.startsWith("asset://") ? await desktop.assetDetail(src.slice("asset://".length)) : null;
-      return asset?.preserveSource ? src : url;
+      if (!asset?.preserveSource) return url;
+      const hosted = new URL(url);
+      hosted.hash = `wcb-image=${asset.id}`;
+      return hosted.href;
     };
     run(() => documentButtons.run("hostImages", async () => {
       setImageUpload({ sessionId, total: image ? 1 : 0, completed: 0 });
