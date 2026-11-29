@@ -56,6 +56,48 @@ test("exports WebP by default", async ({ page }) => {
   expect((await snapshot(page)).output!.mime).toBe("webp");
 });
 
+test("rejects ratio-linked oversize layers before autosave and still applies the valid draft", async ({ page }) => {
+  await open(page);
+  const before = await snapshot(page);
+  await page.getByRole("spinbutton", { name: "图片高度", exact: true }).fill("11000");
+  await expect(page.locator(".ic-error")).toContainText("图片尺寸");
+  await expect(page.getByRole("spinbutton", { name: "图片高度", exact: true })).toHaveValue("650");
+  expect((await snapshot(page)).scene).toEqual(before.scene);
+  expect((await snapshot(page)).version).toBe(before.version);
+  await page.getByRole("spinbutton", { name: "图片高度", exact: true }).fill("800");
+  await expect(page.locator(".ic-error")).toHaveText("");
+  await expect.poll(async () => (await snapshot(page)).scene.layers[0].height).toBe(800);
+  await page.getByRole("button", { name: "应用到文章", exact: true }).click();
+  await expect(page.getByText("已返回正文", { exact: true })).toBeVisible();
+  expect((await snapshot(page)).applied).toBe(1);
+});
+
+test("restores valid geometry after an oversize drag without polluting autosave or undo", async ({ page }) => {
+  await open(page);
+  await page.getByRole("spinbutton", { name: "图片宽度", exact: true }).fill("15000");
+  await expect.poll(async () => (await snapshot(page)).scene.layers[0].width).toBe(15000);
+  for (let index = 0; index < 25; index++) await page.getByRole("button", { name: "缩小", exact: true }).click();
+  await expect(page.locator(".ic-zoom-value")).toHaveText("2%");
+  const before = await snapshot(page);
+  const caption = (await page.locator(".image-canvas-board-caption").boundingBox())!;
+  const right = caption.x + before.scene.layers[0].width * .02;
+  const bottom = caption.y - 12 - before.scene.artboard.height * .02 + before.scene.layers[0].height * .02;
+  await page.mouse.move(right, bottom); await page.mouse.down();
+  await page.mouse.move(right + 80, bottom + 52, { steps: 8 }); await page.mouse.up();
+  await expect(page.locator(".ic-error")).toContainText("图片尺寸");
+  expect((await snapshot(page)).scene).toEqual(before.scene);
+  // A subsequent valid resize must start from the original anchor, rather than the rejected transform.
+  await page.mouse.move(right, bottom); await page.mouse.down();
+  await page.mouse.move(right - 20, bottom - 13, { steps: 8 }); await page.mouse.up();
+  await expect(page.locator(".ic-error")).toHaveText("");
+  await expect.poll(async () => (await snapshot(page)).scene.layers[0].width).toBeCloseTo(14000, -1);
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).scene.layers[0].width).toBe(15000);
+  await page.getByRole("button", { name: "返回正文", exact: true }).click();
+  await expect(page.getByText("已返回正文", { exact: true })).toBeVisible();
+  expect((await snapshot(page)).scene).toEqual(before.scene);
+});
+
 for (const target of ["title", "padding", "keyboard"]) test(`returns from the whole top-left region (${target})`, async ({ page }) => {
   await open(page);
   await page.getByRole("slider", { name: "圆角", exact: true }).press("ArrowRight");

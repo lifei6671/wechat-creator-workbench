@@ -78,6 +78,7 @@ export interface MarkdownEditorHandle extends OutlineActions {
   captureMarkdown(): MarkdownSnapshot;
   prepareImageReplacement(image: ImageContext, url: string): PreparedImageReplacement;
   pendingEdits(): Promise<unknown> | undefined;
+  deferImageUploadUpdates(): () => void;
   captureDocumentMatch(): () => boolean;
   captureContext(scope: AiContextScope): AiEditorContext | null;
   selectionText(): string;
@@ -639,6 +640,7 @@ export function MarkdownEditor(props: Props) {
     const failedImages = new Set<() => void>();
     let disposed = false;
     let uploadRequest = 0;
+    let imageUploadDeferrals = 0;
     const publicChecks = new Map<string, Promise<string>>();
     let externalImageTransaction: Transaction | undefined;
     const uploadErrors = new Map<string, string>();
@@ -1141,6 +1143,16 @@ export function MarkdownEditor(props: Props) {
           return true;
         },
         pendingEdits: () => edits.size ? Promise.all(edits) : undefined,
+        deferImageUploadUpdates() {
+          imageUploadDeferrals++;
+          let active = true;
+          return () => {
+            if (!active) return;
+            active = false;
+            imageUploadDeferrals--;
+            if (!disposed && !imageUploadDeferrals) syncUploads.current?.();
+          };
+        },
         focus: () => view.focus(),
         search: () => {
           if (searchInput.current) searchInput.current.focus();
@@ -1536,6 +1548,8 @@ export function MarkdownEditor(props: Props) {
             }
             let url = await check;
             if (!current()) return;
+            // Keep the document stable while the canvas owns an image replacement session.
+            if (imageUploadDeferrals) return;
             if (state.preserveSource) {
               const hosted = new URL(url);
               hosted.hash = `wcb-image=${src.slice("asset://".length)}`;

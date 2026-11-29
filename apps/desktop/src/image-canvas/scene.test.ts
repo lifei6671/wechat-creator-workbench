@@ -7,6 +7,15 @@ const scene = (layers: ImageLayer[]): ImageScene => ({ schemaVersion: 1, artboar
   layout: { mode: "free", columns: 2, padding: 20, gap: 10, align: "center", size: 0 } });
 
 describe("editable image layout", () => {
+  it.each(["width", "height"] as const)("rejects layer %s outside the native geometry contract even inside a valid artboard", field => {
+    for (const value of [0, 0.009, 16000.01, 20000, NaN, Infinity]) {
+      const next = scene([{ ...layer("a", 1600, 800), [field]: value }]);
+      expect(() => validateOutput(next)).toThrow("图片尺寸");
+    }
+    for (const value of [0.01, 16000]) {
+      expect(() => validateOutput(scene([{ ...layer("a", 1600, 800), [field]: value }]))).not.toThrow();
+    }
+  });
   it("fits selected photos without changing an unselected outside layer or crop", () => {
     const first = layer("a", 400, 200), second = layer("b", 100, 200), outside = { ...layer("c", 50, 50), x: 5000 };
     const original = scene([first, second, outside]);

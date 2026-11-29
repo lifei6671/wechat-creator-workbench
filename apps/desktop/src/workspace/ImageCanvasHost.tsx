@@ -38,9 +38,10 @@ export function useImageCanvasEditor(queue: SaveQueue, editor: RefObject<Markdow
   const [loading, setLoading] = useState(false);
   const mounted = useRef(true);
   const releaseBarrier = useRef<(() => void) | undefined>(undefined);
+  const releaseUploads = useRef<(() => void) | undefined>(undefined);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; releaseBarrier.current?.(); };
+    return () => { mounted.current = false; releaseBarrier.current?.(); releaseUploads.current?.(); };
   }, []);
   const ready = useCallback((handle: ImageCanvasHandle | null) => {
     releaseBarrier.current?.();
@@ -50,15 +51,22 @@ export function useImageCanvasEditor(queue: SaveQueue, editor: RefObject<Markdow
     if (opening.current || session) return;
     const handle = editor.current;
     if (!handle || !image.isCurrent()) return;
+    releaseUploads.current = handle.deferImageUploadUpdates();
     opening.current = true;
     setLoading(true);
     void (async () => {
       await handle.pendingEdits();
       if (!await queue.flush({ retry: true })) throw queue.saveError();
       const project = await desktop.imageProjectOpen(queue.entry.id, image.src);
-      if (!mounted.current || editor.current !== handle || !image.isCurrent()) return;
+      if (!mounted.current || editor.current !== handle || !image.isCurrent()) {
+        releaseUploads.current?.(); releaseUploads.current = undefined;
+        return;
+      }
       setSession({ project, image, editor: handle });
-    })().catch(onError).finally(() => { opening.current = false; if (mounted.current) setLoading(false); });
+    })().catch(error => {
+      releaseUploads.current?.(); releaseUploads.current = undefined;
+      onError(error);
+    }).finally(() => { opening.current = false; if (mounted.current) setLoading(false); });
   };
   const apply = async (prepared: PreparedImageRender) => {
     if (!session || editor.current !== session.editor || !session.image.isCurrent()) {
@@ -77,7 +85,11 @@ export function useImageCanvasEditor(queue: SaveQueue, editor: RefObject<Markdow
     element: session ? <Suspense fallback={<ImageCanvasLoading />}>
       <ImageCanvasEditor project={session.project} service={service} onApply={apply} onReady={ready}
         applyLabel={queue.entry.kind === "article" ? "应用到文章" : "应用到内容"}
-        onClose={() => { ready(null); setSession(undefined); editor.current?.focus(); }} />
+        onClose={() => {
+          ready(null); setSession(undefined);
+          releaseUploads.current?.(); releaseUploads.current = undefined;
+          editor.current?.focus();
+        }} />
     </Suspense> : loading ? <ImageCanvasLoading /> : null,
   };
 }
