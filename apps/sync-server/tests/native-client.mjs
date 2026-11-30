@@ -40,6 +40,8 @@ for (const testName of selected) {
   const app = createApp(db, await localFiles(join(directory, "blobs")), setup);
   const objects=new Map();
   const gcRequests = [];
+  const gcTrace = [];
+  let failGcStatus = null, legacyGcFeed = false;
   const uploadStats = { syncRequests: 0, puts: 0, deletes: 0 };
   let uploadSyncOffline = false, uploadLegacyServer = false;
   let pauseRegistrationHash = null, registrationWaiting = false, releaseRegistration;
@@ -71,6 +73,9 @@ for (const testName of selected) {
     }
     if (testName === "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds") {
       if (path === "/__test/gc-requests") return Response.json(gcRequests.splice(0));
+      if (path === "/__test/gc-trace") return Response.json(gcTrace.splice(0));
+      if (path === "/__test/gc-fail") { failGcStatus = Number(new URL(request.url).searchParams.get("status")); return new Response(null, { status: 204 }); }
+      if (path === "/__test/gc-legacy") { legacyGcFeed = true; return new Response(null, { status: 204 }); }
       if (path === "/__test/gc-stale-next-checkpoint") { staleCheckpoint = true; return new Response(null, { status: 204 }); }
       if (path.startsWith("/v1/sync/image-gc")) gcRequests.push(`${request.method} ${path}`);
       if (path === "/v1/sync/image-gc/checkpoint" && staleCheckpoint) {
@@ -120,6 +125,21 @@ for (const testName of selected) {
         && new URL(request.url).pathname === "/__test/legacy-invalid" && request.method === "POST") {
       await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json, '$.status', 'inbox') WHERE entity_type='entry' AND entity_id='legacy'"]]);
       return new Response(null, { status: 204 });
+    }
+    if (testName === "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds") {
+      const known = request.headers.get("If-None-Match");
+      if (legacyGcFeed && path === "/v1/sync/image-gc") {
+        request = new Request(request);
+        request.headers.delete("If-None-Match");
+      }
+      let response;
+      if (failGcStatus && path === "/v1/sync/image-gc") {
+        response = Response.json({ error: "internal_error" }, { status: failGcStatus });
+        failGcStatus = null;
+      } else response = await app.fetch(request);
+      if (legacyGcFeed) response.headers.delete("ETag");
+      gcTrace.push({ path, method: request.method, known, status: response.status });
+      return response;
     }
     return app.fetch(request);
   };

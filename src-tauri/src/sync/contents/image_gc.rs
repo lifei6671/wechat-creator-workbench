@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Feed {
     capability: u32,
@@ -22,6 +22,15 @@ pub(super) struct Feed {
     copies: Vec<Value>,
     candidates: Vec<Value>,
     jobs: Vec<Value>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedFeed {
+    workspace: String,
+    server: url::Url,
+    identity: (String, String, String),
+    etag: String,
+    feed: Feed,
 }
 
 async fn post(remote: &Remote<'_>, route: &str, input: Value) -> Result<Value> {
@@ -149,7 +158,28 @@ async fn register_public_uploads(db: &Workspace, remote: &Remote<'_>) -> Result<
 }
 
 async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
-    let feed: Feed = super::response(remote.request(Method::GET, "v1/sync/image-gc")?).await?;
+    let (workspace, imported) = db.read(|conn| {
+        Ok((crate::db::workspace_id(conn)?, conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM image_gc_remote WHERE instance_id=?1 AND epoch=?2)",
+            params![remote.binding.instance_id, remote.binding.epoch], |row| row.get::<_, bool>(0),
+        )?))
+    })?;
+    let identity = (remote.binding.instance_id.clone(), remote.binding.epoch.clone(), remote.binding.device_id.clone());
+    let cached = remote.sync.image_gc_feed.lock().expect("image GC cache lock poisoned").as_ref()
+        .filter(|cached| cached.workspace == workspace && cached.server == remote.base && cached.identity == identity
+            && (imported || cached.feed.copies.is_empty())).cloned();
+    let mut request = remote.request(Method::GET, "v1/sync/image-gc")?;
+    if let Some(cached) = &cached {
+        request = request.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
+    }
+    let response = request.header("X-Sync-Protocol", "3").send().await.map_err(super::super::network_error)?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return cached.map(|cached| cached.feed).ok_or_else(super::protocol_error);
+    }
+    let response = super::super::received(response).await?;
+    let etag = response.headers().get(reqwest::header::ETAG)
+        .map(|value| value.to_str().map(str::to_owned)).transpose().map_err(super::super::invalid_response)?;
+    let feed: Feed = response.json().await.map_err(super::super::invalid_response)?;
     if feed.capability != 1
         || feed.revision < 0
         || feed.cursor < 0
@@ -181,6 +211,9 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
         }
         Ok(())
     })?;
+    *remote.sync.image_gc_feed.lock().expect("image GC cache lock poisoned") = etag.map(|etag| CachedFeed {
+        workspace, server: remote.base.clone(), identity, etag, feed: feed.clone(),
+    });
     Ok(feed)
 }
 

@@ -7,6 +7,7 @@ import { reservePublic,registerPublic,commitPublic,backupPublic,completePublic,p
 import { SyncError } from "../src/protocol.js";
 import { apply, type Client } from "../src/sync.js";
 import type { Statement } from "../src/storage.js";
+import { createApp } from "../src/app.js";
 
 type Env = { DB: D1Binding; BLOBS: R2Binding; GC_TEST_TOKEN: string };
 export default {
@@ -21,16 +22,22 @@ export default {
         return Response.json(await putManagedPrivate(db, store, client, request.headers.get("X-Test-Hash")!, Number(request.headers.get("Content-Length")), request.body!));
       }
       const input = await request.json() as { client: Client; hash: string; jobId: string; copyId: string; roundId: string; timestamp: number; cursor: number; operation: Parameters<typeof apply>[3] };
-      if (action === "/feed-cost" || action === "/register-cost" || action === "/apply-cost") {
-        const queries: { sql: string; rowsRead: number }[] = [];
+      if (action === "/feed-cost" || action === "/register-cost" || action === "/apply-cost" || action === "/http-cost" || action === "/sql-cost") {
+        const queries: { sql: string; rowsRead: number; rowsWritten: number; durationMs: number }[] = [];
         const measured = { async batch(statements: Statement[]) {
-          const results = await env.DB.batch(statements.map(([sql, ...values]) => env.DB.prepare(sql).bind(...values))) as { results: object[]; meta: { rows_read: number } }[];
-          results.forEach((result, index) => queries.push({ sql: statements[index][0], rowsRead: result.meta.rows_read }));
+          const results = await env.DB.batch(statements.map(([sql, ...values]) => env.DB.prepare(sql).bind(...values))) as { results: object[]; meta: { rows_read: number; rows_written: number; duration: number } }[];
+          results.forEach((result, index) => queries.push({ sql: statements[index][0], rowsRead: result.meta.rows_read, rowsWritten: result.meta.rows_written, durationMs: result.meta.duration }));
           return results.map(result => result.results);
         } };
+        if (action === "/sql-cost") return Response.json({ result: await measured.batch(input as unknown as Statement[]), queries });
+        if (action === "/http-cost") {
+          const { path, method, headers, body } = input as unknown as { path: string; method: string; headers: Record<string,string>; body?: string };
+          const response = await createApp(measured, store, env.GC_TEST_TOKEN).request(path, { method, headers, body });
+          return Response.json({ status: response.status, etag: response.headers.get("ETag"), body: await response.text(), queries });
+        }
         if (action === "/apply-cost") return Response.json({ result: await apply(measured, input.client, input.cursor, input.operation), queries });
         if (action === "/register-cost") return Response.json({ result: await registerPublic(measured, input.client, input as unknown as Record<string,unknown>), queries });
-        return Response.json({ feed: await gcFeed(measured, input.client, input.timestamp), queries });
+        return Response.json({ feed: await gcFeed(measured, input.client, input.timestamp, (input as unknown as { etag?: string }).etag), queries });
       }
       if (action === "/public-reserve") return Response.json(await reservePublic(db,input.client,input as unknown as Record<string,unknown>));
       if (action === "/public-commit") return Response.json(await commitPublic(db,input.client,input as unknown as Record<string,unknown>));

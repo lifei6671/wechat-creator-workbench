@@ -49,6 +49,88 @@ const checkpoint = (db, client, feed, roots = []) => gcCheckpoint(db, client, {
   capability: 1, complete: true, barrierPersisted: true, roots,
 });
 
+test("unchanged conditional feeds and identical checkpoints do not replan or rewrite metadata", async t => {
+  const { db, client, now, hash } = await fixture(t);
+  const first = await gcFeed(db, client, now);
+  await checkpoint(db, client, first, [hash(1), hash(2)]);
+  const current = await gcFeed(db, client, now);
+  const statements = [];
+  const counted = { async batch(input) { statements.push(...input.map(([sql]) => sql)); return db.batch(input); } };
+  assert.equal(await gcFeed(counted, client, now + 300000, current.etag), null);
+  assert.deepEqual(await checkpoint(counted, client, current, [hash(2), hash(1)]), { accepted: true });
+  assert.ok(statements.every(sql => sql.startsWith("SELECT")), statements.join("\n"));
+  assert.ok(statements.every(sql => !sql.includes("image_gc_live_hashes") && !sql.includes("image_gc_copies")));
+  const failed = { async batch() { throw Error("D1 unavailable"); } };
+  await assert.rejects(gcFeed(failed, client, now, current.etag), /D1 unavailable/);
+  await db.batch([["UPDATE sync_devices SET revoked_at=1 WHERE id=?", client.deviceId]]);
+  await assert.rejects(gcFeed(db, client, now, current.etag), { code: "invalid_device" });
+});
+
+test("a thirty-day retention deadline replans even without any entity or device change", async t => {
+  const { db, client, now } = await fixture(t);
+  await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.createdAt',?+CAST(substr(entity_id,8) AS INTEGER)) WHERE entity_type='image_render'", now - 29 * 86400000]]);
+  const first = await gcFeed(db, client, now);
+  assert.deepEqual(first.candidates, []);
+  assert.equal(await gcFeed(db, client, now + 86400000 - 1, first.etag), null);
+  const expired = await gcFeed(db, client, now + 86400000, first.etag);
+  assert.ok(expired);
+  assert.deepEqual(expired.candidates.map(copy => copy.id), ["copy-0"]);
+  assert.equal(expired.copies.find(copy => copy.id === "copy-0").dueAt, now + 86400000 + IMAGE_GC_WAIT_MS);
+});
+
+test("text-only updates refresh the barrier without rebuilding image references, and epoch changes replan", async t => {
+  const { db, client, now } = await fixture(t);
+  const first = await gcFeed(db, client, now);
+  await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.contentMd','new text') WHERE entity_type='entry' AND entity_id='article'"]]);
+  const updated = await gcFeed(db, client, now + 60000, first.etag);
+  assert.ok(updated);
+  assert.notEqual(updated.roundId, first.roundId);
+  assert.deepEqual(updated.candidates, first.candidates);
+  const [[planning]] = await db.batch([["SELECT evaluated_at FROM image_gc_state"]]);
+  assert.equal(planning.evaluated_at, now);
+  await db.batch([["UPDATE sync_identity SET epoch='new-epoch'"]]);
+  const newEpoch = await gcFeed(db, { ...client, epoch: "new-epoch" }, now + 120000, updated.etag);
+  assert.deepEqual(newEpoch.candidates, []);
+  assert.equal(newEpoch.copies.find(copy => copy.id === "copy-0").state, "live");
+});
+
+test("checkpoint root deltas and device revocation invalidate planning without losing other device roots", async t => {
+  const { db, client, second, now, hash } = await fixture(t, 2);
+  const first = await gcFeed(db, client, now);
+  await checkpoint(db, client, first, [hash(0), hash(1)]);
+  await checkpoint(db, second, first, [hash(0)]);
+  const protectedFeed = await gcFeed(db, client, now);
+  assert.equal(protectedFeed.copies.find(copy => copy.id === "copy-0").state, "live");
+  await checkpoint(db, client, protectedFeed, [hash(1), hash(2)]);
+  const [[rows]] = await db.batch([["SELECT group_concat(sha256,',') AS hashes FROM (SELECT sha256 FROM image_gc_checkpoint_roots WHERE device_id=? ORDER BY sha256)", client.deviceId]]);
+  assert.equal(rows.hashes, [hash(1), hash(2)].join(","));
+  const otherProtects = await gcFeed(db, client, now, protectedFeed.etag);
+  assert.equal(otherProtects.copies.find(copy => copy.id === "copy-0").state, "live");
+  await db.batch([["UPDATE sync_devices SET revoked_at=1 WHERE id=?", second.deviceId]]);
+  const unprotected = await gcFeed(db, client, now, otherProtects.etag);
+  assert.equal(unprotected.copies.find(copy => copy.id === "copy-0").state, "waiting");
+});
+
+test("copy state, public URL, private head and job changes invalidate conditional feed data", async t => {
+  const { db, client, now } = await fixture(t);
+  let previous = await gcFeed(db, client, now);
+  for (const statement of [
+    ["UPDATE image_gc_copies SET state='restoring' WHERE id='copy-0'"],
+    ["INSERT INTO image_gc_public_locations VALUES('copy-0','https://images.example/first',NULL)"],
+    ["UPDATE image_gc_public_locations SET public_url='https://images.example/second' WHERE copy_id='copy-0'"],
+    ["INSERT INTO image_gc_private_heads SELECT source_sha256,id FROM image_gc_copies WHERE id='copy-0'"],
+    ["INSERT INTO image_gc_jobs(id,copy_id,generation,round_id,executor,state,created_at) VALUES('conditional-job','copy-0','generation-1',?,?,'claimed',0)", previous.roundId, client.deviceId],
+    ["UPDATE image_gc_jobs SET state='backing_up' WHERE id='conditional-job'"],
+    ["DELETE FROM image_gc_public_locations WHERE copy_id='copy-0'"],
+  ]) {
+    await db.batch([statement]);
+    const next = await gcFeed(db, client, now, previous.etag);
+    assert.ok(next, statement[0]);
+    assert.notEqual(next.etag, previous.etag, statement[0]);
+    previous = next;
+  }
+});
+
 test("completed offline public uploads register idempotently without changing URLs or admitting retired generations", async t => {
   const { db, client, now, hash } = await fixture(t);
   const input = { copyId: "offline-copy", generation: "offline-generation", sha256: hash(0), contentSha256: "c".repeat(64),

@@ -254,8 +254,7 @@ export async function gcExpirePrivate(db: Database, store: BlobStore, client: Cl
      AND ((j.restored_copy_id IS NOT NULL AND EXISTS(SELECT 1 FROM image_gc_private_heads h
        JOIN image_gc_copies c ON c.id=h.copy_id WHERE h.sha256=? AND c.state='live' AND c.created_epoch=?))
        OR (NOT EXISTS(SELECT 1 FROM image_gc_live_hashes WHERE sha256=?)
-         AND NOT EXISTS(SELECT 1 FROM image_gc_checkpoints p JOIN sync_devices d ON d.id=p.device_id,json_each(p.roots_json) root
-           WHERE d.revoked_at IS NULL AND root.value=?)
+         AND NOT EXISTS(SELECT 1 FROM image_gc_active_checkpoint_roots p WHERE p.sha256=?)
          AND NOT EXISTS(SELECT 1 FROM image_gc_recovery_hashes r WHERE r.sha256=? AND r.origin_copy_id<>j.copy_id))) RETURNING id`,
       jobId, job.generation, timestamp, ...credentials(client), job.source_sha256, job.epoch,
       job.source_sha256, job.source_sha256, job.source_sha256],

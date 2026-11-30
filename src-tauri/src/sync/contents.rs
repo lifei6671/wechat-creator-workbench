@@ -24,6 +24,7 @@ const MAX_GROUP: usize = 256;
 mod canvas_conflicts;
 mod image_conflicts;
 mod image_gc;
+pub(super) use image_gc::CachedFeed as ImageGcFeedCache;
 pub(crate) use image_gc::{protect as protect_image_versions,public_request as image_public_request,public_backup as image_public_backup,restore_blob as restore_image_blob};
 #[cfg(test)]
 mod image_tests;

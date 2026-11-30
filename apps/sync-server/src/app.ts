@@ -174,7 +174,12 @@ export function createApp(db: Database, blobs: BlobStore, setupSecret: string | 
     return c.json(await getEntity(db, entityType(c.req.param("type")), id(c.req.param("id"))));
   });
   app.post("/v1/sync/image-gc/import",smallBody,async c=>c.json(await gcImportHistory(db,c.get("client"),await json(c))));
-  app.get("/v1/sync/image-gc", async c => c.json(await gcFeed(db, c.get("client"))));
+  app.get("/v1/sync/image-gc", async c => {
+    const known = c.req.header("If-None-Match");
+    const feed = await gcFeed(db, c.get("client"), Date.now(), known);
+    c.header("ETag", feed?.etag ?? known!);
+    return feed ? c.json(feed) : c.body(null, 304);
+  });
   app.post("/v1/sync/image-gc/checkpoint", limitBody(MAX_PUSH_BYTES), async c =>
     c.json(await gcCheckpoint(db, c.get("client"), await json(c))));
   app.post("/v1/sync/image-gc/protect", limitBody(MAX_PUSH_BYTES), async c => {

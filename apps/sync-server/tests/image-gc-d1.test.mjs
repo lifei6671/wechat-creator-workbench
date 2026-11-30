@@ -31,8 +31,8 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   await rpc("/sql", [["UPDATE sync_identity SET claimed=1,seed_status='ready'"], ["INSERT INTO sync_devices(id,name,token_hash,created_at,revoked_at) VALUES('gc-device','GC device',?,0,NULL)", "a".repeat(64)]]);
   const [[state]] = await rpc("/sql", [["SELECT * FROM sync_watermarks"]]);
   const client = { instanceId: state.instance_id, epoch: state.epoch, deviceId: "gc-device", tokenHash: "a".repeat(64) };
-  // Match the production incident size, then double it. Budget the actual D1
-  // rows_read of the complete handler, including unchanged repeated feeds.
+  // Existing unmanaged copies retain their linear compatibility budget.
+  // Managed graphs and repeated multi-device cycles are budgeted in image-gc-performance.test.mjs.
   for (const size of [754, 1508]) {
     await rpc("/sql", [[`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?)
       INSERT INTO image_gc_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)

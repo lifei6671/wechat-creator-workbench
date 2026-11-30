@@ -404,6 +404,27 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
         super::super::run(&db, &assets, &sync).await.unwrap();
         assert_eq!(requests(&url).await, acknowledged);
     }
+    async fn trace(url: &str) -> Vec<Value> {
+        reqwest::get(format!("{url}__test/gc-trace")).await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap()
+    }
+    trace(&url).await;
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    assert_eq!(requests(&url).await, acknowledged);
+    let unchanged = trace(&url).await;
+    let conditional = unchanged.iter().find(|request| request["path"] == "/v1/sync/image-gc").unwrap();
+    assert_eq!(conditional["status"], 304);
+    assert!(conditional["known"].is_string());
+    assert!(unchanged.iter().filter(|request| request["path"] == "/v1/meta").count() <= 4);
+    assert_eq!(unchanged.iter().filter(|request| request["path"] == "/v1/sync/pull").count(), 2);
+    for status in [429, 500] {
+        reqwest::get(format!("{url}__test/gc-fail?status={status}")).await.unwrap().error_for_status().unwrap();
+        assert_eq!(super::super::run(&db, &assets, &sync).await.unwrap_err().code(), "SYNC_HTTP");
+        assert!(trace(&url).await.iter().any(|request| request["status"] == status));
+        db.set_setting("gc-outage-local-save", &status).unwrap();
+        assert_eq!(db.setting::<i32>("gc-outage-local-save").unwrap(), Some(status));
+        requests(&url).await;
+    }
     db.write(|conn| {
         conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('changed','article','Changed','draft','body',0,0)", [])?;
         Ok(())
@@ -420,6 +441,14 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
     assert_eq!(requests(&url).await, acknowledged);
     super::super::run(&db, &assets, &sync).await.unwrap();
     assert_eq!(requests(&url).await, acknowledged);
+    reqwest::get(format!("{url}__test/gc-legacy")).await.unwrap().error_for_status().unwrap();
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    trace(&url).await;
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    let legacy = trace(&url).await;
+    let feed = legacy.iter().find(|request| request["path"] == "/v1/sync/image-gc").unwrap();
+    assert_eq!(feed["status"], 200);
+    assert!(feed["known"].is_null());
 }
 
 #[tokio::test]
