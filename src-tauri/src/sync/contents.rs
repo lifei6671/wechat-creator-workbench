@@ -162,6 +162,7 @@ struct Version {
 
 struct Remote<'a> {
     image_gc: u32,
+    image_public_registration: u32,
     sync: &'a SyncConnection,
     base: Url,
     token: String,
@@ -176,6 +177,7 @@ impl<'a> Remote<'a> {
         if meta.image_version_gc!=1 && adopted {return Err(AppError::new("SYNC_SERVER_UPDATE","此工作区已启用图片回收，请更新同步服务后继续同步"));}
         Ok(Self {
             image_gc: meta.image_version_gc,
+            image_public_registration: meta.image_public_registration,
             sync,
             base,
             token,
@@ -1596,6 +1598,7 @@ async fn recovery_remote<'a>(db: &Workspace, sync: &'a SyncConnection) -> Result
         .ok_or_else(reauth)?;
     Ok(Remote {
         image_gc: meta.image_version_gc,
+        image_public_registration: meta.image_public_registration,
         sync,
         base,
         token,

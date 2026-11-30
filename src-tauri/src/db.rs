@@ -126,6 +126,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0037_asset_lifecycle.sql"),
     include_str!("../migrations/0038_image_canvas.sql"),
     include_str!("../migrations/0039_image_version_cleanup.sql"),
+    include_str!("../migrations/0040_image_public_registration.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 

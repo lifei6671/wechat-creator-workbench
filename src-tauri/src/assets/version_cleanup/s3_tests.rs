@@ -2,6 +2,55 @@ use super::*;
 use crate::assets::s3::{Secret, Target};
 use std::io::Cursor;
 
+#[test]
+fn interrupted_public_uploads_migrate_to_a_durable_tenant_scoped_registration_queue() {
+    let (root, db, assets) = crate::assets::tests::setup();
+    let source = assets
+        .import_canvas(&db, "Original", &crate::assets::tests::png())
+        .unwrap();
+    db.maintenance(|conn| {
+        conn.execute("INSERT INTO sync_binding(id,url,instance_id,epoch,device_id) VALUES(1,'http://localhost/','instance','epoch','device')", [])?;
+        for (copy, namespace) in [("pending-copy", "instance-epoch"), ("foreign-copy", "other-epoch")] {
+            conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote)
+                SELECT ?1,sha256,'profile','scope',?2,'generation',sha256,bytes,'https://images.example/old.webp','uploading',1 FROM assets WHERE id=?3",
+                params![copy,format!("prefix/wcbgc-s3-{namespace}-generation.webp"),source])?;
+        }
+        conn.execute_batch("DROP TABLE image_public_registration; PRAGMA user_version=39;")?;
+        Ok(())
+    }).unwrap();
+    drop(assets);
+    drop(db);
+    let reopened = Workspace::open(&root.path().join("content.db")).unwrap();
+    reopened
+        .read(|conn| {
+            let mut query =
+                conn.prepare("SELECT copy_id,instance_id,epoch FROM image_public_registration")?;
+            let rows = query
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                rows,
+                vec![("pending-copy".into(), "instance".into(), "epoch".into())]
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT state FROM image_public_copies WHERE id='pending-copy'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "uploading"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires the isolated native-client S3 emulator"]
 async fn managed_s3_cleanup_restores_an_inflight_generation_before_external_delivery() {

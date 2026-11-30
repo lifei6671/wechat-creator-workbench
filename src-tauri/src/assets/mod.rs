@@ -988,7 +988,7 @@ impl Assets {
                 if same {Some(previous)}else{version_cleanup::s3::resolve_upload(db,&upload.profile,&previous).await?;None}
             } else {None};
             let value=if let Some(previous)=previous {previous}else{
-                version_cleanup::s3::reserve(db,&upload.profile,hash,&content_hash,bytes.len(),format.extensions_str()[0]).await?
+                version_cleanup::s3::reserve(db,&upload.profile,hash,&content_hash,bytes.len(),format.extensions_str()[0])?
             };
             key=value.key.clone().into();Some(value)
         } else {None};
@@ -1010,7 +1010,7 @@ impl Assets {
                     let version=version_cleanup::s3::put(&store,&managed,format.to_mime_type(),bytes.clone()).await?;
                     let readback=store.get(&key).await?;
                     if readback!=bytes {return Err(AppError::new("IMAGE_CLEANUP_CHANGED","图床上传回读与原数据不一致"));}
-                    version_cleanup::s3::committed(db,&managed,version).await
+                    version_cleanup::s3::committed(db,&managed,version)
                 } else {store.put(&key, format.to_mime_type(), bytes).await}
             } => result,
             () = self.uploads_stopped.cancelled() => Err(AppError::new("UPLOAD_UNCERTAIN", "退出前上传未结束，可手动重试")),

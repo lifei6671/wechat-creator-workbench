@@ -3,6 +3,381 @@ use crate::sync::{ConnectWith, connect, create_access_key};
 use std::io::Cursor;
 
 #[tokio::test]
+#[ignore = "requires the isolated native-client S3 emulator"]
+async fn r2_upload_ignores_sync_outage_and_registers_safely_after_reopen() {
+    let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();
+    let setup = std::env::var("WCB_SYNC_TEST_SETUP").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let db_path = root.path().join("sync.db");
+    let db = Workspace::open(&db_path).unwrap();
+    let assets_path = root.path().join("assets");
+    let assets = Assets::new(assets_path.clone(), &db).unwrap();
+    let sync = super::super::SyncConnection::new().unwrap();
+    let binding = connect(
+        &db,
+        &sync,
+        &url,
+        "Offline uploads",
+        ConnectWith::Claim,
+        &setup,
+    )
+    .await
+    .unwrap();
+    assets
+        .configure(
+            &db,
+            Some(crate::assets::s3::Target {
+                endpoint: url.trim_end_matches('/').into(),
+                region: "auto".into(),
+                bucket: "gc-bucket".into(),
+                prefix: "offline".into(),
+                public_base: format!("{}gc-bucket", url),
+            }),
+            Some(crate::assets::s3::Secret {
+                access_key: "test".into(),
+                secret_key: "test-secret".into(),
+            }),
+            None,
+        )
+        .unwrap();
+    let profile: String = db
+        .read(|conn| {
+            Ok(
+                conn.query_row("SELECT credential_ref FROM storage_profiles", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    struct Keys<'a>(&'a Workspace, crate::sync::Binding, String);
+    impl Drop for Keys<'_> {
+        fn drop(&mut self) {
+            let _ = self.1.key(self.0).unwrap().delete_credential();
+            let _ = keyring::Entry::new("io.github.lifei6671.wechat-creator-workbench.s3", &self.2)
+                .unwrap()
+                .delete_credential();
+        }
+    }
+    let _keys = Keys(&db, binding, profile);
+    sync_once(&db, &assets, &sync).await.unwrap();
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(8, 6)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let original = assets
+        .import_canvas(&db, "Original", png.get_ref())
+        .unwrap();
+    db.write(|conn| {
+        conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('article','article','Article','draft','',0,0)", [])?;
+        Ok(())
+    }).unwrap();
+    let project =
+        crate::image_canvas::open_project(&db, &assets, "article", &format!("asset://{original}"))
+            .await
+            .unwrap();
+    let mut outputs = Vec::new();
+    for index in 0..8 {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            6,
+            image::Rgba([index + 1, 100, 20, 255]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let render = crate::db::id();
+        let output = crate::image_canvas::prepare_render(
+            &db,
+            &assets,
+            &render,
+            project["id"].as_str().unwrap(),
+            1,
+            &json!({"format":"png","scale":1,"quality":0.9,"jpegBackground":"#ffffff"}),
+            png.get_ref(),
+        )
+        .unwrap();
+        crate::image_canvas::commit_render(&db, &render, None).unwrap();
+        db.write(|conn| {
+            conn.execute(
+                "UPDATE image_renders SET created_at=?2 WHERE id=?1",
+                params![render, crate::db::now() - 40 * 86400000 + index as i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        outputs.push(output["outputAssetId"].as_str().unwrap().to_owned());
+    }
+    db.write(|conn| {
+        let content = format!("![kept](asset://{})", outputs[0]);
+        conn.execute(
+            "UPDATE entries SET content_md=?1,status='published' WHERE id='article'",
+            [&content],
+        )?;
+        crate::assets::references::sync_entry(conn, "article", &content)?;
+        Ok(())
+    })
+    .unwrap();
+    async fn control(url: &str, action: &str) {
+        reqwest::Client::new()
+            .post(format!("{url}__test/{action}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    async fn stats(url: &str) -> Value {
+        reqwest::get(format!("{url}__test/upload-stats"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    async fn sync_once(
+        db: &Workspace,
+        assets: &Assets,
+        sync: &super::super::SyncConnection,
+    ) -> Result<()> {
+        super::super::run(db, assets, sync).await?;
+        super::super::apply_received(db)?;
+        Ok(())
+    }
+    // Reproduce an older client's cloud reservation whose commit has not arrived.
+    let profile = db
+        .read(crate::assets::s3::Profile::active)
+        .unwrap()
+        .unwrap();
+    let legacy_data = assets
+        .read_canvas_original(&db, &format!("asset://{}", outputs[3]))
+        .await
+        .unwrap();
+    let legacy_hash = super::super::digest(&legacy_data);
+    let prefix = db
+        .read(|conn| {
+            Ok(profile.target.key(
+                &crate::db::workspace_id(conn)?,
+                &format!("wcbgc/{}/", profile.id),
+            ))
+        })
+        .unwrap();
+    let scope = crate::assets::version_cleanup::s3::scope(&profile);
+    let legacy = super::super::image_public_request(
+        &db,
+        "public/reserve",
+        json!({
+            "sha256":legacy_hash,"contentSha256":legacy_hash,"scope":scope,"prefix":prefix,
+            "bytes":legacy_data.len(),"format":"png"
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db.maintenance(|conn| {
+        conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote)
+            VALUES(?1,?2,?3,?4,?5,?6,?2,?7,?8,'uploading',1)",
+            params![legacy["copyId"].as_str().unwrap(),legacy_hash,profile.id,scope,legacy["key"].as_str().unwrap(),legacy["generation"].as_str().unwrap(),legacy_data.len() as i64,profile.target.public_url(legacy["key"].as_str().unwrap())])?;
+        Ok(())
+    }).unwrap();
+    control(&url, "upload-offline").await;
+    for asset in std::iter::once(&original).chain(outputs.iter()) {
+        crate::assets::version_cleanup::s3::acceptance_upload(&assets, &db, asset)
+            .await
+            .unwrap();
+    }
+    let state = stats(&url).await;
+    assert_eq!(
+        state["syncRequests"], 0,
+        "Uploading must not contact the unavailable sync service"
+    );
+    assert_eq!(state["puts"], 9);
+    assert_eq!(state["deletes"], 0);
+    let links: Vec<(String, String)> = db
+        .read(|conn| {
+            let mut query =
+                conn.prepare("SELECT sha256,public_url FROM asset_locations ORDER BY sha256")?;
+            Ok(query
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert_eq!(links.len(), 9);
+    // A separate workspace connection must recover the queue from persisted state.
+    let reopened = Workspace::open(&db_path).unwrap();
+    let reopened_assets = Assets::new(assets_path, &reopened).unwrap();
+    let pending = |workspace: &Workspace| {
+        workspace
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT count(*) FROM image_public_registration", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(pending(&reopened), 8);
+    assert_eq!(
+        sync_once(&reopened, &reopened_assets, &sync)
+            .await
+            .unwrap_err()
+            .code(),
+        "SYNC_HTTP"
+    );
+    reopened_assets
+        .maintain_image_versions(&reopened, crate::db::now())
+        .unwrap();
+    reopened_assets
+        .maintain_public_versions(&reopened)
+        .await
+        .unwrap();
+    assert_eq!(pending(&reopened), 8);
+    assert_eq!(stats(&url).await["deletes"], 0);
+    control(&url, "upload-online").await;
+    control(&url, "upload-legacy").await;
+    sync_once(&reopened, &reopened_assets, &sync).await.unwrap();
+    assert_eq!(
+        pending(&reopened),
+        8,
+        "Older servers must leave new objects protected"
+    );
+    control(&url, "upload-current").await;
+    assert_eq!(
+        sync.meta(&url::Url::parse(&url).unwrap())
+            .await
+            .unwrap()
+            .image_public_registration,
+        1
+    );
+    let ready = reopened.read(|conn| {
+        let mut query = conn.prepare("SELECT c.state,c.remote,p.instance_id=b.instance_id,p.epoch=b.epoch FROM image_public_registration p JOIN image_public_copies c ON c.id=p.copy_id CROSS JOIN sync_binding b")?;
+        Ok(query.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).unwrap();
+    assert!(
+        ready.iter().all(|row| row.0 == "live" && row.2 && row.3),
+        "{ready:?}"
+    );
+    reopened.write(|conn| {
+        let content = format!("![older upload](asset://{})", outputs[3]);
+        conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('older-reference','article','Recovered upload','draft',?1,0,0)", [&content])?;
+        crate::assets::references::sync_entry(conn, "older-reference", &content)
+    }).unwrap();
+    let pin_hash: String = reopened
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT sha256 FROM assets WHERE id=?1",
+                [&outputs[2]],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    reqwest::Client::new()
+        .post(format!("{url}__test/upload-pause-registration"))
+        .json(&json!({"sha256":pin_hash}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let (registered, ()) = tokio::join!(sync_once(&reopened, &reopened_assets, &sync), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while stats(&url).await["registrationWaiting"] != true {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        reopened
+            .write(|conn| {
+                conn.execute(
+                    "INSERT INTO image_version_protection VALUES(?1,'external','',0)",
+                    [&pin_hash],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        control(&url, "upload-release-registration").await;
+    });
+    registered.unwrap();
+    assert_eq!(
+        pending(&reopened),
+        1,
+        "A pin added during registration must remain durably queued"
+    );
+    for _ in 0..2 {
+        sync_once(&reopened, &reopened_assets, &sync).await.unwrap();
+    }
+    assert!(
+        reopened
+            .read(|conn| Ok(conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sync_dirty)",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?))
+            .unwrap()
+    );
+    let remaining = reopened.read(|conn| {
+        let mut query = conn.prepare("SELECT c.id,c.state,c.sha256 FROM image_public_registration p JOIN image_public_copies c ON c.id=p.copy_id")?;
+        Ok(query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).unwrap();
+    assert_eq!(pending(&reopened), 0, "{remaining:?}");
+    assert_eq!(
+        stats(&url).await["puts"],
+        9,
+        "Metadata retry must not upload another physical object"
+    );
+    for (hash, public) in &links {
+        let actual: String = reopened
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT public_url FROM asset_locations WHERE sha256=?1",
+                    [hash],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            &actual, public,
+            "Registration must preserve the delivered URL"
+        );
+    }
+    control(&url, "gc-s3-due").await;
+    for _ in 0..2 {
+        sync_once(&reopened, &reopened_assets, &sync).await.unwrap();
+    }
+    reopened_assets
+        .maintain_public_versions(&reopened)
+        .await
+        .unwrap();
+    let unused = reopened
+        .read(|conn| {
+            let hash: String = conn.query_row(
+                "SELECT sha256 FROM assets WHERE id=?1",
+                [&outputs[1]],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::to_value(
+                crate::assets::version_cleanup::scan_remote(conn, crate::db::now())?
+                    .files
+                    .into_iter()
+                    .filter(|f| f.sha256 == hash)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        stats(&url).await["deletes"],
+        1,
+        "Only the unused old render is eligible: {unused}"
+    );
+    for asset in [&original, &outputs[0], &outputs[2]] {
+        let public: String = reopened.read(|conn| Ok(conn.query_row("SELECT l.public_url FROM asset_locations l JOIN assets a ON a.sha256=l.sha256 WHERE a.id=?1", [asset], |r| r.get(0))?)).unwrap();
+        assert!(reqwest::get(public).await.unwrap().status().is_success());
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires an isolated fresh sync service from native-client.mjs"]
 async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
     let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();
@@ -325,8 +700,10 @@ async fn managed_s3_remote_retirement_converges_before_another_device_exports() 
         })
         .unwrap();
     assert_ne!(hash, content);
-    super::super::exchange(&a, &a_assets, &sync).await.unwrap();
+    super::super::run(&a, &a_assets, &sync).await.unwrap();
     super::super::apply_received(&a).unwrap();
+    // The initial seed has no GC feed; its next normal round adopts the upload.
+    super::super::run(&a, &a_assets, &sync).await.unwrap();
     super::super::exchange(&b, &b_assets, &sync).await.unwrap();
     super::super::apply_received(&b).unwrap();
     assert!(

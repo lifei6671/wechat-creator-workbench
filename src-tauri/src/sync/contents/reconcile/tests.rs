@@ -192,7 +192,7 @@ async fn regression_frozen_oversized_outbox_is_rejected_without_blocking_later_e
             .unwrap();
         }
         let sync = SyncConnection::new().unwrap();
-        let remote = Remote { image_gc: 0,
+        let remote = Remote { image_gc: 0, image_public_registration: 0,
             sync: &sync,
             base: "http://127.0.0.1:1/".parse().unwrap(),
             token: String::new(),

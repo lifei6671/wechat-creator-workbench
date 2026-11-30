@@ -40,6 +40,17 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
       ["INSERT INTO image_gc_private_heads SELECT source_sha256,id FROM image_gc_copies WHERE scope='cost'"]]);
     const [indexes] = await rpc("/sql", [["PRAGMA index_list('image_gc_private_heads')"]]);
     assert.equal(indexes.length, 1, "Budget the existing primary-key schema without an extra index");
+    const registration = { client, copyId: "offline-cost", generation: "offline-cost-generation", sha256: "d".repeat(64),
+      contentSha256: "e".repeat(64), scope: "f".repeat(64), bytes: 1, publicUrl: "https://images.example/offline.webp", version: null, protected: false,
+      key: `cost/wcbgc-s3-${client.instanceId}-${client.epoch}-offline-cost-generation.webp` };
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const { result, queries } = await rpc("/register-cost", registration);
+      assert.equal(result.copyId, registration.copyId);
+      const reads = queries.reduce((sum, query) => sum + query.rowsRead, 0);
+      assert.ok(reads <= 64, `Public registration read ${reads} rows with ${size} existing copies`);
+      t.diagnostic(`Public registration with ${size} existing copies, repeat ${repeat}: ${reads} rows read`);
+    }
+    await rpc("/sql", [["DELETE FROM image_gc_public_locations WHERE copy_id='offline-cost'"], ["DELETE FROM image_gc_copies WHERE id='offline-cost'"]]);
     for (let repeat = 0; repeat < 2; repeat++) {
       const { feed, queries } = await rpc("/feed-cost", { client, timestamp: Date.now() });
       assert.equal(feed.copies.length, size);
@@ -96,5 +107,44 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   await rpc("/public-restored",{client,jobId:publicJob.id,copyId:replacement.copyId});
   await rpc("/sql",[["UPDATE image_gc_jobs SET expires_at=0 WHERE id=?",publicJob.id]]);
   assert.equal((await rpc("/public-expire",{client,jobId:publicJob.id})).expired,true);
+
+  let revision = 0;
+  for (const size of [1000, 2000]) {
+    await rpc("/sql", [
+      [`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?)
+        INSERT OR IGNORE INTO sync_entities SELECT 'asset',printf('published-cost-%04d',x),1,
+        json_object('sha256',printf('%064x',x+10000),'kind','original'),NULL,0 FROM n`, size],
+      [`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?)
+        INSERT OR IGNORE INTO image_gc_protections SELECT printf('%064x',x+10000),'published','other-article',0 FROM n`, size],
+    ]);
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const [[watermarks]] = await rpc("/sql", [["SELECT * FROM sync_watermarks"]]);
+      const operation = { operationId: `publication-${size}-${repeat}`, mutations: [{ entityType: "entry", entityId: "published-cost-article",
+        baseRevision: revision, operation: "upsert", payload: { kind: "article", title: "Published", status: "published",
+          contentMd: `updated-${revision}`, assetIds: ["published-cost-0001", "published-cost-0001"], coverAssetId: "published-cost-0002" } }] };
+      const { result, queries } = await rpc("/apply-cost", { client, cursor: watermarks.head_cursor, operation });
+      assert.equal(result.status, "applied", JSON.stringify(result));
+      revision++;
+      const entityWrite = queries.find(query => query.sql.startsWith("INSERT INTO sync_entities"));
+      assert.ok(entityWrite.rowsRead <= 64, `Publication entity write read ${entityWrite.rowsRead} rows for ${size} unrelated assets/pins`);
+      const total = queries.reduce((sum, query) => sum + query.rowsRead, 0);
+      assert.ok(total <= size * 18 + 1000, `Published push exceeded the whole-operation linear budget: ${total} rows for ${size} assets/pins`);
+      t.diagnostic(`Published push with ${size} unrelated assets/pins, repeat ${repeat}: ${entityWrite.rowsRead} entity-write rows; ${total} total rows`);
+    }
+  }
+  const [pins] = await rpc("/sql", [["SELECT sha256 FROM image_gc_protections WHERE owner='published-cost-article' ORDER BY sha256"]]);
+  assert.equal(pins.length, 2);
+  const [triggers] = await rpc("/sql", [["SELECT sql FROM sqlite_schema WHERE name IN ('image_gc_publish_old','image_gc_publish_new','image_gc_publish_update')"]]);
+  assert.equal(triggers.length, 3);
+  for (const trigger of triggers) {
+    const sql = trigger.sql.replaceAll("\r\n", "\n");
+    const select = sql.slice(sql.indexOf("SELECT DISTINCT"), sql.indexOf(";\nEND"))
+      .replaceAll(/(?:OLD|NEW)\.payload_json/g, "?1").replaceAll(/(?:OLD|NEW)\.entity_id/g, "?2");
+    const [plan] = await rpc("/sql", [["EXPLAIN QUERY PLAN " + select,
+      JSON.stringify({ assetIds: ["published-cost-0001"], coverAssetId: "published-cost-0002" }), "published-cost-article"]]);
+    assert.ok(plan.some(row => /SEARCH a USING .*\(entity_type=\? AND entity_id=\?\)/.test(row.detail)), JSON.stringify(plan));
+    assert.ok(plan.some(row => /SEARCH p USING .*\(sha256=\? AND reason=\? AND owner=\?\)/.test(row.detail)), JSON.stringify(plan));
+    assert.ok(!plan.some(row => /SCAN [ap](?: |$)/.test(row.detail)), JSON.stringify(plan));
+  }
 
 });

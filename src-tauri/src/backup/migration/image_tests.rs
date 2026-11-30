@@ -322,7 +322,7 @@ async fn legacy_migration_package_without_image_canvas_tables_is_still_accepted(
     let old = Connection::open(&legacy).unwrap();
     old.execute_batch("DROP TABLE image_project_assets;DROP TABLE image_render_receipts;DROP TABLE image_renders;DROP TABLE image_render_staging;DROP TABLE image_editor_state;DROP TABLE image_projects;").unwrap();
     old.execute_batch("DROP TRIGGER image_published_old;DROP TRIGGER image_published_deleted;DROP TRIGGER image_published_link;DROP TRIGGER image_published_cover;DROP TABLE image_version_cleanup;DROP TABLE image_version_protection;").unwrap();
-    old.execute_batch("DROP TRIGGER protect_public_asset_insert;DROP TRIGGER protect_public_asset_update;DROP TABLE image_public_copies;DROP TABLE image_gc_remote;DROP TABLE image_gc_barriers;").unwrap();
+    old.execute_batch("DROP TRIGGER protect_public_asset_insert;DROP TRIGGER protect_public_asset_update;DROP TABLE image_public_registration;DROP TABLE image_public_copies;DROP TABLE image_gc_remote;DROP TABLE image_gc_barriers;").unwrap();
     let lifecycle=include_str!("../../../migrations/0037_asset_lifecycle.sql");
     old.execute_batch(&lifecycle[lifecycle.find("CREATE TRIGGER protect_public_asset_insert").unwrap()..lifecycle.find("CREATE TABLE backup_asset_manifests").unwrap()]).unwrap();
     old.pragma_update(None, "user_version", 37)

@@ -11,6 +11,7 @@ import { openSqlite } from "../dist/adapters/sqlite.js";
 import { localFiles } from "../dist/adapters/local-files.js";
 
 const cases = [
+  "r2_upload_ignores_sync_outage_and_registers_safely_after_reopen",
   "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds",
   "url_change_between_aliases_preserves_pending_sync",
   "managed_s3_remote_retirement_converges_before_another_device_exports",
@@ -39,10 +40,35 @@ for (const testName of selected) {
   const app = createApp(db, await localFiles(join(directory, "blobs")), setup);
   const objects=new Map();
   const gcRequests = [];
+  const uploadStats = { syncRequests: 0, puts: 0, deletes: 0 };
+  let uploadSyncOffline = false, uploadLegacyServer = false;
+  let pauseRegistrationHash = null, registrationWaiting = false, releaseRegistration;
   let staleCheckpoint = false;
   let pauseDelete=false,deleteWaiting=false,releaseDelete,failNextHead=false;
   const fetch = async request => {
     const path=new URL(request.url).pathname;
+    if (testName === "r2_upload_ignores_sync_outage_and_registers_safely_after_reopen") {
+      if (path === "/__test/upload-offline") { uploadSyncOffline = true; uploadStats.syncRequests = 0; return new Response(null, { status: 204 }); }
+      if (path === "/__test/upload-online") { uploadSyncOffline = false; return new Response(null, { status: 204 }); }
+      if (path === "/__test/upload-legacy") { uploadLegacyServer = true; return new Response(null, { status: 204 }); }
+      if (path === "/__test/upload-current") { uploadLegacyServer = false; return new Response(null, { status: 204 }); }
+      if (path === "/__test/upload-pause-registration") { pauseRegistrationHash = (await request.json()).sha256; return new Response(null, { status: 204 }); }
+      if (path === "/__test/upload-release-registration") { releaseRegistration?.(); return new Response(null, { status: 204 }); }
+      if (path === "/__test/upload-stats") return Response.json({ ...uploadStats, objects: objects.size, registrationWaiting });
+      if (path.startsWith("/v1/")) {
+        uploadStats.syncRequests++;
+        if (uploadSyncOffline) return Response.json({ error: "internal_error", detail: "D1 daily read limit" }, { status: 500 });
+        if (pauseRegistrationHash && path === "/v1/sync/image-gc/public/register" && (await request.clone().json()).sha256 === pauseRegistrationHash) {
+          pauseRegistrationHash = null; registrationWaiting = true;
+          await new Promise(resolve => { releaseRegistration = resolve; });
+          registrationWaiting = false;
+        }
+        if (uploadLegacyServer && path === "/v1/meta") {
+          const response = await app.fetch(request); const meta = await response.json(); delete meta.imagePublicRegistration;
+          return Response.json(meta, { status: response.status });
+        }
+      }
+    }
     if (testName === "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds") {
       if (path === "/__test/gc-requests") return Response.json(gcRequests.splice(0));
       if (path === "/__test/gc-stale-next-checkpoint") { staleCheckpoint = true; return new Response(null, { status: 204 }); }
@@ -55,7 +81,7 @@ for (const testName of selected) {
     if(testName==="automatic_private_cleanup_between_devices_restores_an_offline_pending_reference"&&path==="/__test/gc-due") {
       await db.batch([["UPDATE image_gc_copies SET due_at=0 WHERE state='waiting'"]]);return new Response(null,{status:204});
     }
-    if(["managed_s3_cleanup_restores_an_inflight_generation_before_external_delivery","managed_s3_remote_retirement_converges_before_another_device_exports"].includes(testName)) {
+    if(["managed_s3_cleanup_restores_an_inflight_generation_before_external_delivery","managed_s3_remote_retirement_converges_before_another_device_exports","r2_upload_ignores_sync_outage_and_registers_safely_after_reopen"].includes(testName)) {
       if(path==="/__test/gc-expiry-queue") {
         const [jobs]=await db.batch([["SELECT j.id,c.source_sha256,c.content_sha256,c.created_epoch FROM image_gc_jobs j JOIN image_gc_copies c ON c.id=j.copy_id WHERE c.backend='private' AND j.state='retired' ORDER BY j.created_at,j.id LIMIT 2"]]);
         if(jobs.length!==2) throw Error("Expected two retired private recovery jobs");
@@ -72,6 +98,7 @@ for (const testName of selected) {
       if(path.startsWith("/gc-bucket/")) {
         const key=decodeURIComponent(path.slice("/gc-bucket/".length));
         if(request.method==="PUT") {
+          uploadStats.puts++;
           const bytes=Buffer.from(await request.arrayBuffer());
           const headers={"Content-Length":String(bytes.length),ETag:'"'+createHash("sha256").update(bytes).digest("hex")+'"',"Content-Type":request.headers.get("content-type")??"application/octet-stream"};
           for(const [name,value] of request.headers) if(name.startsWith("x-amz-meta-")) headers[name]=value;
@@ -81,6 +108,7 @@ for (const testName of selected) {
         const object=objects.get(key);
         if(!object) return new Response(request.method==="HEAD"?null:'<Error><Code>NoSuchKey</Code></Error>',{status:404});
         if(request.method==="DELETE") {
+          uploadStats.deletes++;
           if(request.headers.get("if-match")!==object.headers.ETag) return new Response('<Error><Code>PreconditionFailed</Code></Error>',{status:412});
           if(pauseDelete) {pauseDelete=false;deleteWaiting=true;await new Promise(resolve=>{releaseDelete=resolve;});deleteWaiting=false;}
           objects.delete(key);return new Response(null,{status:204});

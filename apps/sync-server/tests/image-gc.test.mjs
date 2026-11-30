@@ -10,7 +10,7 @@ import { identity } from "../dist/storage.js";
 import { seed, apply } from "../dist/sync.js";
 import { gcImportHistory, gcFeed, gcCheckpoint, gcProtect, gcBeginDelete, IMAGE_GC_WAIT_MS, IMAGE_GC_RECOVERY_MS } from "../dist/image-gc.js";
 import { putManagedPrivate, privateLocation, gcRunPrivateJob, gcRestorePrivate, gcExpirePrivate } from "../dist/image-gc-store.js";
-import { reservePublic, commitPublic, backupPublic, completePublic, publicBackup, restoredPublic, expirePublic } from "../dist/image-gc-s3.js";
+import { reservePublic, registerPublic, commitPublic, backupPublic, completePublic, publicBackup, restoredPublic, expirePublic } from "../dist/image-gc-s3.js";
 import { createApp } from "../dist/app.js";
 import { localFiles } from "../dist/adapters/local-files.js";
 
@@ -47,6 +47,64 @@ async function fixture(t, devices = 1) {
 const checkpoint = (db, client, feed, roots = []) => gcCheckpoint(db, client, {
   roundId: feed.roundId, revision: feed.revision, cursor: feed.cursor,
   capability: 1, complete: true, barrierPersisted: true, roots,
+});
+
+test("completed offline public uploads register idempotently without changing URLs or admitting retired generations", async t => {
+  const { db, client, now, hash } = await fixture(t);
+  const input = { copyId: "offline-copy", generation: "offline-generation", sha256: hash(0), contentSha256: "c".repeat(64),
+    scope: "b".repeat(64), key: `uploads/wcbgc-s3-${client.instanceId}-${client.epoch}-offline-generation.webp`,
+    publicUrl: "https://images.example/immutable.webp", version: null, bytes: 100, protected: false };
+  assert.deepEqual(await registerPublic(db, client, input), { registered: true, copyId: input.copyId });
+  assert.deepEqual(await registerPublic(db, client, input), { registered: true, copyId: input.copyId });
+  await assert.rejects(registerPublic(db, client, { ...input, contentSha256: "d".repeat(64) }), { code: "gc_object_identity_changed" });
+  await assert.rejects(registerPublic(db, client, { ...input, publicUrl: "https://images.example/different.webp" }), { code: "gc_object_identity_changed" });
+  await assert.rejects(registerPublic(db, client, { ...input, key: "uploads/wcbgc-s3-another-epoch.webp" }), { code: "invalid_gc_location" });
+  const feed = await gcFeed(db, client, now);
+  assert.ok(feed.candidates.some(copy => copy.id === input.copyId));
+  await checkpoint(db, client, feed);
+  await gcBeginDelete(db, client, input.copyId, feed.roundId, now + IMAGE_GC_WAIT_MS);
+  await assert.rejects(registerPublic(db, client, input), { code: "gc_object_identity_changed" });
+  const [[copy]] = await db.batch([["SELECT c.state,p.public_url FROM image_gc_copies c JOIN image_gc_public_locations p ON p.copy_id=c.id WHERE c.id=?", input.copyId]]);
+  assert.equal(copy.state, "deleting");
+  assert.equal(copy.public_url, input.publicUrl);
+});
+
+test("delayed registration protects original bytes, current references and external publication pins", async t => {
+  const { db, client, now, hash } = await fixture(t);
+  const upload = async (name, source, protectedValue = false) => {
+    const input = { copyId: `offline-${name}`, generation: `generation-${name}`, sha256: source, contentSha256: source,
+      scope: "b".repeat(64), key: `uploads/wcbgc-s3-${client.instanceId}-${client.epoch}-generation-${name}.webp`,
+      publicUrl: `https://images.example/${name}.webp`, version: null, bytes: 100, protected: protectedValue };
+    await registerPublic(db, client, input); return input;
+  };
+  await upload("original", "f".repeat(64));
+  await upload("referenced", hash(0));
+  const pinned = await upload("pinned", hash(1));
+  await registerPublic(db, client, { ...pinned, protected: true });
+  await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.assetIds',json('[\"output-0\"]')) WHERE entity_type='entry' AND entity_id='article'"]]);
+  const feed = await gcFeed(db, client, now);
+  for (const name of ["original", "referenced", "pinned"]) {
+    assert.equal(feed.copies.find(copy => copy.id === `offline-${name}`).state, "live");
+    assert.ok(!feed.candidates.some(copy => copy.id === `offline-${name}`));
+  }
+});
+
+test("offline registration cannot commit after the submitting device is revoked", async t => {
+  const { db, client, hash } = await fixture(t);
+  const input = { copyId: "revoked-copy", generation: "revoked-generation", sha256: hash(0), contentSha256: hash(0),
+    scope: "b".repeat(64), key: `uploads/wcbgc-s3-${client.instanceId}-${client.epoch}-revoked-generation.webp`,
+    publicUrl: "https://images.example/revoked.webp", version: null, bytes: 100, protected: true };
+  let revoked = false;
+  const raced = { batch: async statements => {
+    if (!revoked && statements[0][0].includes("INSERT INTO image_gc_authorization")) {
+      revoked = true;
+      await db.batch([["UPDATE sync_devices SET revoked_at=1 WHERE id=?", client.deviceId]]);
+    }
+    return db.batch(statements);
+  } };
+  await assert.rejects(registerPublic(raced, client, input), { code: "invalid_device" });
+  const [[row]] = await db.batch([["SELECT count(*) AS copies FROM image_gc_copies WHERE id=?", input.copyId]]);
+  assert.equal(row.copies, 0);
 });
 
 test("automatic remote planning waits for every device checkpoint and the full grace period", async t => {

@@ -155,6 +155,8 @@ struct Meta {
     #[serde(default)]
     image_version_gc: u32,
     #[serde(default)]
+    image_public_registration: u32,
+    #[serde(default)]
     canvas_sync: bool,
     #[serde(default)]
     connection_recovery: bool,

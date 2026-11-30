@@ -22,7 +22,7 @@ pub(crate) struct Managed {
     pub generation: String,
 }
 
-pub(crate) async fn reserve(
+pub(crate) fn reserve(
     db: &Workspace,
     profile: &Profile,
     hash: &str,
@@ -34,50 +34,26 @@ pub(crate) async fn reserve(
     if let Some(existing) = existing {
         return Ok(existing);
     }
-    let prefix = db.read(|conn| {
-        Ok(profile
-            .target
-            .key(&workspace_id(conn)?, &format!("wcbgc/{}/", profile.id)))
-    })?;
-    let input = json!({"sha256":hash,"contentSha256":content,"scope":scope(profile),"prefix":prefix,"bytes":size,"format":extension});
-    let remote = crate::sync::contents::image_public_request(db, "public/reserve", input).await?;
-    let remote_managed = remote.is_some();
-    let (copy, generation, key) = if let Some(value) = remote {
-        (
-            value["copyId"].as_str().ok_or_else(protocol)?.to_owned(),
-            value["generation"]
-                .as_str()
-                .ok_or_else(protocol)?
-                .to_owned(),
-            value["key"].as_str().ok_or_else(protocol)?.to_owned(),
-        )
-    } else {
+    db.maintenance(|conn| {
+        let prefix = profile.target.key(&workspace_id(conn)?, &format!("wcbgc/{}/", profile.id));
+        let binding = conn.query_row("SELECT instance_id,epoch FROM sync_binding", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }).optional()?;
         let copy = id();
         let generation = id();
-        let key = format!("{prefix}wcbgc-s3-{generation}.{extension}");
-        (copy, generation, key)
-    };
-    // Old servers cannot coordinate public GC, so their new uploads remain conservatively protected.
-    let bound = db.read(|conn| {
-        Ok(
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_binding)", [], |row| {
-                row.get::<_, bool>(0)
-            })?,
-        )
-    })?;
-    let managed = !(bound && !remote_managed);
-    db.maintenance(|conn|{
+        let key = match &binding {
+            Some((instance, epoch)) => format!("{prefix}wcbgc-s3-{instance}-{epoch}-{generation}.{extension}"),
+            None => format!("{prefix}wcbgc-s3-{generation}.{extension}"),
+        };
         conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![copy,hash,profile.id,scope(profile),key,generation,content,size as i64,profile.target.public_url(&key),if managed{"uploading"}else{"legacy"},remote_managed])?;
-        if !managed {conn.execute("INSERT OR IGNORE INTO asset_public_protection VALUES(?1,?2)",params![hash,now()])?;}
-        Ok(())
-    })?;
-    Ok(Managed {
-        id: copy,
-        key,
-        generation,
+            params![copy,hash,profile.id,scope(profile),key,generation,content,size as i64,profile.target.public_url(&key),"uploading",false])?;
+        if let Some((instance, epoch)) = binding {
+            conn.execute("INSERT INTO image_public_registration VALUES(?1,?2,?3)", params![copy,instance,epoch])?;
+        }
+        Ok(Managed { id: copy, key, generation })
     })
 }
+
 pub(crate) async fn resolve_upload(
     db: &Workspace,
     profile: &Profile,
@@ -116,7 +92,7 @@ pub(crate) async fn resolve_upload(
             "图床对象归属与登记记录不一致",
         ));
     }
-    committed(db, managed, head.version_id().map(str::to_owned)).await
+    committed(db, managed, head.version_id().map(str::to_owned))
 }
 
 pub(crate) fn registered(
@@ -166,7 +142,7 @@ pub(crate) fn import_remote(conn: &rusqlite::Connection, copy: &Value, job: &Val
         }
     };
     let string = |field: &str| copy[field].as_str().ok_or_else(protocol);
-    conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,object_version,state,remote,due_at,expires_at,job_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET job_id=COALESCE(excluded.job_id,job_id),expires_at=COALESCE(excluded.expires_at,expires_at),state=excluded.state",
+    conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,object_version,state,remote,due_at,expires_at,job_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET job_id=COALESCE(excluded.job_id,job_id),expires_at=COALESCE(excluded.expires_at,expires_at),state=CASE WHEN excluded.state='uploading' AND image_public_copies.state='live' AND EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id) THEN image_public_copies.state ELSE excluded.state END",
         params![string("id")?,string("sha256")?,profile.id,string("scope")?,string("key")?,string("generation")?,string("contentSha256")?,copy["bytes"].as_i64().ok_or_else(protocol)?,url,copy["version"].as_str(),state,copy["dueAt"].as_i64(),job["expires_at"].as_i64(),job["id"].as_str()])?;
     if state == "uploading" {
         conn.execute("INSERT OR IGNORE INTO asset_locations(sha256,storage_profile_id,object_key,public_url,content_sha256) VALUES(?1,?2,?3,?4,?5)",params![string("sha256")?,profile.id,string("key")?,url,string("contentSha256")?])?;
@@ -223,27 +199,54 @@ pub(crate) async fn put(
     }
     Ok(head.version_id().map(str::to_owned))
 }
-pub(crate) async fn committed(
+pub(crate) fn committed(db: &Workspace, managed: &Managed, version: Option<String>) -> Result<()> {
+    db.maintenance(|conn| {
+        // Include reservations made by an older client before the local queue existed.
+        conn.execute("INSERT OR IGNORE INTO image_public_registration SELECT c.id,b.instance_id,b.epoch
+            FROM image_public_copies c CROSS JOIN sync_binding b WHERE c.id=?1 AND c.remote=1
+            AND instr(c.object_key,'wcbgc-s3-'||b.instance_id||'-'||b.epoch||'-'||c.generation||'.')>0", [&managed.id])?;
+        conn.execute("UPDATE image_public_copies SET state=CASE WHEN state='legacy' THEN state ELSE 'live' END,object_version=?2,error=NULL WHERE id=?1",params![managed.id,version])?;
+        // An unbound upload cannot be adopted into a connection established mid-upload.
+        conn.execute("UPDATE image_public_copies SET state='legacy' WHERE id=?1 AND remote=0
+            AND EXISTS(SELECT 1 FROM sync_binding) AND NOT EXISTS(SELECT 1 FROM image_public_registration WHERE copy_id=?1)", [&managed.id])?;
+        conn.execute("INSERT OR IGNORE INTO asset_public_protection SELECT sha256,?2 FROM image_public_copies WHERE id=?1 AND state='legacy'",params![managed.id,now()])?;
+        Ok(())
+    })
+}
+
+// Restoring an already coordinated retired object still requires its server job.
+// Ordinary uploads use the local reservation above and never call this path.
+async fn reserve_restore(
     db: &Workspace,
-    managed: &Managed,
-    version: Option<String>,
-) -> Result<()> {
-    let (remote, url) = db.read(|conn| {
-        Ok(conn.query_row(
-            "SELECT remote,public_url FROM image_public_copies WHERE id=?1",
-            [&managed.id],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
-        )?)
+    profile: &Profile,
+    hash: &str,
+    content: &str,
+    size: usize,
+    extension: &str,
+) -> Result<Managed> {
+    let prefix = db.read(|conn| {
+        Ok(profile
+            .target
+            .key(&workspace_id(conn)?, &format!("wcbgc/{}/", profile.id)))
     })?;
-    if remote {
-        crate::sync::contents::image_public_request(
-            db,
-            "public/commit",
-            json!({"copyId":managed.id,"publicUrl":url,"version":version}),
-        )
-        .await?;
-    }
-    db.maintenance(|conn|{conn.execute("UPDATE image_public_copies SET state=CASE WHEN state='legacy' THEN state ELSE 'live' END,object_version=?2,error=NULL WHERE id=?1",params![managed.id,version])?;Ok(())})
+    let value = crate::sync::contents::image_public_request(db, "public/reserve",
+        json!({"sha256":hash,"contentSha256":content,"scope":scope(profile),"prefix":prefix,"bytes":size,"format":extension}))
+        .await?.ok_or_else(protocol)?;
+    let managed = Managed {
+        id: value["copyId"].as_str().ok_or_else(protocol)?.to_owned(),
+        key: value["key"].as_str().ok_or_else(protocol)?.to_owned(),
+        generation: value["generation"]
+            .as_str()
+            .ok_or_else(protocol)?
+            .to_owned(),
+    };
+    db.maintenance(|conn| {
+        conn.execute("INSERT OR IGNORE INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'uploading',1)",
+            params![managed.id,hash,profile.id,scope(profile),managed.key,managed.generation,content,size as i64,profile.target.public_url(&managed.key)])?;
+        Ok(())
+    })?;
+    Ok(managed)
 }
 
 struct Copy {
@@ -302,6 +305,8 @@ fn profile(db: &Workspace, copy: &Copy) -> Result<Profile> {
 impl Assets {
     pub(crate) async fn maintain_public_versions(&self, db: &Workspace) -> Result<()> {
         for copy in copies(db)? {
+            let pending = db.read(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM image_public_registration WHERE copy_id=?1)", [&copy.id], |r| r.get::<_, bool>(0))?))?;
+            if pending { continue; }
             if copy.remote && check_binding(db, &copy).is_err() {
                 continue;
             }
@@ -637,19 +642,28 @@ impl Assets {
             };
             checksum(&data, &copy.content, copy.bytes)?;
             let extension = copy.key.rsplit('.').next().ok_or_else(protocol)?;
-            let next = reserve(db, &p, &copy.hash, &copy.content, data.len(), extension).await?;
+            let next = if copy.remote {
+                reserve_restore(db, &p, &copy.hash, &copy.content, data.len(), extension).await?
+            } else {
+                reserve(db, &p, &copy.hash, &copy.content, data.len(), extension)?
+            };
             let store = p.provider()?;
             let (format, _, _) = crate::assets::image_header(&data)?;
             let version = put(&store, &next, format.to_mime_type(), data).await?;
             checksum(&store.get(&next.key).await?, &copy.content, copy.bytes)?;
-            committed(db, &next, version).await?;
+            committed(db, &next, version.clone())?;
             if copy.remote {
+                crate::sync::contents::image_public_request(
+                    db, "public/commit",
+                    json!({"copyId":next.id,"publicUrl":p.target.public_url(&next.key),"version":version}),
+                ).await?;
                 crate::sync::contents::image_public_request(
                     db,
                     "public/restored",
                     json!({"jobId":copy.job,"copyId":next.id}),
                 )
                 .await?;
+                db.maintenance(|conn| {conn.execute("DELETE FROM image_public_registration WHERE copy_id=?1",[&next.id])?;Ok(())})?;
             }
             let url = p.target.public_url(&next.key);
             db.maintenance(|conn|{

@@ -70,6 +70,8 @@ async fn maintain_mode(
     if !progress(db)?.0 && sync.meta(&remote.base).await?.seed_status != "ready" {
         return Ok(None);
     }
+    // Complete older reservations before their hashes can participate in a push.
+    register_public_uploads(db, &remote).await?;
     let feed = read_feed(db, &remote).await?;
     if ack {
         acknowledge(db, &remote, &feed).await?;
@@ -96,6 +98,52 @@ pub(super) async fn maintain_fetched(
     if let Some(feed) = feed {
         let remote = Remote::open(db, sync).await?;
         acknowledge(db, &remote, &feed).await?;
+    }
+    Ok(())
+}
+
+fn public_upload_protected(conn: &rusqlite::Connection, hash: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM image_version_protection WHERE sha256=?1)
+        OR EXISTS(SELECT 1 FROM asset_public_protection WHERE sha256=?1)",
+        [hash],
+        |r| r.get(0),
+    )?)
+}
+
+async fn register_public_uploads(db: &Workspace, remote: &Remote<'_>) -> Result<()> {
+    if remote.image_public_registration != 1 {
+        return Ok(());
+    }
+    let uploads = db.read(|conn| {
+        let mut query = conn.prepare("SELECT c.id,c.sha256,c.content_sha256,c.scope,c.object_key,c.generation,c.bytes,c.public_url,c.object_version
+            FROM image_public_registration p JOIN image_public_copies c ON c.id=p.copy_id
+            WHERE p.instance_id=?1 AND p.epoch=?2 AND c.state IN ('live','waiting') ORDER BY p.copy_id LIMIT 32")?;
+        Ok(query.query_map(params![remote.binding.instance_id,remote.binding.epoch], |r| {
+            Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,json!({
+                "copyId":r.get::<_,String>(0)?,"sha256":r.get::<_,String>(1)?,
+                "contentSha256":r.get::<_,String>(2)?,"scope":r.get::<_,String>(3)?,"key":r.get::<_,String>(4)?,
+                "generation":r.get::<_,String>(5)?,"bytes":r.get::<_,i64>(6)?,"publicUrl":r.get::<_,String>(7)?,
+                "version":r.get::<_,Option<String>>(8)?
+            })))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    for (copy, hash, mut input) in uploads {
+        let protected = db.read(|conn| public_upload_protected(conn, &hash))?;
+        input["protected"] = json!(protected);
+        let result = post(remote, "public/register", input).await?;
+        if result["registered"] != true || result["copyId"] != copy {
+            return Err(super::protocol_error());
+        }
+        db.maintenance(|conn| {
+            conn.execute("UPDATE image_public_copies SET remote=1 WHERE id=?1", [&copy])?;
+            // A pin added while the request was in flight must reach the server too.
+            if protected || !public_upload_protected(conn, &hash)? {
+                conn.execute("DELETE FROM image_public_registration WHERE copy_id=?1 AND instance_id=?2 AND epoch=?3",
+                    params![copy,remote.binding.instance_id,remote.binding.epoch])?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

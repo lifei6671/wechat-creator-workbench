@@ -3,9 +3,9 @@ import { d1Database, type D1Binding } from "../src/adapters/d1.js";
 import { r2Blobs, type R2Binding } from "../src/adapters/r2.js";
 import { gcFeed, gcCheckpoint, gcBeginDelete } from "../src/image-gc.js";
 import { putManagedPrivate, gcRunPrivateJob, gcRestorePrivate, gcExpirePrivate, privateLocation } from "../src/image-gc-store.js";
-import { reservePublic,commitPublic,backupPublic,completePublic,publicBackup,restoredPublic,expirePublic } from "../src/image-gc-s3.js";
+import { reservePublic,registerPublic,commitPublic,backupPublic,completePublic,publicBackup,restoredPublic,expirePublic } from "../src/image-gc-s3.js";
 import { SyncError } from "../src/protocol.js";
-import type { Client } from "../src/sync.js";
+import { apply, type Client } from "../src/sync.js";
 import type { Statement } from "../src/storage.js";
 
 type Env = { DB: D1Binding; BLOBS: R2Binding; GC_TEST_TOKEN: string };
@@ -20,14 +20,16 @@ export default {
         const client = JSON.parse(request.headers.get("X-Test-Client")!) as Client;
         return Response.json(await putManagedPrivate(db, store, client, request.headers.get("X-Test-Hash")!, Number(request.headers.get("Content-Length")), request.body!));
       }
-      const input = await request.json() as { client: Client; hash: string; jobId: string; copyId: string; roundId: string; timestamp: number };
-      if (action === "/feed-cost") {
+      const input = await request.json() as { client: Client; hash: string; jobId: string; copyId: string; roundId: string; timestamp: number; cursor: number; operation: Parameters<typeof apply>[3] };
+      if (action === "/feed-cost" || action === "/register-cost" || action === "/apply-cost") {
         const queries: { sql: string; rowsRead: number }[] = [];
         const measured = { async batch(statements: Statement[]) {
           const results = await env.DB.batch(statements.map(([sql, ...values]) => env.DB.prepare(sql).bind(...values))) as { results: object[]; meta: { rows_read: number } }[];
           results.forEach((result, index) => queries.push({ sql: statements[index][0], rowsRead: result.meta.rows_read }));
           return results.map(result => result.results);
         } };
+        if (action === "/apply-cost") return Response.json({ result: await apply(measured, input.client, input.cursor, input.operation), queries });
+        if (action === "/register-cost") return Response.json({ result: await registerPublic(measured, input.client, input as unknown as Record<string,unknown>), queries });
         return Response.json({ feed: await gcFeed(measured, input.client, input.timestamp), queries });
       }
       if (action === "/public-reserve") return Response.json(await reservePublic(db,input.client,input as unknown as Record<string,unknown>));

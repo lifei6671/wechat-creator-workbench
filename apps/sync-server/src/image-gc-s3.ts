@@ -49,6 +49,41 @@ export async function commitPublic(db:Database,client:Client,input:Record<string
   if(!rows.length) throw new SyncError(409,"gc_upload_superseded");
   return {committed:true};
 }
+
+// Adopt a completed, immutable upload without allocating or changing its public key.
+export async function registerPublic(db: Database, client: Client, input: Record<string, unknown>) {
+  const state = await active(db, client);
+  const copy = id(input.copyId), generation = id(input.generation);
+  const source = input.sha256, content = input.contentSha256, scope = input.scope;
+  const key = input.key, url = input.publicUrl, version = input.version;
+  const size = integer(input.bytes);
+  if (typeof source !== "string" || !hashPattern.test(source) || typeof content !== "string" || !hashPattern.test(content)
+      || typeof scope !== "string" || !hashPattern.test(scope) || size > 25 * 1024 * 1024
+      || typeof key !== "string" || key.length > 2048 || key.split("/").some(part => part === "." || part === "..")
+      || typeof url !== "string" || url.length > 4096 || !/^https?:\/\//.test(url)
+      || (version !== null && typeof version !== "string") || typeof input.protected !== "boolean") invalid("invalid_gc_location");
+  const name = key.split("/").at(-1)!;
+  const extension = name.slice(name.lastIndexOf(".") + 1);
+  if (!['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(extension)
+      || name !== `wcbgc-s3-${state.instance_id}-${state.epoch}-${generation}.${extension}`) invalid("invalid_gc_location");
+  const matches = `id=? AND backend='s3' AND scope=? AND object_key=? AND generation=?
+    AND source_sha256=? AND content_sha256=? AND size_bytes=? AND created_epoch=? AND state IN ('uploading','live','waiting')`;
+  const values = [copy, scope, key, generation, source, content, size, state.epoch] as const;
+  const [, , , , rows] = await batch(db, client, [
+    [`INSERT OR IGNORE INTO image_gc_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)
+      VALUES(?,'s3',?,?,?,?,?,?,1,'live',?,?)`, copy, scope, key, generation, source, content, size, Date.now(), state.epoch],
+    [`UPDATE image_gc_copies SET state='live' WHERE ${matches} AND state='uploading'`, ...values],
+    [`INSERT OR IGNORE INTO image_gc_public_locations SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM image_gc_copies WHERE ${matches})`, copy, url, version, ...values],
+    [`INSERT OR IGNORE INTO image_gc_protections SELECT ?,'external',?,? WHERE ?=1
+      AND EXISTS(SELECT 1 FROM image_gc_copies WHERE ${matches})
+      AND EXISTS(SELECT 1 FROM image_gc_public_locations WHERE copy_id=? AND public_url=? AND object_version IS ?)`,
+      source, copy, Date.now(), input.protected ? 1 : 0, ...values, copy, url, version],
+    [`SELECT id FROM image_gc_copies WHERE ${matches}
+      AND EXISTS(SELECT 1 FROM image_gc_public_locations WHERE copy_id=? AND public_url=? AND object_version IS ?)`, ...values, copy, url, version],
+  ]);
+  if (!rows.length) throw new SyncError(409, "gc_object_identity_changed");
+  return { registered: true, copyId: copy };
+}
 async function job(db:Database,client:Client,jobId:string) {
   const state=await active(db,client);
   const [row]=await query<{id:string;copy_id:string;generation:string;content_sha256:string;size_bytes:number;state:string;backup_key:string|null;backup_verified:number;created_epoch:string;removed_at:number|null;expires_at:number|null}>(db,
