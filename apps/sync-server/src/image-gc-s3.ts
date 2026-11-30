@@ -138,7 +138,7 @@ export async function expirePublic(db:Database,store:BlobStore,client:Client,job
     AND expires_at<=? AND state IN ('retired','restored','expiring') AND backup_key=?
     AND (EXISTS(SELECT 1 FROM image_gc_copies c WHERE c.id=j.restored_copy_id AND c.state='live')
       OR (NOT EXISTS(SELECT 1 FROM image_gc_live_hashes WHERE sha256=(SELECT source_sha256 FROM image_gc_copies WHERE id=j.copy_id))
-       AND NOT EXISTS(SELECT 1 FROM image_gc_checkpoints p JOIN sync_devices d ON d.id=p.device_id,json_each(p.roots_json) root WHERE d.revoked_at IS NULL AND root.value=(SELECT source_sha256 FROM image_gc_copies WHERE id=j.copy_id))
+       AND NOT EXISTS(SELECT 1 FROM image_gc_active_checkpoint_roots p WHERE p.sha256=(SELECT source_sha256 FROM image_gc_copies WHERE id=j.copy_id))
        AND NOT EXISTS(SELECT 1 FROM image_gc_recovery_hashes r JOIN image_gc_copies c ON c.id=j.copy_id
        WHERE r.sha256=c.source_sha256 AND r.origin_copy_id<>j.copy_id))) RETURNING id`,j.id,Date.now(),j.key]]);
   if(!claimed.length) throw new SyncError(409,'gc_recovery_retained');

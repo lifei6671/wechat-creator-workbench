@@ -1,0 +1,211 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { unstable_dev } from "wrangler";
+import { imageScene } from "./image-canvas-contract.mjs";
+
+const day = 86400000;
+const reads = result => result.queries.reduce((sum, query) => sum + query.rowsRead, 0);
+const writes = result => result.queries.reduce((sum, query) => sum + query.rowsWritten, 0);
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+
+for (const size of [754, 1508]) test(`D1 real image graph, managed copies and eight-device daily budget: ${size} assets`, { timeout: 240000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "wcb-gc-performance-"));
+  assert.equal(resolve(dirname(directory)), resolve(tmpdir()));
+  let worker;
+  t.after(async () => { if (worker) await worker.stop(); await rm(directory, { recursive: true, force: true }); });
+  await promisify(execFile)(process.execPath, ["node_modules/wrangler/bin/wrangler.js", "d1", "migrations", "apply", "DB", "--local", "--persist-to", directory]);
+  const token = randomBytes(32).toString("hex");
+  worker = await unstable_dev("tests/image-gc-worker.ts", { local: true, ip: "127.0.0.1", port: 0, persistTo: directory,
+    vars: { GC_TEST_TOKEN: token }, experimental: { disableExperimentalWarning: true, disableDevRegistry: true }, logLevel: "warn" });
+  async function rpc(path, input) {
+    const response = await fetch(`http://127.0.0.1:${worker.port}${path}`, { method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(input) });
+    const body = await response.text();
+    assert.equal(response.status, 200, body);
+    return JSON.parse(body);
+  }
+  const sql = async statements => {
+    const result = [];
+    for (let index = 0; index < statements.length; index += 40) result.push(...await rpc("/sql", statements.slice(index, index + 40)));
+    return result;
+  };
+  await sql([["UPDATE sync_identity SET claimed=1,seed_status='ready'"]]);
+  const [[state]] = await sql([["SELECT * FROM sync_watermarks"]]);
+  const clients = Array.from({ length: 8 }, (_, index) => ({ id: `performance-device-${index}`, token: randomBytes(32).toString("hex"), cursor: 0, feed: null }));
+  await sql(clients.map(client => ["INSERT INTO sync_devices(id,name,token_hash,created_at) VALUES(?,?,?,0)", client.id, client.id, digest(client.token)]));
+  const now = Date.now(), renderCount = Math.floor(size / 8), aliasCount = Math.floor(size / 32);
+  const { imageSceneHash } = await import("../dist/image-canvas.js");
+  const originalCount = size - renderCount - aliasCount;
+  const assets = [], statements = [];
+  const entity = (type, id, payload) => ["INSERT INTO sync_entities VALUES(?,?,1,?,NULL,?)", type, id, JSON.stringify(payload), now];
+  for (let index = 0; index < originalCount + renderCount; index++) {
+    const bytes = Buffer.concat([png, Buffer.from(`image-${index}`)]), hash = digest(bytes);
+    const render = index >= originalCount, number = index - originalCount;
+    const id = `asset-${index}`, renderId = `render-${number}`, projectId = `project-${Math.floor(number / 12)}`;
+    const payload = { kind: "original", name: id, sha256: hash, bytes: bytes.length, width: 1, height: 1,
+      mimeType: "image/png", sourceKey: render ? `image-render:${renderId}` : null };
+    assets.push({ id, hash, bytes, payload });
+    statements.push(entity("asset", id, payload), ["INSERT INTO sync_blobs VALUES(?,?)", hash, bytes.length]);
+    const backend = render && number % 2 ? "s3" : "private", generation = `generation-${index}`;
+    const key = backend === "private" ? `wcbgc_${state.instance_id}_${state.workspace_id}_${state.epoch}_${generation}_${hash}`
+      : `images/wcbgc-s3-${state.instance_id}-${state.epoch}-${generation}.png`;
+    statements.push([`INSERT INTO image_gc_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)
+      VALUES(?,?,?,?,?,?,?,?,?,'live',?,?)`, `copy-${index}`, backend, backend === "private" ? `private:${state.instance_id}:${state.workspace_id}:${state.epoch}` : "b".repeat(64),
+      key, generation, hash, hash, bytes.length, Number(render), now, state.epoch]);
+    if (backend === "private") statements.push(["INSERT INTO image_gc_private_heads VALUES(?,?)", hash, `copy-${index}`]);
+    else statements.push(["INSERT INTO image_gc_public_locations VALUES(?,?,NULL)", `copy-${index}`, `https://images.example/${key}`]);
+    if (render) {
+      const local = number % 12, base = assets[number % originalCount].id;
+      const inputs = local === 9 ? [base, `asset-${index - 1}`] : [base];
+      const scene = imageScene(base);
+      if (inputs.length === 2) scene.layers.push({ ...scene.layers[0], id: "layer-b", assetId: inputs[1] });
+      if (!local) statements.push(entity("image_project", projectId, { baseAssetId: base, scene, assetIds: [base], createdAt: now - 45 * day, updatedAt: now }));
+      statements.push(entity("image_render", renderId, { projectId, outputAssetId: id, assetIds: inputs, scene, sceneHash: await imageSceneHash(scene),
+        exportOptions: { format: "png", scale: 1, quality: 0.9, jpegBackground: "#ffffff" }, rendererVersion: "1",
+        createdAt: now - (local < 7 ? 45 : 2) * day + number }));
+    }
+  }
+  for (let index = 0; index < aliasCount; index++) {
+    const original = assets[originalCount + index % renderCount];
+    statements.push(entity("asset", `alias-${index}`, { ...original.payload, sourceKey: null }));
+  }
+  const article = { kind: "article", title: "Published images", status: "published", contentMd: `![source](asset://${assets[0].id})`,
+    assetIds: [assets[0].id, assets[originalCount].id], coverAssetId: assets[1].id };
+  statements.push(entity("entry", "performance-article", article),
+    entity("collection", "collection", { name: "Images" }),
+    entity("collection_node", "node", { collectionId: "collection", assetId: assets[2].id, assetIds: [assets[2].id] }));
+  await sql(statements);
+  const retained = new Set(assets.slice(0, originalCount).map(asset => asset.hash));
+  for (let number = 0; number < renderCount; number++) {
+    const blockSize = Math.min(12, renderCount - Math.floor(number / 12) * 12);
+    if (number % 12 >= 7 || number % 12 >= blockSize - 5 || number < aliasCount || number === 0) retained.add(assets[originalCount + number].hash);
+  }
+  const roots = [...retained].sort();
+  const headers = client => ({ Authorization: `Bearer ${client.token}`, "X-Sync-Protocol": "3", "X-Sync-Instance": state.instance_id, "X-Sync-Epoch": state.epoch });
+  async function http(client, path, method = "GET", input, extra = {}) {
+    return rpc("/http-cost", { path, method, headers: { ...headers(client), ...extra,
+      ...input === undefined ? {} : { "Content-Type": "application/json" } }, ...input === undefined ? {} : { body: JSON.stringify(input) } });
+  }
+  const report = { assets: size, managedCopies: renderCount, devices: clients.length, firstPlanReads: 0, warmupReads: 0, warmupWrites: 0, idleCycleReads: 0,
+    idleCycleWrites: 0, editAndConvergenceReads: 0, editAndConvergenceWrites: 0, registrationAndConvergenceReads: 0, registrationAndConvergenceWrites: 0 };
+  async function cycle(client) {
+    const responses = [], received = [];
+    // Four metadata requests conservatively cover Remote::open before exchange,
+    // GC refresh, acknowledgement, and a foreground metadata check.
+    for (let count = 0; count < 4; count++) responses.push(await http(client, "/v1/meta"));
+    const result = await http(client, "/v1/sync/image-gc", "GET", undefined, client.feed ? { "If-None-Match": client.feed.etag } : {});
+    responses.push(result);
+    assert.ok(result.status === 200 || result.status === 304, JSON.stringify(result));
+    if (result.status === 200) client.feed = JSON.parse(result.body);
+    else {
+      assert.equal(result.body, "");
+      assert.ok(!result.queries.some(query => query.sql.includes("image_gc_copies") || query.sql.includes("image_gc_live_hashes")), "Unchanged feed must not scan copies or replan");
+    }
+    for (let count = 0; count < 2; count++) {
+      const response = await http(client, `/v1/sync/pull?cursor=${client.cursor}`);
+      assert.equal(response.status, 200, response.body);
+      responses.push(response);
+      const page = JSON.parse(response.body);
+      assert.equal(page.hasMore, false, "Each modeled change must fit the observed native pull cycle");
+      received.push(...page.changes);
+      client.cursor = page.nextCursor;
+    }
+    const feed = client.feed;
+    responses.push(await http(client, "/v1/sync/image-gc/checkpoint", "POST", { roundId: feed.roundId, revision: feed.revision, cursor: feed.cursor,
+      capability: 1, complete: true, barrierPersisted: true, roots }));
+    for (const response of responses) assert.ok(response.status === 200 || response.status === 304, JSON.stringify(response));
+    return { rowsRead: responses.reduce((sum, response) => sum + reads(response), 0), rowsWritten: responses.reduce((sum, response) => sum + writes(response), 0), feedStatus: result.status, received };
+  }
+  for (let round = 0; round < 2; round++) for (const client of clients) {
+    const result = await cycle(client);
+    if (!report.firstPlanReads) report.firstPlanReads = result.rowsRead;
+    report.warmupReads += result.rowsRead;
+    report.warmupWrites += result.rowsWritten;
+  }
+  assert.ok(report.firstPlanReads <= size * 50 + 10000, `First real managed feed exceeds linear budget: ${JSON.stringify(report)}`);
+  assert.ok(clients[0].feed.candidates.length > 0, "Exercise actual managed old-version candidates");
+  assert.ok(clients[0].feed.copies.some(copy => copy.backend === "s3") && clients[0].feed.copies.some(copy => copy.backend === "private"));
+  const concurrentReference = assets[originalCount + Math.floor((renderCount - 1) / 12) * 12];
+  article.assetIds.push(concurrentReference.id);
+  roots.push(concurrentReference.hash);
+  roots.sort();
+  const referenceChange = await rpc("/sql-cost", [["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.assetIds',json(?)) WHERE entity_type='entry' AND entity_id='performance-article'", JSON.stringify(article.assetIds)]]);
+  report.warmupReads += reads(referenceChange);
+  report.warmupWrites += writes(referenceChange);
+  const concurrent = await Promise.all(clients.map(client => http(client, "/v1/sync/image-gc")));
+  assert.equal(new Set(concurrent.map(result => result.etag)).size, 1, "Concurrent devices must observe one canonical snapshot");
+  assert.equal(concurrent.flatMap(result => result.queries).filter(query => query.sql.startsWith("UPDATE image_gc_state AS g SET evaluated_at") && query.rowsWritten > 0).length, 1,
+    "Only one transaction may replan the same reference revision");
+  const concurrentReads = concurrent.reduce((sum, result) => sum + reads(result), 0);
+  assert.ok(concurrentReads <= size * 75 + 10000, `Concurrent planners repeated full work: ${concurrentReads}`);
+  for (const [index, result] of concurrent.entries()) {
+    assert.equal(result.status, 200, JSON.stringify(result));
+    clients[index].feed = JSON.parse(result.body);
+    report.warmupReads += reads(result);
+    report.warmupWrites += writes(result);
+  }
+  for (const client of clients) {
+    const result = await cycle(client);
+    report.warmupReads += result.rowsRead;
+    report.warmupWrites += result.rowsWritten;
+  }
+  for (let round = 0; round < 3; round++) for (const client of clients) {
+    const result = await cycle(client);
+    assert.equal(result.feedStatus, 304);
+    assert.deepEqual(result.received, [], "Idle sync must not replay previously received changes");
+    assert.equal(result.rowsWritten, 0, "Idle cycles must not rewrite checkpoints, rounds or planning stamps");
+    report.idleCycleReads = Math.max(report.idleCycleReads, result.rowsRead);
+    report.idleCycleWrites = Math.max(report.idleCycleWrites, result.rowsWritten);
+  }
+  assert.ok(report.idleCycleReads <= 100, JSON.stringify(report));
+  for (let repeat = 0; repeat < 3; repeat++) {
+    const client = clients[0];
+    const response = await http(client, "/v1/sync/push", "POST", { protocolVersion: 3, cursor: client.cursor, operations: [{ operationId: `edit-${repeat}`,
+      mutations: [{ entityType: "entry", entityId: "performance-article", baseRevision: 1 + repeat, operation: "upsert", payload: { ...article, contentMd: `Updated ${repeat}` } }] }] });
+    assert.equal(response.status, 200, JSON.stringify(response));
+    assert.equal(JSON.parse(response.body).results[0].status, "applied", response.body);
+    const [[watermarks]] = await sql([["SELECT * FROM sync_watermarks"]]);
+    let total = reads(response), written = writes(response);
+    for (const device of clients) {
+      const result = await cycle(device);
+      const articleChange = result.received.find(change => change.entityType === "entry" && change.entityId === "performance-article");
+      assert.ok(articleChange, `Device ${device.id} did not receive the published update`);
+      assert.equal(articleChange.payload.contentMd, `Updated ${repeat}`);
+      assert.equal(device.cursor, watermarks.head_cursor);
+      total += result.rowsRead;
+      written += result.rowsWritten;
+    }
+    report.editAndConvergenceReads = Math.max(report.editAndConvergenceReads, total);
+    report.editAndConvergenceWrites = Math.max(report.editAndConvergenceWrites, written);
+  }
+  for (let repeat = 0; repeat < 3; repeat++) {
+    const asset = assets.at(-1), generation = `delayed-${repeat}`;
+    const response = await http(clients[0], "/v1/sync/image-gc/public/register", "POST", { copyId: `delayed-copy-${repeat}`, generation,
+      sha256: asset.hash, contentSha256: asset.hash, bytes: asset.bytes.length, scope: "c".repeat(64),
+      key: `images/wcbgc-s3-${state.instance_id}-${state.epoch}-${generation}.png`, publicUrl: `https://images.example/${generation}.png`, version: null, protected: false });
+    assert.equal(response.status, 200, JSON.stringify(response));
+    let total = reads(response), written = writes(response);
+    for (const device of clients) { const result = await cycle(device); total += result.rowsRead; written += result.rowsWritten; }
+    report.registrationAndConvergenceReads = Math.max(report.registrationAndConvergenceReads, total);
+    report.registrationAndConvergenceWrites = Math.max(report.registrationAndConvergenceWrites, written);
+  }
+  for (const intervalSeconds of [300, 30]) {
+    const dailyReads = report.warmupReads + report.idleCycleReads * clients.length * 86400 / intervalSeconds
+      + report.editAndConvergenceReads * 32 + report.registrationAndConvergenceReads * 16;
+    const dailyWrites = report.warmupWrites + report.idleCycleWrites * clients.length * 86400 / intervalSeconds
+      + report.editAndConvergenceWrites * 32 + report.registrationAndConvergenceWrites * 16;
+    assert.ok(dailyReads < 4000000, `Eight-device 24h budget must retain 1M rows for other work: ${JSON.stringify({ intervalSeconds, dailyReads, report })}`);
+    assert.ok(dailyWrites < 80000, `Eight-device 24h write budget must retain 20k rows: ${JSON.stringify({ dailyWrites, report })}`);
+    t.diagnostic(JSON.stringify({ intervalSeconds, dailyReads, dailyWrites, dailyBudget: 4000000, dailyWriteBudget: 80000, editsPerDay: 32, registrationsPerDay: 16, ...report }));
+  }
+  const [plan] = await sql([["EXPLAIN QUERY PLAN SELECT * FROM image_gc_live_hashes"]]);
+  assert.ok(plan.some(row => row.detail.includes("sync_asset_sha256") && row.detail.includes("<expr>=?")), JSON.stringify(plan));
+  assert.ok(plan.some(row => row.detail.includes("MATERIALIZE renders")), JSON.stringify(plan));
+});

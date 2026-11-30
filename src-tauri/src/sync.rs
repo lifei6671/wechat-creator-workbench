@@ -28,6 +28,7 @@ pub struct SyncConnection {
     wake_sources: AtomicU8,
     runtime: std::sync::Mutex<scheduler::RuntimeState>,
     app: std::sync::OnceLock<tauri::AppHandle>,
+    image_gc_feed: std::sync::Mutex<Option<contents::ImageGcFeedCache>>,
 }
 
 impl SyncConnection {
@@ -46,6 +47,7 @@ impl SyncConnection {
             wake_sources: AtomicU8::new(0),
             runtime: std::sync::Mutex::new(scheduler::RuntimeState::default()),
             app: std::sync::OnceLock::new(),
+            image_gc_feed: std::sync::Mutex::new(None),
         })
     }
 
@@ -294,6 +296,10 @@ fn invalid_response(_: impl std::fmt::Display) -> AppError {
 
 async fn send(request: RequestBuilder) -> Result<reqwest::Response> {
     let response = request.header("X-Sync-Protocol", "3").send().await.map_err(network_error)?;
+    received(response).await
+}
+
+async fn received(response: reqwest::Response) -> Result<reqwest::Response> {
     if response.status().is_success() {
         return Ok(response);
     }
