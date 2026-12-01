@@ -53,7 +53,7 @@ export function gcExpiryCheck(client: Client, jobId: string, timestamp: number):
     SELECT j.id,g.plan_revision,g.recovery_revision,g.checkpoint_revision,g.evaluated_at,
       MIN(g.next_plan_at,COALESCE((SELECT MIN(expires_at) FROM image_gc_jobs WHERE expires_at>?),9007199254740991)),
       CASE WHEN g.live_hashes_json IS NOT NULL AND g.live_hashes_stamp=g.plan_revision||':'||g.evaluated_at AND g.next_plan_at>?
-        THEN NOT EXISTS(SELECT 1 FROM json_each(g.live_hashes_json) WHERE value=c.source_sha256)
+        THEN NOT EXISTS(SELECT 1 FROM image_gc_live_hash_index WHERE sha256=c.source_sha256)
         ELSE NOT EXISTS(SELECT 1 FROM image_gc_live_hashes WHERE sha256=c.source_sha256) END
       AND NOT EXISTS(SELECT 1 FROM image_gc_recovery_hashes r WHERE r.sha256=c.source_sha256 AND r.origin_copy_id<>j.copy_id)
       AND NOT EXISTS(SELECT 1 FROM image_gc_active_checkpoint_roots p WHERE p.sha256=c.source_sha256)
@@ -90,13 +90,20 @@ export async function gcFeed(db: Database, client: Client, timestamp = Date.now(
       [`UPDATE image_gc_state AS g SET evaluated_at=? WHERE ${needsPlan} AND ${authorized}`, timestamp, timestamp, ...credentials(client)],
       [`UPDATE image_gc_state AS g SET live_hashes_json=(SELECT json_group_array(sha256) FROM image_gc_live_hashes)
         WHERE ${needsPlan} AND ${authorized}`, timestamp, ...credentials(client)],
-      [`WITH live_hashes AS MATERIALIZED (SELECT value AS sha256 FROM json_each((SELECT live_hashes_json FROM image_gc_state)))
+      [`WITH planning AS MATERIALIZED (
+         SELECT 1 FROM image_gc_state g WHERE ${needsPlan} AND ${authorized}
+       ), candidates AS MATERIALIZED (
+         SELECT id,state,source_sha256,created_epoch FROM image_gc_copies WHERE state='waiting'
+         UNION ALL
+         SELECT id,state,source_sha256,created_epoch FROM image_gc_copies WHERE state='live' AND managed=1
+       ), decisions AS MATERIALIZED (
+         SELECT c.id,c.state,(${unused("c", "image_gc_live_hash_index")}) AS unreferenced
+         FROM planning CROSS JOIN candidates c
+       )
        UPDATE image_gc_copies SET state=CASE WHEN state='waiting' THEN 'live' ELSE 'waiting' END,
        due_at=CASE WHEN state='waiting' THEN NULL ELSE ? END WHERE id IN (
-       SELECT c.id FROM image_gc_state g CROSS JOIN image_gc_copies c WHERE ${needsPlan}
-       AND c.state IN ('waiting','live') AND ((c.state='waiting' AND NOT(${unused("c", "live_hashes")}))
-         OR (c.state='live' AND c.managed=1 AND ${unused("c", "live_hashes")})) AND ${authorized})`,
-        timestamp + IMAGE_GC_WAIT_MS, timestamp, ...credentials(client)],
+         SELECT id FROM decisions WHERE (state='waiting' AND NOT unreferenced) OR (state='live' AND unreferenced))`,
+        timestamp, ...credentials(client), timestamp + IMAGE_GC_WAIT_MS],
       [`INSERT INTO image_gc_rounds(id,revision,cursor,candidates_json,created_at)
        SELECT ?,revision,head_cursor,COALESCE((SELECT json_group_array(json_object('id',id,'generation',generation,'sha256',source_sha256) ORDER BY id)
          FROM image_gc_copies WHERE state='waiting' AND managed=1),'[]'),?

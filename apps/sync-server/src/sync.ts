@@ -114,7 +114,13 @@ export async function apply(db: Database, client: Client, cursor: number, input:
     [`INSERT INTO sync_pending_image_validation
       SELECT 1,image_reason,gc_reason FROM sync_image_dependencies CROSS JOIN sync_image_gc_dependencies
       RETURNING image_reason,gc_reason`],
-    [`INSERT INTO sync_operations (epoch, device_id, operation_id, request_hash, group_id, status, reason, versions_json)
+    [`WITH validation AS MATERIALIZED (
+        SELECT COALESCE(reason, dependency_reason, canvas_reason, image_reason, gc_reason) AS reason
+        FROM sync_validation CROSS JOIN sync_article_dependencies CROSS JOIN sync_canvas_dependencies CROSS JOIN sync_pending_image_validation
+        WHERE EXISTS (SELECT 1 FROM sync_pending)
+          AND NOT EXISTS (SELECT 1 FROM sync_pending_image_validation WHERE image_reason = 'image_asset_immutable' OR gc_reason IS NOT NULL)
+      )
+      INSERT INTO sync_operations (epoch, device_id, operation_id, request_hash, group_id, status, reason, versions_json)
       SELECT ?, ?, ?, ?, ?,
         CASE WHEN reason IS NULL THEN 'applied'
           WHEN reason IN ('category_missing', 'blob_missing', 'asset_missing', 'source_entry_missing',
@@ -126,21 +132,17 @@ export async function apply(db: Database, client: Client, cursor: number, input:
          FROM (
            SELECT p.entity_type, p.entity_id, p.group_index,
              CASE WHEN reason IS NULL THEN p.revision ELSE COALESCE(e.revision, 0) END AS revision
-           FROM sync_pending p LEFT JOIN sync_entities e ON (p.entity_type, p.entity_id) = (e.entity_type, e.entity_id)
+           FROM sync_pending p LEFT JOIN sync_entities e ON reason IS NOT NULL AND (p.entity_type, p.entity_id) = (e.entity_type, e.entity_id)
            UNION ALL
            SELECT DISTINCT e.entity_type, e.entity_id, 2147483647, e.revision
-           FROM sync_pending p JOIN sync_entities e
+           FROM sync_pending p CROSS JOIN sync_entities e
              ON e.entity_type = 'category' AND e.deleted_at IS NULL
              AND json_extract(e.payload_json, '$.parentId') IS json_extract(p.payload_json, '$.parentId')
              AND json_extract(e.payload_json, '$.name') = json_extract(p.payload_json, '$.name') COLLATE NOCASE
            WHERE reason = 'category_name_conflict' AND p.entity_type = 'category' AND p.deleted_at IS NULL
              AND NOT EXISTS (SELECT 1 FROM sync_pending x WHERE (x.entity_type, x.entity_id) = (e.entity_type, e.entity_id))
          ))
-      FROM (
-        SELECT COALESCE(reason, dependency_reason, canvas_reason, image_reason, gc_reason) AS reason
-        FROM sync_validation CROSS JOIN sync_article_dependencies CROSS JOIN sync_canvas_dependencies CROSS JOIN sync_pending_image_validation
-      ) WHERE EXISTS (SELECT 1 FROM sync_pending)
-        AND NOT EXISTS (SELECT 1 FROM sync_pending_image_validation WHERE image_reason = 'image_asset_immutable' OR gc_reason IS NOT NULL)`, ...key, digest, groupId],
+      FROM validation`, ...key, digest, groupId],
     [`INSERT INTO sync_entities (entity_type, entity_id, revision, payload_json, deleted_at, updated_at)
       SELECT entity_type, entity_id, revision, payload_json, deleted_at, ?
       FROM sync_pending WHERE EXISTS (SELECT 1 FROM sync_operations WHERE group_id = ? AND status = 'applied')

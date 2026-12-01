@@ -162,6 +162,13 @@ for (const testName of selected) {
       gcTrace.push({ path, method: request.method, known, knownData, dataUnchanged, dataDelta, returnedCopies, status: response.status });
       return response;
     }
+    if (testName === "blob_group_receipt_survives_response_loss_and_device_reregistration" && path.startsWith("/v1/blobs/") && request.method === "PUT") {
+      if (request.headers.get("X-Image-Version-Gc") === "1") throw new Error("Native body upload incorrectly requested managed image storage");
+      const response = await app.fetch(request);
+      const [[copies]] = await db.batch([["SELECT count(*) AS n FROM image_gc_copies WHERE source_sha256=?", path.split("/").at(-1)]]);
+      if (copies.n !== 0) throw new Error("Native body upload created an image copy");
+      return response;
+    }
     return app.fetch(request);
   };
   const server = serve({ fetch, hostname: "127.0.0.1", port: 0 });

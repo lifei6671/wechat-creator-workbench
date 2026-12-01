@@ -58,7 +58,12 @@ async fn hydrate_checks_body_size_digest_and_utf8_before_apply() {
 
 #[tokio::test]
 async fn attachment_upload_checks_protocol_before_skipping_or_putting_blob() {
-    for exists in [false, true] {
+    for (kind, exists) in [
+        (BlobKind::Image, false),
+        (BlobKind::Image, true),
+        (BlobKind::Body, false),
+        (BlobKind::Body, true),
+    ] {
         let puts = Arc::new(AtomicUsize::new(0));
         let writes = puts.clone();
         let app = Router::new().route(
@@ -79,6 +84,10 @@ async fn attachment_upload_checks_protocol_before_skipping_or_putting_blob() {
             .put(
                 move |headers: HeaderMap, body: axum::body::Bytes| async move {
                     assert_eq!(headers["x-sync-protocol"], "3");
+                    assert_eq!(
+                        headers.get("x-image-version-gc").map(|value| value.to_str().unwrap()),
+                        if matches!(kind, BlobKind::Image) { Some("1") } else { None }
+                    );
                     assert_eq!(body.as_ref(), b"attachment bytes");
                     writes.fetch_add(1, Ordering::SeqCst);
                     StatusCode::OK
@@ -91,7 +100,7 @@ async fn attachment_upload_checks_protocol_before_skipping_or_putting_blob() {
             axum::serve(listener, app).await.unwrap();
         });
         let sync = SyncConnection::new().unwrap();
-        let remote = Remote { image_gc: 0, image_public_registration: 0,
+        let remote = Remote { image_gc: 1, image_public_registration: 0,
             sync: &sync,
             base: Url::parse(&url).unwrap(),
             token: "test-token".into(),
@@ -105,7 +114,7 @@ async fn attachment_upload_checks_protocol_before_skipping_or_putting_blob() {
             },
         };
         let bytes = b"attachment bytes".to_vec();
-        let result = remote.upload(&digest(&bytes), bytes).await;
+        let result = remote.upload(&digest(&bytes), bytes, kind).await;
         server.abort();
         result.unwrap();
         assert_eq!(puts.load(Ordering::SeqCst), usize::from(!exists));

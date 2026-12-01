@@ -94,6 +94,35 @@ test("text-only updates refresh the barrier without rebuilding image references,
   assert.equal(newEpoch.copies.find(copy => copy.id === "copy-0").state, "live");
 });
 
+test("body blob edits avoid image planning but matching copies and later registrations invalidate it", async t => {
+  const { db, client, now, hash } = await fixture(t);
+  let feed = await gcFeed(db, client, now);
+  const firstEvaluation = (await db.batch([["SELECT evaluated_at FROM image_gc_state"]]))[0][0].evaluated_at;
+  await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.contentBlobHash',?) WHERE entity_type='entry' AND entity_id='article'", "a".repeat(64)]]);
+  feed = await gcFeed(db, client, now + 1, feed.etag, feed.dataTag, true);
+  assert.equal(feed.dataUnchanged, true);
+  assert.equal((await db.batch([["SELECT evaluated_at FROM image_gc_state"]]))[0][0].evaluated_at, firstEvaluation);
+  // Even retired copies must invalidate expiry decisions when a body references them.
+  await db.batch([["UPDATE image_gc_copies SET state='retired' WHERE id='copy-0'"]]);
+  feed = await gcFeed(db, client, now + 2);
+  const plan = (await db.batch([["SELECT plan_revision FROM image_gc_state"]]))[0][0].plan_revision;
+  await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.contentBlobHash',?) WHERE entity_type='entry' AND entity_id='article'", hash(0)]]);
+  assert.ok((await db.batch([["SELECT plan_revision FROM image_gc_state"]]))[0][0].plan_revision > plan);
+  feed = await gcFeed(db, client, now + 3, feed.etag);
+  assert.ok(feed);
+  assert.equal((await db.batch([["SELECT 1 FROM image_gc_live_hash_index WHERE sha256=?", hash(0)]]))[0].length, 1);
+  // Removing a matching body reference must also invalidate the cached set.
+  const beforeRemoval = (await db.batch([["SELECT plan_revision FROM image_gc_state"]]))[0][0].plan_revision;
+  await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.contentBlobHash',?) WHERE entity_type='entry' AND entity_id='article'", "a".repeat(64)]]);
+  assert.ok((await db.batch([["SELECT plan_revision FROM image_gc_state"]]))[0][0].plan_revision > beforeRemoval);
+  await gcFeed(db, client, now + 4);
+  // A previously unrelated body hash becomes relevant as soon as a copy is registered.
+  await db.batch([[`INSERT INTO image_gc_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)
+    VALUES('later','private','test','later-key','later-generation',?,?,1,0,'live',0,?)`, "a".repeat(64), "a".repeat(64), client.epoch]]);
+  assert.ok(await gcFeed(db, client, now + 5));
+  assert.equal((await db.batch([["SELECT 1 FROM image_gc_live_hash_index WHERE sha256=?", "a".repeat(64)]]))[0].length, 1);
+});
+
 test("data tags reuse copies while refreshing the cursor fence, and legacy clients still get full data", async t => {
   const { db, client, now } = await fixture(t);
   const first = await gcFeed(db, client, now);

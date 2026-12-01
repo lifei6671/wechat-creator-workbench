@@ -162,6 +162,12 @@ struct Version {
     remote_revision: i64,
 }
 
+#[derive(Clone, Copy)]
+enum BlobKind {
+    Image,
+    Body,
+}
+
 struct Remote<'a> {
     image_gc: u32,
     image_public_registration: u32,
@@ -214,7 +220,7 @@ impl<'a> Remote<'a> {
         Ok(())
     }
 
-    async fn upload(&self, hash: &str, bytes: Vec<u8>) -> Result<()> {
+    async fn upload(&self, hash: &str, bytes: Vec<u8>, kind: BlobKind) -> Result<()> {
         if bytes.len() > MAX_BLOB {
             return Err(AppError::new("SYNC_SIZE", "单个同步附件不能超过 25 MiB"));
         }
@@ -236,7 +242,11 @@ impl<'a> Remote<'a> {
                 ));
             }
         }
-        send(self.request(Method::PUT, &route)?.header("X-Image-Version-Gc", self.image_gc.to_string()).body(bytes)).await?;
+        let mut request = self.request(Method::PUT, &route)?;
+        if matches!(kind, BlobKind::Image) {
+            request = request.header("X-Image-Version-Gc", self.image_gc.to_string());
+        }
+        send(request.body(bytes)).await?;
         Ok(())
     }
 
@@ -634,12 +644,12 @@ async fn prepare_uploads(
                 let bytes = assets
                     .sync_upload_bytes(&mutation.key.entity_id, &asset, db)
                     .await.map_err(|error|if error.code()=="IMAGE_VERSION_EXPIRED" && remote.image_gc!=1 {AppError::new("SYNC_SERVER_UPDATE","部分闲置历史图片已回收，请更新同步服务后继续同步")}else{error})?;
-                remote.upload(hash, bytes).await?;
+                remote.upload(hash, bytes, BlobKind::Image).await?;
             }
         }
     }
     for (hash, bytes) in bodies {
-        remote.upload(&hash, bytes).await?;
+        remote.upload(&hash, bytes, BlobKind::Body).await?;
     }
     Ok(wire)
 }

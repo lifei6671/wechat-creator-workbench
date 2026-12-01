@@ -111,6 +111,8 @@ for (const size of [754, 1508]) test(`D1 real image graph, managed copies and ei
   statements.push(entity("entry", "performance-article", article),
     entity("collection", "collection", { name: "Images" }),
     entity("collection_node", "node", { collectionId: "collection", assetId: assets[2].id, assetIds: [assets[2].id] }));
+  // Unrelated categories must not turn each text receipt into a catalog scan.
+  for (let index = 0; index < 1500; index++) statements.push(entity("category", `category-${index}`, { name: `Category ${index}`, parentId: null }));
   await sql(statements);
   const retained = new Set(assets.slice(0, originalCount).map(asset => asset.hash));
   for (let number = 0; number < renderCount; number++) {
@@ -119,23 +121,37 @@ for (const size of [754, 1508]) test(`D1 real image graph, managed copies and ei
   }
   const roots = [...retained].sort();
   const headers = client => ({ Authorization: `Bearer ${client.token}`, "X-Sync-Protocol": "3", "X-Sync-Instance": state.instance_id, "X-Sync-Epoch": state.epoch });
-  const latencies = [], resources = { requests: 0, responseBytes: 0, requestBytes: 0, sqlQueries: 0, sqlMs: 0, r2Calls: 0, expiryRequests: 0 };
+  const latencies = [], resources = { requests: 0, responseBytes: 0, requestBytes: 0, sqlQueries: 0, sqlMs: 0, r2Calls: 0, expiryRequests: 0,
+    bodyBlobGets: 0, bodyBlobPuts: 0, bodyValidationGets: 0, bodyBlobReadBytes: 0, bodyBlobWrittenBytes: 0, bodyTransferNetworkBytes: 0 };
   async function http(client, path, method = "GET", input, extra = {}) {
     const started = performance.now();
+    const body = input === undefined ? undefined : Buffer.isBuffer(input) ? input.toString("utf8") : JSON.stringify(input);
     const result = await rpc("/http-cost", { path, method, headers: { ...headers(client), ...extra,
-      ...input === undefined ? {} : { "Content-Type": "application/json" } }, ...input === undefined ? {} : { body: JSON.stringify(input) } });
+      ...input === undefined || Buffer.isBuffer(input) ? {} : { "Content-Type": "application/json" } }, ...body === undefined ? {} : { body } });
     latencies.push(performance.now() - started);
     resources.requests++;
     if (path.endsWith("/expire")) resources.expiryRequests++;
-    resources.requestBytes += input === undefined ? 0 : Buffer.byteLength(JSON.stringify(input));
+    resources.requestBytes += body === undefined ? 0 : Buffer.byteLength(body);
     resources.responseBytes += Buffer.byteLength(result.body);
     resources.sqlQueries += result.queries.length;
     resources.sqlMs += result.queries.reduce((sum, query) => sum + query.durationMs, 0);
-    resources.r2Calls += result.io.heads + result.io.gets + result.io.puts + result.io.removes;
+    if (path.startsWith("/v1/blobs/")) {
+      resources.bodyBlobGets += result.io.gets;
+      resources.bodyBlobPuts += result.io.puts;
+      resources.bodyBlobReadBytes += result.io.readBytes;
+      resources.bodyBlobWrittenBytes += result.io.writtenBytes;
+      resources.bodyTransferNetworkBytes += (body === undefined ? 0 : Buffer.byteLength(body)) + Buffer.byteLength(result.body);
+      assert.equal(result.io.heads + result.io.removes, 0);
+    } else if (path === "/v1/sync/push" && input.operations.every(operation => operation.mutations.every(mutation => typeof mutation.payload?.contentBlobHash === "string"))) {
+      resources.bodyValidationGets += result.io.gets;
+      resources.bodyBlobReadBytes += result.io.readBytes;
+      assert.equal(result.io.gets, 1, "Validate each uploaded body exactly once");
+      assert.equal(result.io.heads + result.io.puts + result.io.removes, 0);
+    } else resources.r2Calls += result.io.heads + result.io.gets + result.io.puts + result.io.removes;
     result.path = path;
     return result;
   }
-  const report = { assets: size, managedCopies: renderCount, devices: clients.length, firstPlanReads: 0, warmupReads: 0, warmupWrites: 0, idleCycleReads: 0,
+  const report = { assets: size, managedCopies: renderCount, unrelatedCategories: 1500, devices: clients.length, firstPlanReads: 0, warmupReads: 0, warmupWrites: 0, idleCycleReads: 0,
     idleCycleWrites: 0, editAndConvergenceReads: 0, editAndConvergenceWrites: 0, registrationAndConvergenceReads: 0, registrationAndConvergenceWrites: 0 };
   async function cycle(client) {
     const beforeBytes = resources.requestBytes + resources.responseBytes;
@@ -148,6 +164,11 @@ for (const size of [754, 1508]) test(`D1 real image graph, managed copies and ei
       "If-None-Match": client.feed.etag, "X-Image-Gc-Data-Tag": client.feed.dataTag, "X-Image-Gc-Delta": "1" } : {});
     responses.push(result);
     assert.ok(result.status === 200 || result.status === 304, JSON.stringify(result));
+    const planner = result.queries.find(query => query.sql.includes("UPDATE image_gc_copies SET state=CASE"));
+    if (planner) {
+      report.maxCopyPlannerReads = Math.max(report.maxCopyPlannerReads ?? 0, planner.rowsRead);
+      assert.ok(planner.rowsRead <= renderCount * 12 + 100, `Copy decisions must read managed candidates, not the unmanaged catalog: ${JSON.stringify(planner)}`);
+    }
     if (result.status === 200) {
       const next = JSON.parse(result.body);
       if (next.dataUnchanged) {
@@ -222,6 +243,10 @@ for (const size of [754, 1508]) test(`D1 real image graph, managed copies and ei
   assert.equal(new Set(concurrent.map(result => result.etag)).size, 1, "Concurrent devices must observe one canonical snapshot");
   assert.equal(concurrent.flatMap(result => result.queries).filter(query => query.sql.startsWith("UPDATE image_gc_state AS g SET evaluated_at") && query.rowsWritten > 0).length, 1,
     "Only one transaction may replan the same reference revision");
+  const liveSetUpdate = concurrent.flatMap(result => result.queries).find(query => query.sql.includes("SET live_hashes_json=") && query.rowsWritten > 0);
+  report.liveSetChangeReads = liveSetUpdate.rowsRead;
+  report.liveSetChangeWrites = liveSetUpdate.rowsWritten;
+  assert.ok(liveSetUpdate.rowsWritten <= 4, "One added live hash must not rewrite the entire projection");
   const concurrentReads = concurrent.reduce((sum, result) => sum + reads(result), 0);
   assert.ok(concurrentReads <= size * 75 + 10000, `Concurrent planners repeated full work: ${concurrentReads}`);
   for (const [index, result] of concurrent.entries()) {
@@ -255,6 +280,8 @@ for (const size of [754, 1508]) test(`D1 real image graph, managed copies and ei
       mutations: [{ entityType: "entry", entityId: "performance-article", baseRevision: 1 + repeat, operation: "upsert", payload: { ...article, contentMd: `Updated ${repeat}` } }] }] });
     assert.equal(response.status, 200, JSON.stringify(response));
     assert.equal(JSON.parse(response.body).results[0].status, "applied", response.body);
+    const receipt = response.queries.find(query => query.sql.includes("INSERT INTO sync_operations"));
+    assert.ok(receipt.rowsRead <= 40, `A text receipt must not scan unrelated categories: ${JSON.stringify(receipt)}`);
     const [[watermarks]] = await sql([["SELECT * FROM sync_watermarks"]]);
     let total = reads(response), written = writes(response);
     for (const device of clients) {
@@ -273,6 +300,49 @@ for (const size of [754, 1508]) test(`D1 real image graph, managed copies and ei
     report.editAndConvergenceWrites = Math.max(report.editAndConvergenceWrites, written);
   }
   assert.ok(report.editAndConvergenceReads < 2000, `Text-only edits must not scan the asset library: ${JSON.stringify(report)}`);
+  // Real uploaded body bytes, sync metadata and downloads on all eight devices.
+  // Body-only hashes must not invalidate the image graph or resend its catalog.
+  const [[beforeBodies]] = await sql([["SELECT evaluated_at,plan_revision FROM image_gc_state"]]);
+  for (let repeat = 0; repeat < 8; repeat++) {
+    const beforeBytes = resources.requestBytes + resources.responseBytes;
+    const beforeBodyTransfers = resources.bodyTransferNetworkBytes;
+    const body = Buffer.from(`${repeat}:` + "长文章正文与图片引用分开存储。".repeat(1500));
+    const hash = digest(body), path = `/v1/blobs/${hash}`, client = clients[0];
+    const checked = await http(client, path, "HEAD");
+    assert.equal(checked.status, 404, "The native upload checks blob availability first");
+    const uploaded = await http(client, path, "PUT", body, { "Content-Length": String(body.length), "Content-Type": "application/octet-stream" });
+    assert.equal(uploaded.status, 204, uploaded.body);
+    const [[copies]] = await sql([["SELECT count(*) AS n FROM image_gc_copies WHERE source_sha256=?", hash]]);
+    assert.equal(copies.n, 0, "Native body uploads must not register managed image copies");
+    const payload = { ...article, contentBlobHash: hash, contentBlobSize: body.length };
+    delete payload.contentMd;
+    const pushed = await http(client, "/v1/sync/push", "POST", { protocolVersion: 3, cursor: client.cursor, operations: [{ operationId: `body-${repeat}`,
+      mutations: [{ entityType: "entry", entityId: "performance-article", baseRevision: 17 + repeat, operation: "upsert", payload }] }] });
+    assert.equal(JSON.parse(pushed.body).results[0].status, "applied", pushed.body);
+    let total = reads(checked) + reads(uploaded) + reads(pushed), written = writes(checked) + writes(uploaded) + writes(pushed);
+    for (const device of clients) {
+      const result = await cycle(device);
+      assert.equal(result.dataUnchanged, true);
+      assert.ok(result.received.some(change => change.entityId === "performance-article" && change.payload.contentBlobHash === hash));
+      const downloaded = await http(device, path);
+      assert.equal(downloaded.status, 200, downloaded.body);
+      assert.equal(downloaded.body, body.toString("utf8"));
+      total += result.rowsRead + reads(downloaded);
+      written += result.rowsWritten + writes(downloaded);
+    }
+    report.bodyEditAndConvergenceReads = Math.max(report.bodyEditAndConvergenceReads ?? 0, total);
+    report.bodyEditAndConvergenceWrites = Math.max(report.bodyEditAndConvergenceWrites ?? 0, written);
+    report.bodyEditNetworkBytes = Math.max(report.bodyEditNetworkBytes ?? 0, resources.requestBytes + resources.responseBytes - beforeBytes);
+    report.bodyTransferNetworkBytes = Math.max(report.bodyTransferNetworkBytes ?? 0, resources.bodyTransferNetworkBytes - beforeBodyTransfers);
+    report.bodyEditMetadataNetworkBytes = Math.max(report.bodyEditMetadataNetworkBytes ?? 0,
+      resources.requestBytes + resources.responseBytes - beforeBytes - (resources.bodyTransferNetworkBytes - beforeBodyTransfers));
+  }
+  const [[afterBodies]] = await sql([["SELECT evaluated_at,plan_revision FROM image_gc_state"]]);
+  assert.deepEqual(afterBodies, beforeBodies, "Unrelated body hashes must not rebuild the image graph");
+  assert.ok(report.bodyEditAndConvergenceReads < 2000, JSON.stringify(report));
+  assert.equal(resources.bodyBlobPuts, 8);
+  assert.equal(resources.bodyBlobGets, 64);
+  assert.equal(resources.bodyValidationGets, 8);
   for (let repeat = 0; repeat < 3; repeat++) {
     const beforeBytes = resources.requestBytes + resources.responseBytes;
     const asset = assets.at(-1), generation = `delayed-${repeat}`;
@@ -374,35 +444,67 @@ for (const size of [754, 1508]) test(`D1 real image graph, managed copies and ei
   // Public expiry opens its own Remote before the actual route. Count this
   // metadata request for every copy, conservatively treating all as public.
   const publicMetadataRequests = renderCount + retainedJobs;
-  const extraDailyRequests = 256 * (clients.length + 2) + 16 * (clients.length + 1)
-    + renderCount * (report.expiryConvergenceRequests + 1) + retainedJobs + resources.requests + publicMetadataRequests;
   for (const intervalSeconds of [300, 30]) {
     const dailyReads = report.warmupReads + report.idleCycleReads * clients.length * 86400 / intervalSeconds
-      + report.editAndConvergenceReads * 256 + report.registrationAndConvergenceReads * 16
+      + Math.max(report.editAndConvergenceReads, report.bodyEditAndConvergenceReads) * 256 + report.registrationAndConvergenceReads * 16
       + report.expiryPlanReads + (report.expiryReads + report.expiryConvergenceReads) * renderCount + repeatReads * clients.length * 86400 / intervalSeconds
       + publicMetadataRequests * report.metadataReads;
     const dailyWrites = report.warmupWrites + report.idleCycleWrites * clients.length * 86400 / intervalSeconds
-      + report.editAndConvergenceWrites * 256 + report.registrationAndConvergenceWrites * 16 + writes(expiryPlan) + (report.expiryWrites + report.expiryConvergenceWrites) * renderCount;
+      + Math.max(report.editAndConvergenceWrites, report.bodyEditAndConvergenceWrites) * 256 + report.registrationAndConvergenceWrites * 16 + writes(expiryPlan) + (report.expiryWrites + report.expiryConvergenceWrites) * renderCount;
     // HTTP bodies only; transport headers and TLS overhead are outside this local counter.
-    const dailyNetworkBytes = report.idleNetworkBytes * clients.length * 86400 / intervalSeconds
-      + report.editNetworkBytes * 256 + report.registrationNetworkBytes * 16
-      + (report.expiryConvergenceNetworkBytes + 1024) * renderCount + resources.requestBytes + resources.responseBytes
+    const dailyMetadataNetworkBytes = report.idleNetworkBytes * clients.length * 86400 / intervalSeconds
+      + Math.max(report.editNetworkBytes, report.bodyEditMetadataNetworkBytes) * 256 + report.registrationNetworkBytes * 16
+      + (report.expiryConvergenceNetworkBytes + 1024) * renderCount + resources.requestBytes + resources.responseBytes - resources.bodyTransferNetworkBytes
       + publicMetadataRequests * report.metadataBytes;
-    assert.ok(dailyNetworkBytes < 512 * 1024 * 1024, `Daily HTTP bodies exceed 512 MiB: ${dailyNetworkBytes}`);
-    const dailyRequests = clients.length * 86400 / intervalSeconds * 3 + extraDailyRequests;
+    // Retain the metadata budget; separately budget the newly exercised body transfers.
+    const dailyBodyTransferBytes = report.bodyTransferNetworkBytes * 256 + resources.bodyTransferNetworkBytes;
+    const dailyNetworkBytes = dailyMetadataNetworkBytes + dailyBodyTransferBytes;
+    assert.ok(dailyMetadataNetworkBytes < 512 * 1024 * 1024, `Daily metadata HTTP bodies exceed 512 MiB: ${dailyMetadataNetworkBytes}`);
+    assert.ok(dailyBodyTransferBytes < 256 * 1024 * 1024, `Daily article blob transfers exceed 256 MiB: ${dailyBodyTransferBytes}`);
+    // Changed cycles replace scheduled cycles; count their checkpoint, upload,
+    // push and download requests once. Excess changes still add full cycles.
+    const changedCyclesPerDevice = 256 + 16 + renderCount;
+    const replacedPollRequests = Math.min(86400 / intervalSeconds, changedCyclesPerDevice) * clients.length * 3;
+    const dailyRequests = clients.length * 86400 / intervalSeconds * 3 - replacedPollRequests
+      + 256 * (clients.length * 5 + 3) + 16 * (clients.length * 4 + 1)
+      + renderCount * (report.expiryConvergenceRequests + 1) + retainedJobs + resources.requests + publicMetadataRequests;
     assert.ok(dailyRequests < 80000, `Daily Worker requests must reserve 20k: ${dailyRequests}`);
     assert.ok(dailyReads < 4000000, `Eight-device 24h budget must retain 1M rows for other work: ${JSON.stringify({ intervalSeconds, dailyReads, report })}`);
     assert.ok(dailyWrites < 80000, `Eight-device 24h write budget must retain 20k rows: ${JSON.stringify({ dailyWrites, report })}`);
-    t.diagnostic(JSON.stringify({ intervalSeconds, dailyReads, dailyWrites, dailyRequests, dailyNetworkBytes, networkBudgetBytes: 512 * 1024 * 1024,
+    t.diagnostic(JSON.stringify({ intervalSeconds, dailyReads, dailyWrites, dailyRequests, dailyNetworkBytes, dailyMetadataNetworkBytes, dailyBodyTransferBytes,
+      metadataNetworkBudgetBytes: 512 * 1024 * 1024, bodyTransferBudgetBytes: 256 * 1024 * 1024,
       requestBudget: 80000, dailyBudget: 4000000, dailyWriteBudget: 80000, editsPerDay: 256, registrationsPerDay: 16, ...report }));
   }
   const [plan] = await sql([["EXPLAIN QUERY PLAN SELECT * FROM image_gc_live_hashes"]]);
-  assert.ok(plan.some(row => row.detail.includes("sync_asset_sha256") && row.detail.includes("<expr>=?")), JSON.stringify(plan));
   assert.ok(plan.some(row => row.detail.includes("MATERIALIZE renders")), JSON.stringify(plan));
+  assert.ok(plan.some(row => row.detail.includes("sync_content_blob_hash")), JSON.stringify(plan));
+  const [categoryPlan] = await sql([[`EXPLAIN QUERY PLAN SELECT entity_id FROM sync_entities WHERE entity_type='category' AND deleted_at IS NULL
+    AND json_extract(payload_json,'$.parentId') IS ? AND json_extract(payload_json,'$.name')=? COLLATE NOCASE`, null, "Category 0"]]);
+  assert.ok(categoryPlan.some(row => row.detail.includes("sync_category_name") && row.detail.includes("<expr>=?")), JSON.stringify(categoryPlan));
   const [recoveryPlan] = await sql([["EXPLAIN QUERY PLAN SELECT * FROM image_gc_recovery_hashes"]]);
   assert.ok(recoveryPlan.some(row => row.detail.includes("MATERIALIZE renders")), JSON.stringify(recoveryPlan));
   const [deltaPlan] = await sql([["EXPLAIN QUERY PLAN SELECT entity_id FROM image_gc_feed_changes WHERE entity_kind='copy' AND revision>?", 1]]);
   assert.ok(deltaPlan.some(row => row.detail.includes("image_gc_feed_revision") && row.detail.includes("revision>?")), JSON.stringify(deltaPlan));
+  // Separate catalog-growth probe: these copies are not part of the 24h workload.
+  // Exercise the real planner and referenced-asset validation after adding aliases.
+  await sql(Array.from({ length: 2000 }, (_, index) => [`INSERT INTO image_gc_copies
+    (id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)
+    VALUES(?,'private','unmanaged-load',?,?,?,?,?,0,'live',?,?)`, `unmanaged-${index}`, `unmanaged-key-${index}`, `unmanaged-generation-${index}`,
+    assets[0].hash, assets[0].hash, assets[0].bytes.length, now, state.epoch]));
+  // This client owns the inserted aliases, so measure planning with its known
+  // current data tag rather than benchmarking a second catalog download.
+  const [[expandedState]] = await sql([[`SELECT s.instance_id||':'||s.epoch||':'||g.plan_revision||':'||g.feed_revision AS data_tag
+    FROM sync_identity s CROSS JOIN image_gc_state g`]]);
+  const expanded = await http(clients[0], "/v1/sync/image-gc", "GET", undefined, {
+    "If-None-Match": clients[0].feed.etag, "X-Image-Gc-Data-Tag": expandedState.data_tag, "X-Image-Gc-Delta": "1" });
+  const expandedPlanner = expanded.queries.find(query => query.sql.includes("UPDATE image_gc_copies SET state=CASE"));
+  assert.ok(expandedPlanner.rowsRead <= renderCount * 12 + 100, JSON.stringify(expandedPlanner));
+  const probe = await http(clients[0], "/v1/sync/push", "POST", { protocolVersion: 3, cursor: clients[0].cursor, operations: [{ operationId: "alias-probe",
+    mutations: [{ entityType: "entry", entityId: "alias-probe", baseRevision: 0, operation: "upsert",
+      payload: { ...article, assetIds: [assets[0].id], coverAssetId: null } }] }] });
+  assert.equal(JSON.parse(probe.body).results[0].status, "applied", probe.body);
+  assert.ok(reads(probe) < 150, "Referenced-asset validation must skip 2,000 live aliases");
+  t.diagnostic(JSON.stringify({ assets: size, extraUnmanagedCopies: 2000, expandedPlannerReads: expandedPlanner.rowsRead, aliasPushReads: reads(probe) }));
   latencies.sort((a, b) => a - b);
   const percentile = value => latencies[Math.ceil(latencies.length * value) - 1];
   assert.ok(percentile(0.99) < 1000, `Local instrumented HTTP p99 exceeded 1s: ${percentile(0.99)}`);
