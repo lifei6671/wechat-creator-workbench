@@ -332,6 +332,7 @@ async fn received(response: reqwest::Response) -> Result<reqwest::Response> {
         }
         Some("gc_not_eligible") => AppError::new("SYNC_GC_NOT_ELIGIBLE", "等待其他设备完成图片引用检查"),
         Some("gc_checkpoint_stale") => AppError::new("SYNC_GC_CHECKPOINT_STALE", "图片清理状态已变化"),
+        Some("gc_object_identity_changed") if status == StatusCode::CONFLICT => AppError::new("SYNC_GC_IDENTITY", "图片存储对象与云端登记记录不一致"),
         Some("gc_recovery_retained") => AppError::new("SYNC_GC_RETAINED", "图片仍需要保留"),
         Some("blob_not_found") => AppError::new("SYNC_BLOB_NOT_FOUND", "云端不存在这张图片"),
         Some("gc_restore_required") => AppError::new("SYNC_GC_RESTORE", "图片需要先从回收副本恢复"),

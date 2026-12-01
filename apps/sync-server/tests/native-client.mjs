@@ -11,6 +11,7 @@ import { openSqlite } from "../dist/adapters/sqlite.js";
 import { localFiles } from "../dist/adapters/local-files.js";
 
 const cases = [
+  "rejected_public_registration_does_not_block_unrelated_article_sync",
   "r2_upload_ignores_sync_outage_and_registers_safely_after_reopen",
   "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds",
   "url_change_between_aliases_preserves_pending_sync",
@@ -43,12 +44,27 @@ for (const testName of selected) {
   const gcTrace = [];
   let failGcStatus = null, legacyGcFeed = false;
   const uploadStats = { syncRequests: 0, puts: 0, deletes: 0 };
+  const registrationAttempts = {};
   let uploadSyncOffline = false, uploadLegacyServer = false;
   let pauseRegistrationHash = null, registrationWaiting = false, releaseRegistration;
   let staleCheckpoint = false;
   let pauseDelete=false,deleteWaiting=false,releaseDelete,failNextHead=false;
   const fetch = async request => {
     const path=new URL(request.url).pathname;
+    if (testName === "rejected_public_registration_does_not_block_unrelated_article_sync") {
+      if (path === "/__test/registration-state") {
+        const [articles] = await db.batch([["SELECT entity_id,payload_json FROM sync_entities WHERE entity_type='entry'"]]);
+        return Response.json({ attempts: registrationAttempts, articles });
+      }
+      if (path === "/v1/sync/image-gc/public/register") {
+        const input = await request.clone().json(), { copyId } = input;
+        registrationAttempts[copyId] = (registrationAttempts[copyId] ?? 0) + 1;
+        if (copyId === "00-rejected" && registrationAttempts[copyId] === 1) {
+          const seeded = await app.fetch(new Request(request.clone(), { body: JSON.stringify({ ...input, publicUrl: input.publicUrl + "?previous-location" }) }));
+          if (!seeded.ok) throw new Error("Could not seed the conflicting registration");
+        }
+      }
+    }
     if (testName === "r2_upload_ignores_sync_outage_and_registers_safely_after_reopen") {
       if (path === "/__test/upload-offline") { uploadSyncOffline = true; uploadStats.syncRequests = 0; return new Response(null, { status: 204 }); }
       if (path === "/__test/upload-online") { uploadSyncOffline = false; return new Response(null, { status: 204 }); }

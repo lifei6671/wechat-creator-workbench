@@ -748,7 +748,7 @@ async fn push_one(
     }
     let wire = match prepare_uploads(db, assets, remote, &operation).await {
         Ok(wire) => wire,
-        Err(error) if matches!(error.code(), "SYNC_SIZE" | "SYNC_ASSET" | "ASSET_MISSING") => {
+        Err(error) if matches!(error.code(), "SYNC_SIZE" | "SYNC_ASSET" | "ASSET_MISSING" | "SYNC_IMAGE_REGISTRATION") => {
             reject_outbox(db, &operation, &generations, &format!("{}: {}", error.code(), error))?;
             return Ok(true);
         }

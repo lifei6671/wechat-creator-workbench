@@ -3,6 +3,235 @@ use crate::sync::{ConnectWith, connect, create_access_key};
 use std::io::Cursor;
 
 #[tokio::test]
+#[ignore = "requires an isolated fresh sync service from native-client.mjs"]
+async fn rejected_public_registration_does_not_block_unrelated_article_sync() {
+    let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();
+    let setup = std::env::var("WCB_SYNC_TEST_SETUP").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let db = Workspace::open(&root.path().join("content.db")).unwrap();
+    let assets = Assets::new(root.path().join("assets"), &db).unwrap();
+    let sync = super::super::SyncConnection::new().unwrap();
+    let binding = connect(
+        &db,
+        &sync,
+        &url,
+        "Registration isolation",
+        ConnectWith::Claim,
+        &setup,
+    )
+    .await
+    .unwrap();
+    let instance = binding.instance_id.clone();
+    let epoch = binding.epoch.clone();
+    struct Key<'a>(&'a Workspace, crate::sync::Binding);
+    impl Drop for Key<'_> {
+        fn drop(&mut self) {
+            let _ = self.1.key(self.0).unwrap().delete_credential();
+        }
+    }
+    let _key = Key(&db, binding);
+    async fn sync_once(db: &Workspace, assets: &Assets, sync: &super::super::SyncConnection) {
+        super::super::run(db, assets, sync).await.unwrap();
+        super::super::apply_received(db).unwrap();
+    }
+    async fn remote_state(url: &str) -> Value {
+        reqwest::get(format!("{url}__test/registration-state"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    sync_once(&db, &assets, &sync).await;
+    assets
+        .configure(
+            &db,
+            Some(crate::assets::s3::Target {
+                endpoint: url.trim_end_matches('/').into(),
+                region: "auto".into(),
+                bucket: "gc-bucket".into(),
+                prefix: "isolation".into(),
+                public_base: "https://images.example".into(),
+            }),
+            Some(crate::assets::s3::Secret {
+                access_key: "test".into(),
+                secret_key: "test-secret".into(),
+            }),
+            None,
+        )
+        .unwrap();
+    struct StorageKey(String);
+    impl Drop for StorageKey {
+        fn drop(&mut self) {
+            let _ = keyring::Entry::new("io.github.lifei6671.wechat-creator-workbench.s3", &self.0)
+                .unwrap()
+                .delete_credential();
+        }
+    }
+    let _storage_key = StorageKey(
+        db.read(|conn| {
+            Ok(
+                conn.query_row("SELECT credential_ref FROM storage_profiles", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap(),
+    );
+    let profile = db
+        .read(crate::assets::s3::Profile::active)
+        .unwrap()
+        .unwrap();
+    let mut source_png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(8, 6)
+        .write_to(&mut source_png, image::ImageFormat::Png)
+        .unwrap();
+    let source = assets
+        .import_canvas(&db, "Original", source_png.get_ref())
+        .unwrap();
+    db.write(|conn| { conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('canvas-origin','article','Canvas','draft','',0,0)", [])?; Ok(()) }).unwrap();
+    let project = crate::image_canvas::open_project(
+        &db,
+        &assets,
+        "canvas-origin",
+        &format!("asset://{source}"),
+    )
+    .await
+    .unwrap();
+    let mut asset_ids = Vec::new();
+    for (copy, color) in [("00-rejected", 1), ("01-good", 2)] {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            6,
+            image::Rgba([color, 100, 20, 255]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let render = crate::db::id();
+        let rendered = crate::image_canvas::prepare_render(
+            &db,
+            &assets,
+            &render,
+            project["id"].as_str().unwrap(),
+            1,
+            &json!({"format":"png","scale":1,"quality":0.9,"jpegBackground":"#ffffff"}),
+            png.get_ref(),
+        )
+        .unwrap();
+        crate::image_canvas::commit_render(&db, &render, None).unwrap();
+        let asset = rendered["outputAssetId"].as_str().unwrap().to_owned();
+        let hash = super::super::digest(png.get_ref());
+        let key = format!("isolation/wcbgc-s3-{instance}-{epoch}-{copy}.png");
+        let public_url = profile.target.public_url(&key);
+        // Completed upload metadata is the persisted boundary under test here.
+        db.maintenance(|conn| {
+            conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote)
+                VALUES(?1,?2,?3,?4,?5,?1,?2,?6,?7,'live',0)", params![copy,hash,profile.id,crate::assets::version_cleanup::s3::scope(&profile),key,png.get_ref().len() as i64,public_url])?;
+            conn.execute("INSERT INTO image_public_registration VALUES(?1,?2,?3)", params![copy,instance,epoch])?;
+            conn.execute("INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at,content_sha256) VALUES(?1,?2,?3,?4,1,?1)", params![hash,profile.id,key,public_url])?;
+            conn.execute("INSERT INTO asset_urls VALUES(?1,?2,?3)",params![public_url,hash,profile.id])?;
+            Ok(())
+        }).unwrap();
+        asset_ids.push(asset);
+    }
+    db.write(|conn| {
+        let public: String = conn.query_row("SELECT public_url FROM image_public_copies WHERE id='00-rejected'", [], |r| r.get(0))?;
+        let content = format!("![must not publish]({public})");
+        conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('00-rejected-article','article','Rejected image','published',?1,0,0)", [&content])?;
+        crate::assets::references::sync_entry(conn, "00-rejected-article", &content)?;
+        conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('10-text','article','Independent text','draft','round-1',0,0)", [])?;
+        Ok(())
+    }).unwrap();
+    sync_once(&db, &assets, &sync).await;
+    // Reopen before the second round to test durable fault isolation.
+    let reopened = Workspace::open(&root.path().join("content.db")).unwrap();
+    let reopened_assets = Assets::new(root.path().join("assets"), &reopened).unwrap();
+    for round in 1..=2 {
+        if round == 2 {
+            reopened
+                .write(|conn| {
+                    conn.execute(
+                        "UPDATE entries SET content_md='round-2' WHERE id='10-text'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            sync_once(&reopened, &reopened_assets, &sync).await;
+        }
+        let state = remote_state(&url).await;
+        let articles = state["articles"].as_array().unwrap();
+        assert!(
+            !articles
+                .iter()
+                .any(|entry| entry["entity_id"] == "00-rejected-article")
+        );
+        let text = articles
+            .iter()
+            .find(|entry| entry["entity_id"] == "10-text")
+            .unwrap();
+        let payload: Value = serde_json::from_str(text["payload_json"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["contentMd"], format!("round-{round}"));
+        assert_eq!(
+            state["attempts"]["00-rejected"], 1,
+            "Permanent rejection must not be retried automatically"
+        );
+        assert_eq!(
+            state["attempts"]["01-good"], 1,
+            "The next registration must not be blocked"
+        );
+    }
+    reopened_assets
+        .maintain_image_versions(&reopened, crate::db::now())
+        .unwrap();
+    reopened.read(|conn| {
+        assert_eq!(conn.query_row("SELECT count(*) FROM image_public_registration WHERE copy_id='00-rejected'", [], |r| r.get::<_,i64>(0))?, 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM image_public_registration WHERE copy_id='01-good'", [], |r| r.get::<_,i64>(0))?, 0);
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_issues WHERE entity_type='entry' AND entity_id='00-rejected-article' AND reason LIKE 'SYNC_IMAGE_REGISTRATION:%')", [], |r| r.get::<_,bool>(0))?);
+        let hash: String = conn.query_row("SELECT sha256 FROM assets WHERE id=?1", [&asset_ids[0]], |r| r.get(0))?;
+        assert!(crate::assets::version_cleanup::scan_remote(conn, crate::db::now())?.files.iter().find(|f| f.sha256 == hash).unwrap()
+            .reasons.iter().any(|reason| matches!(reason,crate::assets::version_cleanup::Protection::Public)));
+        Ok(())
+    }).unwrap();
+    assert!(
+        reopened_assets
+            .read_canvas_original(&reopened, &format!("asset://{}", asset_ids[0]))
+            .await
+            .is_ok()
+    );
+    let repaired_content = reopened
+        .write(|conn| {
+            let public: String = conn.query_row(
+                "SELECT public_url FROM image_public_copies WHERE id='01-good'",
+                [],
+                |r| r.get(0),
+            )?;
+            let content = format!("![valid replacement]({public})");
+            conn.execute(
+                "UPDATE entries SET content_md=?1 WHERE id='00-rejected-article'",
+                [&content],
+            )?;
+            crate::assets::references::sync_entry(conn, "00-rejected-article", &content)?;
+            Ok(content)
+        })
+        .unwrap();
+    sync_once(&reopened, &reopened_assets, &sync).await;
+    let state = remote_state(&url).await;
+    let repaired = state["articles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["entity_id"] == "00-rejected-article")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(repaired["payload_json"].as_str().unwrap()).unwrap()["contentMd"],
+        repaired_content
+    );
+    assert_eq!(state["attempts"]["00-rejected"], 1);
+}
+
+#[tokio::test]
 #[ignore = "requires the isolated native-client S3 emulator"]
 async fn r2_upload_ignores_sync_outage_and_registers_safely_after_reopen() {
     let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();

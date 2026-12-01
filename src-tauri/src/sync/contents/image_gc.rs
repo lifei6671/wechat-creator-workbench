@@ -4,7 +4,7 @@ use crate::{
         Assets,
         version_cleanup::{Protection, scan_remote},
     },
-    db::{Result, Workspace},
+    db::{AppError, Result, Workspace},
 };
 use reqwest::Method;
 use rusqlite::params;
@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+const REGISTRATION_REJECTED: &str = "SYNC_GC_IDENTITY";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,8 +151,8 @@ async fn register_public_uploads(db: &Workspace, remote: &Remote<'_>) -> Result<
     let uploads = db.read(|conn| {
         let mut query = conn.prepare("SELECT c.id,c.sha256,c.content_sha256,c.scope,c.object_key,c.generation,c.bytes,c.public_url,c.object_version
             FROM image_public_registration p JOIN image_public_copies c ON c.id=p.copy_id
-            WHERE p.instance_id=?1 AND p.epoch=?2 AND c.state IN ('live','waiting') ORDER BY p.copy_id LIMIT 32")?;
-        Ok(query.query_map(params![remote.binding.instance_id,remote.binding.epoch], |r| {
+            WHERE p.instance_id=?1 AND p.epoch=?2 AND c.state IN ('live','waiting') AND c.error IS NOT ?3 ORDER BY p.copy_id LIMIT 32")?;
+        Ok(query.query_map(params![remote.binding.instance_id,remote.binding.epoch,REGISTRATION_REJECTED], |r| {
             Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,json!({
                 "copyId":r.get::<_,String>(0)?,"sha256":r.get::<_,String>(1)?,
                 "contentSha256":r.get::<_,String>(2)?,"scope":r.get::<_,String>(3)?,"key":r.get::<_,String>(4)?,
@@ -162,7 +164,19 @@ async fn register_public_uploads(db: &Workspace, remote: &Remote<'_>) -> Result<
     for (copy, hash, mut input) in uploads {
         let protected = db.read(|conn| public_upload_protected(conn, &hash))?;
         input["protected"] = json!(protected);
-        let result = post(remote, "public/register", input).await?;
+        let result = match post(remote, "public/register", input).await {
+            Err(error) if error.code() == REGISTRATION_REJECTED => {
+                db.maintenance(|conn| {
+                    conn.execute(
+                        "UPDATE image_public_copies SET error=?2 WHERE id=?1",
+                        params![copy, REGISTRATION_REJECTED],
+                    )?;
+                    Ok(())
+                })?;
+                continue;
+            }
+            result => result?,
+        };
         if result["registered"] != true || result["copyId"] != copy {
             return Err(super::protocol_error());
         }
@@ -569,6 +583,13 @@ pub(super) async fn prepare_references(
     let hashes=db.read(|conn| {
         let mut hashes=BTreeSet::new();
         for id in &ids {
+            let rejected:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM assets a JOIN image_public_copies c ON c.sha256=a.sha256
+                JOIN image_public_registration p ON p.copy_id=c.id
+                WHERE a.id=?1 AND p.instance_id=?2 AND p.epoch=?3 AND c.error=?4)",
+                params![id,remote.binding.instance_id,remote.binding.epoch,REGISTRATION_REJECTED],|r|r.get(0))?;
+            if rejected {
+                return Err(AppError::new("SYNC_IMAGE_REGISTRATION", "关联图片的云端登记被拒绝，请处理图片后重试同步"));
+            }
             let mut query=conn.prepare("WITH RECURSIVE refs(id) AS (SELECT ?1 UNION SELECT a.value FROM refs r JOIN image_renders x ON x.output_asset_id=r.id,json_each(x.asset_ids_json) a) SELECT DISTINCT a.sha256 FROM refs r JOIN assets a ON a.id=r.id JOIN image_gc_remote g ON g.sha256=a.sha256 WHERE g.state NOT IN ('live','waiting') AND ((g.payload_json->>'$.backend'='private' AND g.payload_json->>'$.current'=1) OR (g.payload_json->>'$.backend'='s3' AND g.payload_json->>'$.job.restored_copy_id' IS NULL))")?;
             hashes.extend(query.query_map([id],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
         }
