@@ -1,5 +1,5 @@
 import { equalDigest, hashPattern, invalid, sha256, SyncError, token, PROTOCOL_VERSION } from "./protocol.js";
-import { query, type Database, type Device } from "./storage.js";
+import { query, type Database, type Device, type Identity } from "./storage.js";
 
 export async function connect(db: Database, setupSecret: string | undefined, accessKey: unknown,
   deviceToken: unknown, name: string, instanceId: string, epoch: string) {
@@ -34,17 +34,33 @@ export async function connect(db: Database, setupSecret: string | undefined, acc
 }
 
 export type DeviceAuthorization = { id: string; tokenHash: string };
+export type AuthenticatedIdentity = Identity & { revision: number; feed_revision: number; checkpoint_revision: number; active: number };
+// Cache only the pure digest of previously valid tokens, never authorization or
+// workspace state. Bound retained credentials independently of device count.
+const tokenHashes = new Map<string, string>();
 
 export async function authenticate(db: Database, authorization: string | undefined): Promise<DeviceAuthorization> {
+  const { id, tokenHash } = await authenticateRequest(db, authorization);
+  return { id, tokenHash };
+}
+
+export async function authenticateRequest(db: Database, authorization: string | undefined): Promise<DeviceAuthorization & { identity: AuthenticatedIdentity }> {
   const secret = authorization?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
   if (!secret) throw new SyncError(401, "invalid_device");
-  const tokenHash = await sha256(secret);
-  const [device] = await query<{ id: string }>(db, [
-    "SELECT id FROM sync_devices WHERE token_hash = ? AND revoked_at IS NULL",
+  const tokenHash = tokenHashes.get(secret) ?? await sha256(secret);
+  const [state] = await query<AuthenticatedIdentity & { authorized_device_id: string }>(db, [
+    `SELECT s.instance_id,s.workspace_id,s.epoch,s.claimed,s.seed_status,s.seed_device,s.min_cursor,s.head_cursor,
+     g.revision,g.feed_revision,g.checkpoint_revision,1 AS active,d.id AS authorized_device_id
+     FROM sync_devices d CROSS JOIN sync_watermarks s CROSS JOIN image_gc_state g
+     WHERE d.token_hash = ? AND d.revoked_at IS NULL`,
     tokenHash,
   ]);
-  if (!device) throw new SyncError(401, "invalid_device");
-  return { id: device.id, tokenHash };
+  if (!state) throw new SyncError(401, "invalid_device");
+  if (!tokenHashes.has(secret)) {
+    if (tokenHashes.size === 128) tokenHashes.delete(tokenHashes.keys().next().value!);
+    tokenHashes.set(secret, tokenHash);
+  }
+  return { id: state.authorized_device_id, tokenHash, identity: state };
 }
 
 async function deviceHash(secret: unknown) {

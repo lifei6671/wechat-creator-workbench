@@ -214,41 +214,6 @@ pub(crate) fn committed(db: &Workspace, managed: &Managed, version: Option<Strin
     })
 }
 
-// Restoring an already coordinated retired object still requires its server job.
-// Ordinary uploads use the local reservation above and never call this path.
-async fn reserve_restore(
-    db: &Workspace,
-    profile: &Profile,
-    hash: &str,
-    content: &str,
-    size: usize,
-    extension: &str,
-) -> Result<Managed> {
-    let prefix = db.read(|conn| {
-        Ok(profile
-            .target
-            .key(&workspace_id(conn)?, &format!("wcbgc/{}/", profile.id)))
-    })?;
-    let value = crate::sync::contents::image_public_request(db, "public/reserve",
-        json!({"sha256":hash,"contentSha256":content,"scope":scope(profile),"prefix":prefix,"bytes":size,"format":extension}))
-        .await?.ok_or_else(protocol)?;
-    let managed = Managed {
-        id: value["copyId"].as_str().ok_or_else(protocol)?.to_owned(),
-        key: value["key"].as_str().ok_or_else(protocol)?.to_owned(),
-        generation: value["generation"]
-            .as_str()
-            .ok_or_else(protocol)?
-            .to_owned(),
-    };
-    db.maintenance(|conn| {
-        conn.execute("INSERT OR IGNORE INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'uploading',1)",
-            params![managed.id,hash,profile.id,scope(profile),managed.key,managed.generation,content,size as i64,profile.target.public_url(&managed.key)])?;
-        Ok(())
-    })?;
-    Ok(managed)
-}
-
 struct Copy {
     id: String,
     hash: String,
@@ -326,17 +291,29 @@ impl Assets {
             if copy.state == "restoring" {
                 continue;
             }
-            let candidate = db.read(|conn| {
-                Ok(super::scan_remote(conn, now())?
-                    .files
-                    .into_iter()
-                    .find(|f| f.sha256 == copy.hash)
-                    .is_some_and(|f| {
-                        f.reasons
-                            .iter()
-                            .all(|r| matches!(r, super::Protection::Missing))
-                    }))
-            })?;
+            let candidate = if copy.remote {
+                crate::sync::contents::public_gc_allowed(db, &copy.id, "retire")?
+            } else {
+                None
+            };
+            if candidate == Some(false) {
+                continue;
+            }
+            let candidate = if let Some(candidate) = candidate {
+                candidate
+            } else {
+                db.read(|conn| {
+                    Ok(super::scan_remote(conn, now())?
+                        .files
+                        .into_iter()
+                        .find(|f| f.sha256 == copy.hash)
+                        .is_some_and(|f| {
+                            f.reasons
+                                .iter()
+                                .all(|r| matches!(r, super::Protection::Missing))
+                        }))
+                })?
+            };
             if !candidate {
                 db.maintenance(|conn|{conn.execute("UPDATE image_public_copies SET state='live',due_at=NULL WHERE id=?1 AND state='waiting'",[&copy.id])?;Ok(())})?;
                 continue;
@@ -603,8 +580,7 @@ impl Assets {
             if !rewritten.contains(&old) {
                 continue;
             }
-            check_binding(db, &copy)?;
-            if copy.state == "expiring" {
+            if !copy.remote && copy.state == "expiring" {
                 return Err(AppError::new(
                     "IMAGE_CLEANUP_BUSY",
                     "图片正在清理，请稍后重试",
@@ -616,24 +592,60 @@ impl Assets {
                     rewritten = rewritten.replace(&old, &current);
                     continue;
                 }
-                return Err(AppError::new(
-                    "IMAGE_VERSION_EXPIRED",
-                    "旧图床地址已回收，且没有可用的同内容副本",
-                ));
+                if !copy.remote {
+                    return Err(AppError::new(
+                        "IMAGE_VERSION_EXPIRED",
+                        "旧图床地址已回收，且没有可用的同内容副本",
+                    ));
+                }
             }
-            if !matches!(copy.state.as_str(), "deleting" | "removed" | "restoring") {
+            if !matches!(
+                copy.state.as_str(),
+                "deleting"
+                    | "removed"
+                    | "restoring"
+                    | "waiting"
+                    | "expired"
+                    | "expiring"
+                    | "superseded"
+            ) {
                 continue;
             }
-            db.write(|conn|{let count=conn.execute("UPDATE image_public_copies SET state='restoring' WHERE id=?1 AND state IN ('deleting','removed','restoring')",[&copy.id])?;
+            if !copy.remote {
+                db.write(|conn|{let count=conn.execute("UPDATE image_public_copies SET state='restoring' WHERE id=?1 AND state IN ('deleting','removed','restoring','waiting')",[&copy.id])?;
                 if count==0{return Err(AppError::new("IMAGE_CLEANUP_BUSY","图片正在清理，请稍后重试"));}Ok(())})?;
+            }
             let p = profile(db, &copy)?;
+            let store = p.provider()?;
             let data = if copy.remote {
-                crate::sync::contents::image_public_backup(
-                    db,
-                    copy.job.as_deref().ok_or_else(protocol)?,
-                    None,
-                )
-                .await?
+                // Available S3 bytes do not depend on the sync coordinator. Only a
+                // genuinely missing object needs its remote recovery backup.
+                match store.get(&copy.key).await {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.code() == "S3_NOT_FOUND" => {
+                        let path=db.read(|conn|Ok(conn.query_row("SELECT relative_path FROM assets WHERE sha256=?1 AND relative_path IS NOT NULL LIMIT 1",[&copy.hash],|r|r.get::<_,String>(0)).optional()?))?;
+                        let local = path
+                            .map(|p| super::tasks::path(&self.root, &p))
+                            .transpose()?
+                            .filter(|p| p.is_file())
+                            .map(std::fs::read)
+                            .transpose()
+                            .map_err(crate::assets::local_error)?;
+                        if let Some(bytes) =
+                            local.filter(|bytes| checksum(bytes, &copy.content, copy.bytes).is_ok())
+                        {
+                            bytes
+                        } else {
+                            crate::sync::contents::image_public_backup(
+                                db,
+                                copy.job.as_deref().ok_or_else(protocol)?,
+                                None,
+                            )
+                            .await?
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 std::fs::read(super::tasks::path(
                     &self.root,
@@ -643,31 +655,16 @@ impl Assets {
             };
             checksum(&data, &copy.content, copy.bytes)?;
             let extension = copy.key.rsplit('.').next().ok_or_else(protocol)?;
-            let next = if copy.remote {
-                reserve_restore(db, &p, &copy.hash, &copy.content, data.len(), extension).await?
-            } else {
-                reserve(db, &p, &copy.hash, &copy.content, data.len(), extension)?
-            };
-            let store = p.provider()?;
+            let next = reserve(db, &p, &copy.hash, &copy.content, data.len(), extension)?;
             let (format, _, _) = crate::assets::image_header(&data)?;
             let version = put(&store, &next, format.to_mime_type(), data).await?;
             checksum(&store.get(&next.key).await?, &copy.content, copy.bytes)?;
             committed(db, &next, version.clone())?;
-            if copy.remote {
-                crate::sync::contents::image_public_request(
-                    db, "public/commit",
-                    json!({"copyId":next.id,"publicUrl":p.target.public_url(&next.key),"version":version}),
-                ).await?;
-                crate::sync::contents::image_public_request(
-                    db,
-                    "public/restored",
-                    json!({"jobId":copy.job,"copyId":next.id}),
-                )
-                .await?;
-                db.maintenance(|conn| {conn.execute("DELETE FROM image_public_registration WHERE copy_id=?1",[&next.id])?;Ok(())})?;
-            }
             let url = p.target.public_url(&next.key);
             db.maintenance(|conn|{
+                if copy.remote && let Some(job)=&copy.job {
+                    conn.execute("INSERT OR IGNORE INTO image_public_restore_outbox SELECT ?1,?2,instance_id,epoch FROM image_public_registration WHERE copy_id=?2 AND instr(?3,'wcbgc-s3-'||instance_id||'-'||epoch||'-'||?4||'.')>0",params![job,next.id,copy.key,copy.generation])?;
+                }
                 conn.execute("UPDATE image_public_copies SET state='superseded' WHERE id=?1",[&copy.id])?;
                 conn.execute("UPDATE asset_locations SET object_key=?3,public_url=?4,uploaded_at=?5,deleted_at=NULL,content_sha256=?6 WHERE sha256=?1 AND storage_profile_id=?2",params![copy.hash,copy.profile,next.key,url,now(),copy.content])?;
                 conn.execute("INSERT OR IGNORE INTO asset_urls VALUES(?1,?2,?3)",params![url,copy.hash,copy.profile])?;Ok(())

@@ -1,3 +1,5 @@
+import {restoredPublic as legacyRestoredPublic} from "./legacy-public-restored.mjs";
+import {authenticate} from "../dist/auth.js";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -45,12 +47,31 @@ for (const testName of selected) {
   let failGcStatus = null, legacyGcFeed = false;
   const uploadStats = { syncRequests: 0, puts: 0, deletes: 0 };
   const registrationAttempts = {};
-  let uploadSyncOffline = false, uploadLegacyServer = false;
+  let legacyRestoreMode=false, loseLegacyReceipt=false;
+  let uploadSyncOffline = 0, uploadLegacyServer = false;
   let pauseRegistrationHash = null, registrationWaiting = false, releaseRegistration;
   let staleCheckpoint = false;
   let pauseDelete=false,deleteWaiting=false,releaseDelete,failNextHead=false;
   const fetch = async request => {
     const path=new URL(request.url).pathname;
+    if(path==='/__test/legacy-public-restoration') {
+      legacyRestoreMode=true;loseLegacyReceipt=true;const {jobId}=await request.json();
+      await db.batch([["UPDATE image_gc_jobs SET state='retired' WHERE id=?",jobId]]);return new Response(null,{status:204});
+    }
+    if(path==='/__test/current-public-restoration'){legacyRestoreMode=false;return new Response(null,{status:204});}
+    if(legacyRestoreMode&&path.startsWith('/v1/')) {
+      if(path==='/v1/meta'){const response=await app.fetch(request);const body=await response.json();delete body.clientPlanning;return Response.json(body);}
+      if(path==='/v1/sync/image-gc/public/restored') {
+        try {
+          const auth=await authenticate(db,request.headers.get('Authorization'));
+          const input=await request.json();const client={deviceId:auth.id,tokenHash:auth.tokenHash,instanceId:request.headers.get('X-Sync-Instance'),epoch:request.headers.get('X-Sync-Epoch')};
+          const result=await legacyRestoredPublic(db,client,input);
+          if(loseLegacyReceipt){loseLegacyReceipt=false;return Response.json({error:'internal_error'},{status:503});}
+          return Response.json(result);
+        }catch(error){return Response.json({error:error.code??'internal_error'},{status:error.status??500});}
+      }
+      request=new Request(request);request.headers.set('X-Sync-Planning','1');
+    }
     if (testName === "rejected_public_registration_does_not_block_unrelated_article_sync") {
       if (path === "/__test/registration-state") {
         const [articles] = await db.batch([["SELECT entity_id,payload_json FROM sync_entities WHERE entity_type='entry'"]]);
@@ -65,8 +86,8 @@ for (const testName of selected) {
         }
       }
     }
-    if (testName === "r2_upload_ignores_sync_outage_and_registers_safely_after_reopen") {
-      if (path === "/__test/upload-offline") { uploadSyncOffline = true; uploadStats.syncRequests = 0; return new Response(null, { status: 204 }); }
+    if (["r2_upload_ignores_sync_outage_and_registers_safely_after_reopen","managed_s3_remote_retirement_converges_before_another_device_exports"].includes(testName)) {
+      if (path === "/__test/upload-offline") { uploadSyncOffline = Number(new URL(request.url).searchParams.get("status")??500); uploadStats.syncRequests = 0; return new Response(null, { status: 204 }); }
       if (path === "/__test/upload-online") { uploadSyncOffline = false; return new Response(null, { status: 204 }); }
       if (path === "/__test/upload-legacy") { uploadLegacyServer = true; return new Response(null, { status: 204 }); }
       if (path === "/__test/upload-current") { uploadLegacyServer = false; return new Response(null, { status: 204 }); }
@@ -75,7 +96,7 @@ for (const testName of selected) {
       if (path === "/__test/upload-stats") return Response.json({ ...uploadStats, objects: objects.size, registrationWaiting });
       if (path.startsWith("/v1/")) {
         uploadStats.syncRequests++;
-        if (uploadSyncOffline) return Response.json({ error: "internal_error", detail: "D1 daily read limit" }, { status: 500 });
+        if (uploadSyncOffline) return Response.json({ error: "internal_error", detail: "D1 daily read limit" }, { status: uploadSyncOffline });
         if (pauseRegistrationHash && path === "/v1/sync/image-gc/public/register" && (await request.clone().json()).sha256 === pauseRegistrationHash) {
           pauseRegistrationHash = null; registrationWaiting = true;
           await new Promise(resolve => { releaseRegistration = resolve; });

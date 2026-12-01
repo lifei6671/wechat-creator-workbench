@@ -1,9 +1,10 @@
+import { apply } from "./reference-client.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import Sqlite from "better-sqlite3";
 import { openSqlite } from "../dist/adapters/sqlite.js";
-import { apply, seed } from "../dist/sync.js";
+import { seed } from "../dist/sync.js";
 import { claim, authenticate } from "../dist/auth.js";
 import { identity } from "../dist/storage.js";
 

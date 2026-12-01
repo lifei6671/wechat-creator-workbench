@@ -1,7 +1,7 @@
 import { hashPattern, MAX_BLOB_BYTES, SyncError } from "./protocol.js";
 import { query, type BlobStore, type Database, type Identity } from "./storage.js";
 import { checkIdentity, type Client } from "./sync.js";
-import { gcExpiryCheck, gcExpiryRetained, IMAGE_GC_RECOVERY_MS } from "./image-gc.js";
+import { gcPermit } from "./gc-coordination.js";
 
 const authorized = `EXISTS(SELECT 1 FROM sync_identity s JOIN sync_devices d
  ON d.id=? AND d.token_hash=? AND d.revoked_at IS NULL WHERE s.instance_id=? AND s.epoch=?)`;
@@ -31,6 +31,58 @@ export async function checkedBytes(source: ReadableStream<Uint8Array> | Uint8Arr
   return bytes;
 }
 
+// Workers can verify readback bytes without retaining a complete attachment.
+// The Node service uses its existing WebCrypto implementation.
+export async function verifyBytes(source: ReadableStream<Uint8Array>, expected: string, size: number) {
+  if (!hashPattern.test(expected) || !Number.isSafeInteger(size) || size < 0 || size > MAX_BLOB_BYTES) throw new SyncError(400, "invalid_gc_blob");
+  const DigestStream = (crypto as Crypto & {
+    DigestStream?: new (algorithm: string) => WritableStream<Uint8Array> & { digest: Promise<ArrayBuffer> };
+  }).DigestStream;
+  if (!DigestStream) { await checkedBytes(source, expected, size); return; }
+  const stream = new DigestStream("SHA-256");
+  const reader = source.getReader(), writer = stream.getWriter();
+  let length = 0;
+  const blockBytes = 64 * 1024;
+  let block: Uint8Array<ArrayBuffer> | undefined, buffered = 0;
+  // Await each read/write directly to avoid workerd's pipeLoop Promise chain.
+  const pumping = (async () => {
+    try {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        length += part.value.byteLength;
+        if (length > size) throw new SyncError(422, "gc_blob_size_mismatch");
+        const chunk = part.value;
+        if (buffered === 0 && chunk.byteLength >= blockBytes) {
+          await writer.write(chunk);
+        } else {
+          // Reuse one bounded block for tiny chunks. A resolved digest write has
+          // consumed the block; large input chunks pass through without copying.
+          block ??= new Uint8Array(Math.min(size, blockBytes));
+          let offset = 0;
+          while (offset < chunk.byteLength) {
+            const count = Math.min(block.byteLength - buffered, chunk.byteLength - offset);
+            block.set(offset === 0 && count === chunk.byteLength ? chunk : chunk.subarray(offset, offset + count), buffered);
+            buffered += count; offset += count;
+            if (buffered === block.byteLength) { await writer.write(block); buffered = 0; }
+          }
+        }
+      }
+      if (length !== size) throw new SyncError(422, "gc_blob_size_mismatch");
+      if (buffered) await writer.write(block!.subarray(0, buffered));
+      await writer.close();
+    } catch (error) {
+      await Promise.allSettled([reader.cancel(error), writer.abort(error)]);
+      throw error;
+    } finally {
+      reader.releaseLock(); writer.releaseLock();
+    }
+  })();
+  const [digest] = await Promise.all([stream.digest, pumping]).finally(() => pumping);
+  const hash = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
+  if (hash !== expected) throw new SyncError(422, "gc_blob_checksum_mismatch");
+}
+
 export type PrivateLocation = {
   id: string; scope: string; object_key: string; generation: string;
   source_sha256: string; content_sha256: string; size_bytes: number; managed: number; state: string;
@@ -48,25 +100,23 @@ export async function privateLocation(db: Database, hash: string) {
 // A previous request can therefore never overwrite the generation selected by a later restore.
 export async function putManagedPrivate(db: Database, store: BlobStore, client: Client,
   hash: string, size: number, source: ReadableStream<Uint8Array> | Uint8Array<ArrayBuffer>, timestamp = Date.now()) {
-  const bytes = await checkedBytes(source, hash, size);
+  if (!hashPattern.test(hash) || !Number.isSafeInteger(size) || size < 0 || size > MAX_BLOB_BYTES) throw new SyncError(400, "invalid_gc_blob");
   const [state] = await query<Identity & { active: number }>(db, [`SELECT s.*,${authorized} AS active FROM sync_watermarks s`, ...credentials(client)]);
   checkIdentity(state, client);
   if (!state.active) throw new SyncError(401, "invalid_device");
   const copyId = crypto.randomUUID(), generation = crypto.randomUUID();
   const key = `wcbgc_${state.instance_id}_${state.workspace_id}_${state.epoch}_${generation}_${hash}`;
-  const [reserved] = await db.batch([
-    [`INSERT INTO image_gc_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)
-     SELECT ?,'private',?,?,?,?,?,?,1,'uploading',?,? WHERE ${authorized} RETURNING id`,
-      copyId, `private:${state.instance_id}:${state.workspace_id}:${state.epoch}`, key, generation, hash, hash, size, timestamp, state.epoch, ...credentials(client)],
-  ]);
-  if (!reserved.length) throw new SyncError(401, "invalid_device");
-  await store.put(key, size, bytes, hash);
+  // Both storage adapters validate the streamed length and checksum. Publish no
+  // metadata before independent readback validation passes.
+  await store.put(key, size, source, hash);
   const readback = await store.get(key);
   if (!readback) throw new SyncError(503, "gc_blob_unavailable");
-  await checkedBytes(readback, hash, size);
+  await verifyBytes(readback, hash, size);
   const [committed] = await db.batch([
-    [`UPDATE image_gc_copies SET state='live' WHERE id=? AND state='uploading' AND ${authorized} RETURNING id`, copyId, ...credentials(client)],
-    [`UPDATE image_gc_jobs SET state='restored',restored_copy_id=? WHERE copy_id IN
+    [`INSERT INTO image_gc_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,created_epoch)
+     SELECT ?,'private',?,?,?,?,?,?,1,'live',?,? WHERE ${authorized} RETURNING id`,
+      copyId, `private:${state.instance_id}:${state.workspace_id}:${state.epoch}`, key, generation, hash, hash, size, timestamp, state.epoch, ...credentials(client)],
+    [`UPDATE image_gc_jobs SET state=CASE WHEN state IN ('expiring','expired') THEN state ELSE 'restored' END,restored_copy_id=? WHERE copy_id IN
      (SELECT copy_id FROM image_gc_private_heads WHERE sha256=?) AND EXISTS(SELECT 1 FROM image_gc_copies WHERE id=? AND state='live')`, copyId, hash, copyId],
     [`INSERT INTO image_gc_private_heads SELECT ?,? WHERE EXISTS(SELECT 1 FROM image_gc_copies WHERE id=? AND state='live')
      ON CONFLICT(sha256) DO UPDATE SET copy_id=excluded.copy_id`, hash, copyId, copyId],
@@ -104,6 +154,7 @@ async function privateJob(db: Database, client: Client, jobId: string) {
 export async function gcRunPrivateJob(db: Database, store: BlobStore, client: Client, jobId: string, timestamp = Date.now()) {
   if (!store.remove) throw new SyncError(501, "gc_storage_unsupported");
   const job = await privateJob(db, client, jobId);
+  const permit = await gcPermit(db,client,jobId,'retire');
   if (job.state === "retired" || job.state === "expired") return { retired: true };
   if (!["deleting", "unknown"].includes(job.state)) throw new SyncError(409, "gc_job_changed");
   const backup = `wcbgc_recycle_${job.instance_id}_${job.workspace_id}_${job.epoch}_${job.job_id}_${job.content_sha256}`;
@@ -120,12 +171,11 @@ export async function gcRunPrivateJob(db: Database, store: BlobStore, client: Cl
     if (!job.backup_verified) {
       const source = await store.get(job.object_key);
       if (!source) throw new SyncError(409, "gc_source_missing");
-      const bytes = await checkedBytes(source, job.content_sha256, job.size_bytes);
-      await store.put(backup, bytes.length, bytes, job.content_sha256);
+      await store.put(backup, job.size_bytes, source, job.content_sha256);
     }
     const readback = await store.get(backup);
     if (!readback) throw new SyncError(503, "gc_backup_missing");
-    await checkedBytes(readback, job.content_sha256, job.size_bytes);
+    await verifyBytes(readback, job.content_sha256, job.size_bytes);
     const [granted] = await db.batch([
       [`UPDATE image_gc_jobs SET backup_verified=1,state=CASE WHEN state='restored' THEN state ELSE 'deleting' END
        WHERE id=? AND generation=? AND backup_key=? AND state IN ('backing_up','deleting','restored') AND ${authorized} RETURNING id`,
@@ -138,7 +188,7 @@ export async function gcRunPrivateJob(db: Database, store: BlobStore, client: Cl
     if (current && original?.version === undefined) {
       const source = await store.get(job.object_key);
       if (!source) throw new SyncError(409, "gc_object_identity_changed");
-      await checkedBytes(source, job.content_sha256, job.size_bytes);
+      await verifyBytes(source, job.content_sha256, job.size_bytes);
     }
     deleteIssued = true;
     if (current) await store.remove(job.object_key);
@@ -147,7 +197,7 @@ export async function gcRunPrivateJob(db: Database, store: BlobStore, client: Cl
       [`UPDATE image_gc_jobs SET state=CASE WHEN state IN ('restoring','restored') THEN state ELSE 'retired' END,
         removed_at=?,expires_at=?,error=NULL WHERE id=? AND generation=? AND backup_verified=1
         AND state IN ('deleting','restoring','restored') AND ${authorized} RETURNING id`,
-        timestamp, timestamp + IMAGE_GC_RECOVERY_MS, jobId, job.generation, ...credentials(client)],
+        timestamp, timestamp + permit.retain_ms, jobId, job.generation, ...credentials(client)],
       ["UPDATE image_gc_copies SET state='retired' WHERE id=? AND generation=? AND EXISTS(SELECT 1 FROM image_gc_jobs WHERE id=? AND state IN ('retired','restoring','restored'))",
         job.id, job.generation, jobId],
     ]);
@@ -215,8 +265,7 @@ export async function gcRestorePrivate(db: Database, store: BlobStore, client: C
       source = await store.get(backup.backup_key);
       if (!source) throw new SyncError(503, "gc_backup_missing");
     }
-    const bytes = await checkedBytes(source, head.content_sha256, head.size_bytes);
-    const restored = await putManagedPrivate(db, store, client, hash, bytes.length, bytes, timestamp);
+    const restored = await putManagedPrivate(db, store, client, hash, head.size_bytes, source, timestamp);
     await db.batch([
       [`INSERT OR IGNORE INTO image_gc_protections SELECT ?,'restored',?,? WHERE ?=1 AND ${authorized}`,
         hash, client.deviceId, timestamp, Number(retain), ...credentials(client)],
@@ -248,18 +297,12 @@ export async function gcExpirePrivate(db: Database, store: BlobStore, client: Cl
   if (job.job_state === "expired") return { expired: true };
   const expected = `wcbgc_recycle_${job.instance_id}_${job.workspace_id}_${job.epoch}_${job.job_id}_${job.content_sha256}`;
   if (!job.backup_key || job.backup_key !== expected) throw new SyncError(409, "gc_backup_identity_changed");
-  if (job.restored_copy_id === null && await gcExpiryRetained(db, client, jobId, timestamp)) throw new SyncError(409, "gc_recovery_retained");
-  const [, claimed] = await db.batch([
-    gcExpiryCheck(client, jobId, timestamp),
+  await gcPermit(db,client,jobId,'expireBackup');
+  const [claimed] = await db.batch([
     [`UPDATE image_gc_jobs AS j SET state='expiring',error=NULL WHERE j.id=? AND j.generation=?
      AND j.backup_verified=1 AND j.expires_at<=? AND (j.state IN ('retired','restored','expiring')
-       OR (j.state='unknown' AND j.error='gc_expire_uncertain')) AND ${authorized}
-     AND ((j.restored_copy_id IS NOT NULL AND EXISTS(SELECT 1 FROM image_gc_private_heads h
-       JOIN image_gc_copies c ON c.id=h.copy_id WHERE h.sha256=? AND c.state='live' AND c.created_epoch=?))
-       OR (EXISTS(SELECT 1 FROM image_gc_expiry_checks x WHERE x.job_id=j.id AND x.unreferenced=1)
-         AND NOT EXISTS(SELECT 1 FROM image_gc_active_checkpoint_roots p WHERE p.sha256=?))) RETURNING id`,
-      jobId, job.generation, timestamp, ...credentials(client), job.source_sha256, job.epoch,
-      job.source_sha256],
+       OR (j.state='unknown' AND j.error='gc_expire_uncertain')) AND ${authorized} RETURNING id`,
+      jobId, job.generation, timestamp, ...credentials(client)],
   ]);
   if (!claimed.length) throw new SyncError(409, "gc_recovery_retained");
   try {
@@ -267,11 +310,11 @@ export async function gcExpirePrivate(db: Database, store: BlobStore, client: Cl
     if (head && head.id !== job.id && head.state === "live") {
       const source = await store.get(head.object_key);
       if (!source) throw new SyncError(503, "gc_restored_copy_unavailable");
-      await checkedBytes(source, job.content_sha256, job.size_bytes);
+      await verifyBytes(source, job.content_sha256, job.size_bytes);
     }
     const backup = await store.get(job.backup_key);
     if (backup) {
-      await checkedBytes(backup, job.content_sha256, job.size_bytes);
+      await verifyBytes(backup, job.content_sha256, job.size_bytes);
       await store.remove(job.backup_key);
     }
     if (await store.head(job.backup_key)) throw new SyncError(503, "gc_expire_uncertain");

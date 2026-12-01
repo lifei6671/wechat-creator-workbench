@@ -9,7 +9,7 @@ import { createApp } from "../dist/app.js";
 import { openSqlite } from "../dist/adapters/sqlite.js";
 import { localFiles } from "../dist/adapters/local-files.js";
 
-test("protocol 2 frozen receipts and offline operations replay unchanged after the protocol 3 migration", async t => {
+test("legacy frozen receipts survive while new writes require client planning", async t => {
   // The fixture was produced by the actual protocol-2 apply implementation at
   // sourceRevision, before the image migration existed, using synthetic credentials.
   const fixture = JSON.parse(await readFile(new URL("./protocol-2-upgrade-fixture.json", import.meta.url), "utf8"));
@@ -33,7 +33,7 @@ test("protocol 2 frozen receipts and offline operations replay unchanged after t
   t.after(() => rm(directory, { recursive: true, force: true }));
   const app = createApp(db, await localFiles(join(directory, "blobs")), undefined);
   const identity = fixture.rows.sync_identity[0];
-  const headers = { Authorization: "Bearer " + fixture.token, "X-Sync-Protocol": "3",
+  const headers = { Authorization: "Bearer " + fixture.token, "X-Sync-Protocol": "3", "X-Sync-Planning":"1",
     "X-Sync-Instance": identity.instance_id, "X-Sync-Epoch": identity.epoch, "Content-Type": "application/json" };
   const request = async (path, body, overrides = {}) => {
     const response = await app.request("http://localhost/v1/" + path, { method: body === undefined ? "GET" : "POST",
@@ -55,12 +55,14 @@ test("protocol 2 frozen receipts and offline operations replay unchanged after t
   const lookup = operation => request("sync/receipts/lookup", { originDeviceId: "legacy-device", operation });
   const oldReceipt = await lookup(frozen);
   assert.equal(oldReceipt.status, 200);
+  assert.equal((await request("sync/receipts/lookup",{originDeviceId:"legacy-device",operation:frozen},{"X-Sync-Planning":""})).status,200,"Read-only receipt lookup remains available to upgrading clients");
   assert.equal(oldReceipt.body.status, "applied");
   assert.equal(oldReceipt.body.cursor, receipt.cursor);
   assert.deepEqual(oldReceipt.body.versions, JSON.parse(receipt.versions_json));
-  const push = operation => request("sync/push", { protocolVersion: 3, cursor: receipt.cursor, operations: [operation] });
-  assert.equal((await push(frozen)).body.results[0].status, "already_applied");
+  const push=async operation=>{const clock=await request("sync/state");return request("sync/push",{protocolVersion:3,cursor:receipt.cursor,planning:{expectedHead:clock.body.headCursor,gcRevision:clock.body.gcRevision},operations:[operation]});};
+  assert.equal((await request("sync/push",{protocolVersion:3,cursor:receipt.cursor,operations:[frozen]})).status,426);
   assert.equal((await lookup(fixture.notSubmitted)).body.status, "not_found");
+  fixture.notSubmitted.declarations={pins:[],blobs:[]};
   assert.equal((await push(fixture.notSubmitted)).body.results[0].status, "applied");
   assert.equal((await push(fixture.notSubmitted)).body.results[0].status, "already_applied");
   assert.equal((await lookup(fixture.notSubmitted)).body.status, "applied");

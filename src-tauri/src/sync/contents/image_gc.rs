@@ -14,14 +14,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const REGISTRATION_REJECTED: &str = "SYNC_GC_IDENTITY";
+mod client_plan;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Feed {
+    #[serde(default)]
+    planning_version: u32,
+    #[serde(default)]
+    active_devices: Vec<String>,
+    #[serde(default)]
+    plan: Option<Value>,
+    #[serde(default)]
+    plans: Vec<Value>,
+    #[serde(default)]
+    protections: Vec<Value>,
+    #[serde(default)]
+    removed_protections: Vec<String>,
     capability: u32,
     round_id: String,
     revision: i64,
-    cursor: i64,
+    pub(super) cursor: i64,
     copies: Arc<Vec<Value>>,
     candidates: Vec<Value>,
     jobs: Arc<Vec<Value>>,
@@ -67,6 +80,18 @@ impl CachedFeed {
     }
 }
 
+pub(super) fn verified_revision(db: &Workspace, remote: &Remote<'_>) -> Result<Option<i64>> {
+    let workspace = db.read(crate::db::workspace_id)?;
+    Ok(remote
+        .sync
+        .image_gc_feed
+        .lock()
+        .expect("image GC cache lock poisoned")
+        .as_ref()
+        .filter(|c| c.matches(&workspace, remote))
+        .map(|c| c.feed.revision))
+}
+
 async fn post(remote: &Remote<'_>, route: &str, input: Value) -> Result<Value> {
     super::response(
         remote
@@ -106,6 +131,7 @@ async fn maintain_mode(db: &Workspace, remote: &Remote<'_>, ack: bool) -> Result
     }
     // Complete older reservations before their hashes can participate in a push.
     register_public_uploads(db, remote).await?;
+    flush_local_protections(db, remote).await?;
     let feed = read_feed(db, remote).await?;
     if ack {
         acknowledge(db, remote, &feed).await?;
@@ -307,6 +333,7 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
         } else {
             conn.execute("DELETE FROM app_settings WHERE key='sync-image-expiry'",[])?;
         }
+        if feed.planning_version == 2 {client_plan::import(conn, &feed, import_ids.as_ref())?;}
         if !feed.data_unchanged {
         conn.execute("DELETE FROM image_gc_remote WHERE instance_id<>?1 OR epoch<>?2",params![remote.binding.instance_id,remote.binding.epoch])?;
         for id in &feed.removed_copies {
@@ -320,6 +347,7 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
             conn.execute("INSERT INTO image_gc_remote VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(copy_id) DO UPDATE SET state=excluded.state,payload_json=excluded.payload_json",
                 params![id,hash,state,remote.binding.instance_id,remote.binding.epoch,{
                     let mut payload=copy.clone();
+                    payload["planningVersion"]=json!(feed.planning_version);
                     payload["roundId"]=json!(feed.round_id);
                     payload["job"]=feed.jobs.iter().find(|job|job["copy_id"]==copy["id"]).cloned().unwrap_or(Value::Null);
                     payload.to_string()
@@ -408,6 +436,9 @@ fn expiry_retained(job: &Value, tag: Option<&str>, timestamp: i64) -> bool {
 }
 
 pub(crate) fn retained_public_expiry(db: &Workspace, copy_id: &str) -> Result<bool> {
+    if let Some(allowed) = public_gc_allowed(db, copy_id, "expireBackup")? {
+        return Ok(!allowed);
+    }
     use rusqlite::OptionalExtension;
     db.read(|conn| {
         let saved = conn.query_row("SELECT s.value,r.payload_json,b.url,b.instance_id,b.epoch,b.device_id
@@ -423,7 +454,27 @@ pub(crate) fn retained_public_expiry(db: &Workspace, copy_id: &str) -> Result<bo
     })
 }
 
+pub(crate) fn public_gc_allowed(
+    db: &Workspace,
+    copy_id: &str,
+    action: &str,
+) -> Result<Option<bool>> {
+    use rusqlite::OptionalExtension;
+    db.read(|conn|Ok(conn.query_row("SELECT CASE WHEN r.payload_json->>'$.planningVersion'=2 THEN COALESCE(
+       (r.payload_json->>'$.job.state'='expired' AND ?2='expireBackup') OR (
+        p.cached_revision=p.revision AND p.cached_local_revision=p.local_revision AND p.cached_session_size=image_session_size()
+        AND p.cached_catalog IS p.catalog AND p.next_scan_at>?3
+        AND r.payload_json->>'$.job.permit'=?2 AND r.payload_json->>'$.job.executor'=b.device_id
+        AND EXISTS(SELECT 1 FROM json_each(p.plan_json,CASE WHEN ?2='retire' THEN '$.retire' ELSE '$.expire' END) x
+          WHERE x.value=CASE WHEN ?2='retire' THEN r.copy_id ELSE r.payload_json->>'$.job.id' END)),0) END
+       FROM image_gc_remote r CROSS JOIN sync_plan_meta p CROSS JOIN sync_binding b WHERE r.copy_id=?1
+       AND r.instance_id=b.instance_id AND r.epoch=b.epoch",params![copy_id,action,crate::db::now()],|r|r.get::<_,Option<bool>>(0)).optional()?.flatten()))
+}
+
 async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result<()> {
+    if feed.planning_version == 2 {
+        return client_plan::maintain(db, remote, feed).await;
+    }
     let roots=db.maintenance(|conn| {
         let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_dirty) OR EXISTS(SELECT 1 FROM sync_outbox) OR EXISTS(SELECT 1 FROM sync_bootstrap)",[],|row|row.get(0))?;
         if pending {return Ok(None);}
@@ -604,39 +655,74 @@ pub(super) async fn prepare_references(
 }
 
 pub(crate) async fn protect(db: &Workspace, hashes: &BTreeSet<String>) -> Result<()> {
-    let hashes=db.read(|conn|{
-        let mut result=BTreeSet::new();
-        for hash in hashes {if conn.query_row("SELECT EXISTS(SELECT 1 FROM image_gc_barriers WHERE sha256=?1) OR EXISTS(SELECT 1 FROM image_public_copies WHERE sha256=?1 AND remote=1)",[hash],|row|row.get::<_,bool>(0))? {result.insert(hash.clone());}}
-        Ok(result)
-    })?;
-    if hashes.is_empty() {
+    let Some(binding) = super::super::Binding::read(db)? else {
         return Ok(());
-    }
-    if super::super::Binding::read(db)?.is_none() {
-        return Ok(());
-    }
-    let sync = super::SyncConnection::new()?;
-    let remote = Remote::open(db, &sync).await?;
-    if remote.image_gc != 1 {
-        return Ok(());
-    }
-    for hash in &hashes {
-        post(&remote, "restore", json!({"sha256":hash,"retain":false}))
-            .await
-            .or_else(|error| {
-                if error.code() == "SYNC_BLOB_NOT_FOUND" {
-                    Ok(Value::Null)
-                } else {
-                    Err(error)
+    };
+    let owner = crate::db::id();
+    db.maintenance(|conn| {
+        for hash in hashes {
+            conn.execute(
+                "INSERT OR IGNORE INTO sync_protection_outbox VALUES(?1,?2,?3,?4)",
+                params![hash, owner, binding.instance_id, binding.epoch],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+async fn flush_local_protections(db: &Workspace, remote: &Remote<'_>) -> Result<()> {
+    {
+        let restored=db.read(|conn|{let mut q=conn.prepare("SELECT o.job_id,o.copy_id FROM image_public_restore_outbox o JOIN image_public_copies c ON c.id=o.copy_id
+           WHERE o.instance_id=?1 AND o.epoch=?2 AND c.remote=1 ORDER BY o.job_id LIMIT 32")?;
+           Ok(q.query_map(params![remote.binding.instance_id,remote.binding.epoch],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)})?;
+        for (job, copy) in restored {
+            let input = json!({"jobId":job,"copyId":copy});
+            match post(remote, "public/restored", input.clone()).await {
+                Err(e) if !remote.client_planning && e.code() == "SYNC_GC_JOB_CHANGED" => {
+                    // Older coordinators require a backup claim. This happens
+                    // after S3 delivery, and retries first recover a lost receipt.
+                    match public_backup(db, &job, None).await {
+                        Err(e)
+                            if matches!(e.code(), "SYNC_GC_BACKUP_PENDING" | "SYNC_GC_EXPIRED") =>
+                        {
+                            continue;
+                        }
+                        r => {
+                            r?;
+                        }
+                    }
+                    post(remote, "public/restored", input).await?;
                 }
+                r => {
+                    r?;
+                }
+            }
+            db.maintenance(|conn| {
+                conn.execute(
+                    "DELETE FROM image_public_restore_outbox WHERE job_id=?1 AND copy_id=?2",
+                    params![job, copy],
+                )?;
+                Ok(())
             })?;
+        }
     }
-    post(
-        &remote,
-        "protect",
-        json!({"hashes":hashes,"owner":crate::db::id()}),
-    )
-    .await?;
+    let rows=db.read(|conn|{let mut q=conn.prepare("SELECT sha256,owner FROM sync_protection_outbox WHERE instance_id=?1 AND epoch=?2 ORDER BY sha256 LIMIT 32")?;
+        Ok(q.query_map(params![remote.binding.instance_id,remote.binding.epoch],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)})?;
+    for (hash, owner) in rows {
+        match post(remote, "restore", json!({"sha256":hash,"retain":false})).await {
+            Err(e) if e.code() == "SYNC_BLOB_NOT_FOUND" => {}
+            r => {
+                r?;
+            }
+        }
+        match post(remote, "protect", json!({"hashes":[hash],"owner":owner})).await {
+            Err(e) if e.code() == "SYNC_GC_RESTORE" => continue,
+            r => {
+                r?;
+            }
+        }
+        db.maintenance(|conn|{conn.execute("DELETE FROM sync_protection_outbox WHERE sha256=?1 AND instance_id=?2 AND epoch=?3",params![hash,remote.binding.instance_id,remote.binding.epoch])?;Ok(())})?;
+    }
     Ok(())
 }
 

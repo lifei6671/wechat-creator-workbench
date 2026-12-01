@@ -1,3 +1,4 @@
+import { apply,localPlanner } from "./reference-client.mjs";
 import { test } from "node:test";
 import { once } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
@@ -12,7 +13,9 @@ import Sqlite from "better-sqlite3";
 import { issueRecoveryKey, listRecoveryDevices } from "../scripts/cloudflare-recovery.mjs";
 import { openSqlite } from "../dist/adapters/sqlite.js";
 import { authenticate, claim, connect, createAccessKey, createRecoveryKey, join as joinWorkspace, recover, revoke } from "../dist/auth.js";
-import { apply, lookupReceipt, pull, seed } from "../dist/sync.js";
+import { lookupReceipt, pull, seed } from "../dist/sync.js";
+import {apply as coordinatedApply} from "../dist/sync.js";
+import {coordination} from "../dist/client-planning.js";
 import { identity } from "../dist/storage.js";
 import { runContract } from "./contract.mjs";
 
@@ -71,7 +74,9 @@ test("receipt lookup survives cursor expiry and revoked origins without writing 
     baseRevision: 0, operation: "upsert", payload: { name: "目录", parentId: null } }] };
   const applied = await apply(db, client, 0, operation);
   const conflicting = { ...operation, operationId: "conflict" };
-  const conflict = await apply(db, client, 0, conflicting);
+  const clock=await coordination(db,client);
+  const conflict = await coordinatedApply(db,client,0,conflicting,{expectedHead:clock.head_cursor,gcRevision:clock.revision});
+  delete conflict.gcRevision;
   await seed(db, client, "finish");
   await revoke(db, authB, first.deviceId);
   await db.batch([["UPDATE sync_identity SET min_cursor = 1"]]);
@@ -124,34 +129,27 @@ test("upgrading a populated sync database preserves the device and cloud data", 
 });
 
 test("ordinary asset validation does not scan existing asset payloads", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "wcb-sync-validation-"));
-  const path = join(directory, "validation.db");
-  openSqlite(path).close();
-  const conn = new Sqlite(path);
-  t.after(() => {
-    conn.close();
-    return rm(directory, { recursive: true, force: true });
-  });
-  const insert = conn.prepare("INSERT INTO sync_entities VALUES ('asset', ?, 1, ?, NULL, 1)");
+  const conn=localPlanner([]);t.after(()=>conn.close());
+  const insert = conn.prepare("INSERT INTO sync_plan_entities VALUES ('asset', ?, 1, ?, NULL, 1)");
   conn.transaction(() => {
     for (let i = 0; i < 1_000; i++) insert.run("asset-" + i, JSON.stringify({ kind: "original" }));
   })();
-  conn.exec("INSERT INTO sync_blobs VALUES ('hash', 1)");
-  conn.prepare("INSERT INTO sync_pending VALUES ('asset', 'new', 0, 1, 'upsert', ?, NULL, 0)")
+  conn.exec("INSERT INTO sync_plan_blobs VALUES ('hash', 1)");
+  conn.prepare("INSERT INTO sync_plan_pending VALUES ('asset', 'new', 0, 1, 'upsert', ?, NULL, 0)")
     .run(JSON.stringify({ kind: "original", sha256: "hash", bytes: 1 }));
   let inspected = 0;
   conn.function("json_extract", { deterministic: true }, (value, path) => {
     inspected++;
     return JSON.parse(value)[path.slice(2)] ?? null;
   });
-  assert.deepEqual(conn.prepare("SELECT * FROM sync_article_dependencies").get(), { dependency_reason: null });
+  assert.deepEqual(conn.prepare("SELECT * FROM sync_plan_article_dependencies").get(), { dependency_reason: null });
   assert.ok(inspected < 20, `ordinary asset inspected ${inspected} JSON fields`);
-  conn.exec("DELETE FROM sync_blobs");
-  assert.deepEqual(conn.prepare("SELECT * FROM sync_article_dependencies").get(), { dependency_reason: "blob_missing" });
-  conn.exec("UPDATE sync_pending SET payload_json = '{\"kind\":\"derived\",\"sourceKey\":\"render\",\"sha256\":\"hash\"}'");
-  conn.prepare("UPDATE sync_entities SET payload_json = ? WHERE entity_id = 'asset-999'")
+  conn.exec("DELETE FROM sync_plan_blobs");
+  assert.deepEqual(conn.prepare("SELECT * FROM sync_plan_article_dependencies").get(), { dependency_reason: "blob_missing" });
+  conn.exec("UPDATE sync_plan_pending SET payload_json = '{\"kind\":\"derived\",\"sourceKey\":\"render\",\"sha256\":\"hash\"}'");
+  conn.prepare("UPDATE sync_plan_entities SET payload_json = ? WHERE entity_id = 'asset-999'")
     .run(JSON.stringify({ kind: "derived", sourceKey: "render", sha256: "hash" }));
-  assert.deepEqual(conn.prepare("SELECT * FROM sync_article_dependencies").get(), { dependency_reason: "derived_asset_conflict" });
+  assert.deepEqual(conn.prepare("SELECT * FROM sync_plan_article_dependencies").get(), { dependency_reason: "derived_asset_conflict" });
 });
 
 test("a Cloudflare administrator can recover the only device without existing keys", async (t) => {
@@ -273,7 +271,14 @@ test("Workers + local D1/R2 bindings", { timeout: 120_000 }, async (t) => {
       const response = await fetch(base + "/v1/sync/diagnostics", { headers: { ...credentials, "X-Sync-Protocol": "3" } });
       assert.equal(response.status, 200);
       const result = await response.json();
-      assert.ok(result.issues.some(issue => issue.entityId === "private-image" && issue.error === error), JSON.stringify(result));
+      assert.equal(result.validationRequired,true);
+      assert.ok(result.entities.some(entity=>entity.entityId==='private-image'));
+      const bytes=await fetch(base+'/v1/blobs/'+retainedHash,{headers:{...credentials,'X-Sync-Protocol':'3'}});
+      if(error==='blob_object_missing'){assert.equal(bytes.status,503);assert.equal((await bytes.json()).error,'blob_unavailable');}
+      else {
+        let rejected=false;try{const body=Buffer.from(await bytes.arrayBuffer());rejected=createHash('sha256').update(body).digest('hex')!==retainedHash;}catch{rejected=true;}
+        assert.ok(rejected,'Client must reject changed or truncated attachment bytes');
+      }
     };
     const object = "wechat-workbench-sync-blobs/" + retainedHash;
     await run(process.execPath, ["node_modules/wrangler/bin/wrangler.js", "r2", "object", "delete", object, "--local", "--persist-to", directory]);

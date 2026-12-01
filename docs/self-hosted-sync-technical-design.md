@@ -1,5 +1,7 @@
 # 微信创作工作台自托管多端同步技术方案
 
+> 后续实现采用[客户端规划的远端同步](client-planned-sync.md)。本文保留原方案或测量基线，云端引用计算与当时资源数据不代表新实现；当前验收见[性能与资源验收](client-planned-sync-validation.md)。
+
 > 版本 1.1
 >
 > 连接、重新安装、同世代对账与后台调度的后续改造见[同步自动连接与数据合并改造方案](sync-connection-and-reconciliation-plan.md)（待实施）。

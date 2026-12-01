@@ -320,6 +320,15 @@ async fn legacy_migration_package_without_image_canvas_tables_is_still_accepted(
     let identity = db.read(workspace_id).unwrap();
     make_snapshot(&files.database, &legacy, &identity).unwrap();
     let old = Connection::open(&legacy).unwrap();
+    // Rewind the added client-only planning schema before constructing the v37 fixture.
+    for kind in ["trigger", "view", "table"] {
+        let names=old.prepare("SELECT name FROM sqlite_schema WHERE type=?1 AND (name GLOB 'sync_plan_*' OR name IN ('sync_protection_outbox','image_public_restore_outbox'))").unwrap().query_map([kind],|r|r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        for name in names {
+            old.execute_batch(&format!("DROP {kind} {name}")).unwrap();
+        }
+    }
+    old.execute_batch("ALTER TABLE sync_outbox DROP COLUMN planning_json;")
+        .unwrap();
     old.execute_batch("DROP TABLE image_project_assets;DROP TABLE image_render_receipts;DROP TABLE image_renders;DROP TABLE image_render_staging;DROP TABLE image_editor_state;DROP TABLE image_projects;").unwrap();
     old.execute_batch("DROP TRIGGER image_published_old;DROP TRIGGER image_published_deleted;DROP TRIGGER image_published_link;DROP TRIGGER image_published_cover;DROP TABLE image_version_cleanup;DROP TABLE image_version_protection;").unwrap();
     old.execute_batch("DROP TRIGGER protect_public_asset_insert;DROP TRIGGER protect_public_asset_update;DROP TABLE image_public_registration;DROP TABLE image_public_copies;DROP TABLE image_gc_remote;DROP TABLE image_gc_barriers;").unwrap();

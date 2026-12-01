@@ -24,7 +24,7 @@ fn encode(value: &Value) -> Result<String> {
 fn parse(raw: String) -> Result<Value> {
     serde_json::from_str(&raw).map_err(|_| invalid())
 }
-fn scene_hash(scene: &Value) -> Result<String> {
+pub(crate) fn scene_hash(scene: &Value) -> Result<String> {
     let bytes = serde_json_canonicalizer::to_vec(scene).map_err(|_| invalid())?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }

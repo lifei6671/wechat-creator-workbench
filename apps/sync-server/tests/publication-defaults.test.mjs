@@ -1,6 +1,7 @@
+import { apply } from "./reference-client.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { operation } from "../dist/protocol.js";
+import { operation } from "./reference-client-payload.mjs";
 
 const request = authors => ({ operationId: "authors", mutations: [{ entityType: "wechat_publication_defaults", entityId: "default", baseRevision: 0,
   operation: "upsert", payload: { schemaVersion: 1, recommendationCount: 5, updatedAt: 1, ...(authors === undefined ? {} : { recommendationAuthors: authors }) } }] });

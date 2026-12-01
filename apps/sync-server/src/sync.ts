@@ -1,6 +1,6 @@
 import { MAX_PAGE_BYTES, sha256, SyncError, type operation } from "./protocol.js";
 import { query, type Database, type Identity } from "./storage.js";
-import { imageSceneHash } from "./image-canvas.js";
+import { requestBody, type Snapshot } from "./client-planning.js";
 
 export type Client = { instanceId: string; epoch: string; deviceId: string; tokenHash: string };
 
@@ -57,7 +57,7 @@ function receiptResult(receipt: Receipt, operationId: string) {
 }
 
 export async function lookupReceipt(db: Database, client: Client, originDeviceId: string, input: ReturnType<typeof operation>) {
-  const digest = await sha256(JSON.stringify(input.mutations));
+  const digest = await sha256(requestBody(input, input.declarations));
   const [receipts, states] = await db.batch([
     ["SELECT * FROM sync_operations WHERE (epoch, device_id, operation_id) = (?, ?, ?)",
       client.epoch, originDeviceId, input.operationId],
@@ -78,108 +78,59 @@ const applyGate = `
     AND ((seed_status = 'seeding' AND seed_device = ?) OR (seed_status = 'ready' AND ? BETWEEN min_cursor AND head_cursor))
     AND EXISTS (SELECT 1 FROM sync_devices WHERE id = ? AND token_hash = ? AND revoked_at IS NULL)`;
 
-export async function apply(db: Database, client: Client, cursor: number, input: ReturnType<typeof operation>) {
-  for (const mutation of input.mutations) {
-    if (mutation.entityType === "image_render" && mutation.payload
-        && mutation.payload.sceneHash !== await imageSceneHash(mutation.payload.scene)) {
-      return { operationId: input.operationId, status: "rejected", reason: "invalid_image_scene_hash" };
-    }
-  }
-  const mutations = JSON.stringify(input.mutations);
-  const digest = await sha256(mutations);
-  const groupId = crypto.randomUUID();
-  const now = Date.now();
+export async function apply(db: Database, client: Client, cursor: number, input: ReturnType<typeof operation>, snapshot?: Snapshot) {
+  if (!snapshot || !input.declarations) throw new SyncError(426, "client_planning_required");
+  const declared = input.declarations;
+  const digest = await sha256(requestBody(input, declared));
+  const mutations = JSON.stringify(input.mutations), groupId = crypto.randomUUID(), now = Date.now();
   const key = [client.epoch, client.deviceId, input.operationId] as const;
-  const [, imageValidation, , , , , , receiptRows, stateRows] = await db.batch([
-    [`INSERT INTO sync_pending
-        (entity_type, entity_id, base_revision, revision, operation, payload_json, deleted_at, group_index)
-      SELECT m.value ->> '$.entityType', m.value ->> '$.entityId', m.value ->> '$.baseRevision',
-        COALESCE(e.revision, 0) + 1,
-        CASE WHEN m.value ->> '$.operation' = 'delete' AND m.value ->> '$.entityType' = 'entry'
-              AND m.value ->> '$.payload' IS NOT NULL
-          THEN CASE WHEN e.deleted_at IS NULL THEN 'upsert' ELSE 'restore' END
-          ELSE m.value ->> '$.operation' END,
-        CASE WHEN m.value ->> '$.operation' = 'delete'
-          THEN COALESCE(NULLIF(m.value -> '$.payload', 'null'),
-               CASE WHEN e.entity_type IN ('entry', 'image_project') THEN e.payload_json ELSE '{}' END)
-          ELSE m.value -> '$.payload' END,
-        CASE WHEN m.value ->> '$.operation' = 'delete' THEN ? ELSE NULL END,
-        CAST(m.key AS INTEGER)
-      FROM json_each(?) m
-      CROSS JOIN sync_watermarks
-      LEFT JOIN sync_entities e ON (e.entity_type, e.entity_id) = (m.value ->> '$.entityType', m.value ->> '$.entityId')
-      WHERE ${applyGate}
-        AND NOT EXISTS (SELECT 1 FROM sync_operations WHERE (epoch, device_id, operation_id) = (?, ?, ?))`,
-      now, mutations, client.instanceId, client.epoch, client.deviceId, cursor, client.deviceId, client.tokenHash, ...key],
-    [`INSERT INTO sync_pending_image_validation
-      SELECT 1,image_reason,gc_reason FROM sync_image_dependencies CROSS JOIN sync_image_gc_dependencies
-      RETURNING image_reason,gc_reason`],
+  const [,,,,,,receiptRows,stateRows] = await db.batch([
+    [`INSERT INTO sync_pending(entity_type,entity_id,base_revision,revision,operation,payload_json,deleted_at,group_index)
+      SELECT m.value->>'$.entityType',m.value->>'$.entityId',m.value->>'$.baseRevision',COALESCE(e.revision,0)+1,
+      m.value->>'$.operation',COALESCE(NULLIF(m.value->'$.payload','null'),e.payload_json,'{}'),
+      CASE WHEN m.value->>'$.operation'='delete' THEN ? ELSE NULL END,CAST(m.key AS INTEGER)
+      FROM json_each(?) m CROSS JOIN sync_watermarks LEFT JOIN sync_entities e
+      ON (e.entity_type,e.entity_id)=(m.value->>'$.entityType',m.value->>'$.entityId')
+      WHERE ${applyGate} AND head_cursor=? AND (SELECT revision FROM image_gc_state)=?
+      AND NOT EXISTS(SELECT 1 FROM sync_operations WHERE (epoch,device_id,operation_id)=(?,?,?))`,
+      now,mutations,client.instanceId,client.epoch,client.deviceId,cursor,client.deviceId,client.tokenHash,snapshot.expectedHead,snapshot.gcRevision,...key],
     [`WITH validation AS MATERIALIZED (
-        SELECT COALESCE(reason, dependency_reason, canvas_reason, image_reason, gc_reason) AS reason
-        FROM sync_validation CROSS JOIN sync_article_dependencies CROSS JOIN sync_canvas_dependencies CROSS JOIN sync_pending_image_validation
-        WHERE EXISTS (SELECT 1 FROM sync_pending)
-          AND NOT EXISTS (SELECT 1 FROM sync_pending_image_validation WHERE image_reason = 'image_asset_immutable' OR gc_reason IS NOT NULL)
-      )
-      INSERT INTO sync_operations (epoch, device_id, operation_id, request_hash, group_id, status, reason, versions_json)
-      SELECT ?, ?, ?, ?, ?,
-        CASE WHEN reason IS NULL THEN 'applied'
-          WHEN reason IN ('category_missing', 'blob_missing', 'asset_missing', 'source_entry_missing',
-            'collection_missing', 'canvas_endpoint_missing', 'canvas_parent_changed',
-            'image_project_missing', 'invalid_image_crop', 'image_render_output_mismatch') THEN 'rejected' ELSE 'conflict' END,
-        reason,
-        (SELECT json_group_array(json_object('entityType', entity_type, 'entityId', entity_id,
-          'remoteRevision', revision) ORDER BY group_index, entity_id)
-         FROM (
-           SELECT p.entity_type, p.entity_id, p.group_index,
-             CASE WHEN reason IS NULL THEN p.revision ELSE COALESCE(e.revision, 0) END AS revision
-           FROM sync_pending p LEFT JOIN sync_entities e ON reason IS NOT NULL AND (p.entity_type, p.entity_id) = (e.entity_type, e.entity_id)
-           UNION ALL
-           SELECT DISTINCT e.entity_type, e.entity_id, 2147483647, e.revision
-           FROM sync_pending p CROSS JOIN sync_entities e
-             ON e.entity_type = 'category' AND e.deleted_at IS NULL
-             AND json_extract(e.payload_json, '$.parentId') IS json_extract(p.payload_json, '$.parentId')
-             AND json_extract(e.payload_json, '$.name') = json_extract(p.payload_json, '$.name') COLLATE NOCASE
-           WHERE reason = 'category_name_conflict' AND p.entity_type = 'category' AND p.deleted_at IS NULL
-             AND NOT EXISTS (SELECT 1 FROM sync_pending x WHERE (x.entity_type, x.entity_id) = (e.entity_type, e.entity_id))
-         ))
-      FROM validation`, ...key, digest, groupId],
-    [`INSERT INTO sync_entities (entity_type, entity_id, revision, payload_json, deleted_at, updated_at)
-      SELECT entity_type, entity_id, revision, payload_json, deleted_at, ?
-      FROM sync_pending WHERE EXISTS (SELECT 1 FROM sync_operations WHERE group_id = ? AND status = 'applied')
-      ON CONFLICT (entity_type, entity_id) DO UPDATE
-      SET revision = excluded.revision, payload_json = excluded.payload_json,
-        deleted_at = excluded.deleted_at, updated_at = excluded.updated_at`, now, groupId],
-    [`INSERT INTO sync_changes
-        (entity_type, entity_id, revision, operation, payload_json, deleted_at, group_id, group_index, group_size, changed_at)
-      SELECT entity_type, entity_id, revision, CASE WHEN deleted_at IS NOT NULL THEN 'delete' ELSE 'upsert' END,
-        payload_json, deleted_at, ?, group_index, (SELECT COUNT(*) FROM sync_pending), ?
-      FROM sync_pending WHERE EXISTS (SELECT 1 FROM sync_operations WHERE group_id = ? AND status = 'applied')
-      ORDER BY group_index`, groupId, now, groupId],
-    [`UPDATE sync_operations SET cursor = (SELECT MAX(cursor) FROM sync_changes)
-      WHERE (epoch, device_id, operation_id) = (?, ?, ?) AND group_id = ? AND status = 'applied'`, ...key, groupId],
+      SELECT CASE WHEN EXISTS(SELECT 1 FROM sync_pending p LEFT JOIN sync_entities e
+        ON (e.entity_type,e.entity_id)=(p.entity_type,p.entity_id) WHERE p.base_revision<>COALESCE(e.revision,0)) THEN 'revision_conflict'
+        WHEN EXISTS(SELECT 1 FROM json_each(?) b LEFT JOIN sync_blobs s ON s.sha256=b.value->>'$.sha256'
+          WHERE s.sha256 IS NULL OR s.size_bytes<>b.value->>'$.bytes') THEN 'blob_missing' END AS reason)
+      INSERT INTO sync_operations(epoch,device_id,operation_id,request_hash,group_id,status,reason,versions_json)
+      SELECT ?,?,?,?,?,CASE WHEN reason='revision_conflict' THEN 'conflict' WHEN reason IS NOT NULL THEN 'rejected' ELSE 'applied' END,reason,
+      (SELECT json_group_array(json_object('entityType',p.entity_type,'entityId',p.entity_id,
+        'remoteRevision',CASE WHEN reason IS NULL THEN p.revision ELSE COALESCE(e.revision,0) END) ORDER BY p.group_index)
+        FROM sync_pending p LEFT JOIN sync_entities e ON (e.entity_type,e.entity_id)=(p.entity_type,p.entity_id))
+      FROM validation WHERE EXISTS(SELECT 1 FROM sync_pending)`,JSON.stringify(declared.blobs),...key,digest,groupId],
+    [`INSERT OR IGNORE INTO image_gc_protections SELECT value->>'$.sha256',value->>'$.reason',value->>'$.owner',?
+      FROM json_each(?) WHERE EXISTS(SELECT 1 FROM sync_operations WHERE group_id=? AND status='applied')`,now,JSON.stringify(declared.pins),groupId],
+    [`INSERT INTO sync_entities(entity_type,entity_id,revision,payload_json,deleted_at,updated_at)
+      SELECT entity_type,entity_id,revision,payload_json,deleted_at,? FROM sync_pending
+      WHERE EXISTS(SELECT 1 FROM sync_operations WHERE group_id=? AND status='applied')
+      ON CONFLICT(entity_type,entity_id) DO UPDATE SET revision=excluded.revision,payload_json=excluded.payload_json,
+      deleted_at=excluded.deleted_at,updated_at=excluded.updated_at`,now,groupId],
+    [`INSERT INTO sync_changes(entity_type,entity_id,revision,operation,payload_json,deleted_at,group_id,group_index,group_size,changed_at)
+      SELECT entity_type,entity_id,revision,CASE WHEN deleted_at IS NULL THEN 'upsert' ELSE 'delete' END,
+      payload_json,deleted_at,?,group_index,(SELECT count(*) FROM sync_pending),? FROM sync_pending
+      WHERE EXISTS(SELECT 1 FROM sync_operations WHERE group_id=? AND status='applied') ORDER BY group_index`,groupId,now,groupId],
+    [`UPDATE sync_operations SET cursor=(SELECT MAX(cursor) FROM sync_changes) WHERE group_id=? AND status='applied'`,groupId],
+    ["SELECT * FROM sync_operations WHERE (epoch,device_id,operation_id)=(?,?,?)",...key],
+    [`SELECT sync_watermarks.*,(SELECT revision FROM image_gc_state) AS gcRevision,EXISTS(SELECT 1 FROM sync_devices WHERE id=? AND token_hash=? AND revoked_at IS NULL) AS active FROM sync_watermarks`,client.deviceId,client.tokenHash],
     ["DELETE FROM sync_pending"],
-    ["SELECT * FROM sync_operations WHERE (epoch, device_id, operation_id) = (?, ?, ?)", ...key],
-    [`SELECT sync_watermarks.*, EXISTS (SELECT 1 FROM sync_devices WHERE id = ? AND token_hash = ? AND revoked_at IS NULL) AS active
-      FROM sync_watermarks`, client.deviceId, client.tokenHash],
-    ["DELETE FROM sync_pending_image_validation"],
   ]);
-  const state = stateRows[0] as Identity & { active: number };
-  if (!state.active) throw new SyncError(401, "invalid_device");
-  checkPush(state, client, cursor);
-  if ((imageValidation[0] as { image_reason: string | null }).image_reason === "image_asset_immutable") {
-    return { operationId: input.operationId, status: "rejected", reason: "image_asset_immutable" };
+  const state=stateRows[0] as Identity & {active:number;gcRevision:number};
+  if(!state.active) throw new SyncError(401,"invalid_device");
+  checkIdentity(state,client);
+  const receipt=receiptRows[0] as Receipt | undefined;
+  if(receipt) {
+    if(receipt.request_hash!==digest) throw new SyncError(409,"operation_id_reused");
+    return {...receiptResult(receipt,input.operationId),gcRevision:state.gcRevision,status:receipt.status==='applied'&&receipt.group_id!==groupId?'already_applied':receipt.status};
   }
-  if ((imageValidation[0] as { gc_reason: string | null }).gc_reason) {
-    return { operationId: input.operationId, status: "rejected", reason: "gc_restore_required" };
-  }
-  const receipt = receiptRows[0] as Receipt;
-  if (receipt.request_hash !== digest) {
-    return { operationId: input.operationId, status: "rejected", reason: "operation_id_reused" };
-  }
-  return {
-    ...receiptResult(receipt, input.operationId),
-    status: receipt.status === "applied" && receipt.group_id !== groupId ? "already_applied" : receipt.status,
-  };
+  checkPush(state,client,cursor);
+  throw new SyncError(409,"snapshot_changed");
 }
 
 type EntityRow = {

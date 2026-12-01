@@ -128,6 +128,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0039_image_version_cleanup.sql"),
     include_str!("../migrations/0040_image_public_registration.sql"),
     include_str!("../migrations/0041_public_protection_upsert.sql"),
+    include_str!("../migrations/0042_client_sync_planning.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -506,6 +507,27 @@ pub(crate) fn legacy_database(path:&Path,version:i64)->Result<Connection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires an isolated migration-probe.db copy of an existing workspace"]
+    fn upgrades_existing_workspace_probe() {
+        let path = std::path::PathBuf::from(std::env::var("WCB_MIGRATION_PROBE").unwrap());
+        assert_eq!(path.file_name().unwrap(), "migration-probe.db");
+        let before = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            before
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            41
+        );
+        drop(before);
+        let db = super::Workspace::open(&path).unwrap();
+        assert_eq!(
+            db.read(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?))
+                .unwrap(),
+            42
+        );
+    }
+
     #[test]
     fn category_icon_color_migration_preserves_existing_folders() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();

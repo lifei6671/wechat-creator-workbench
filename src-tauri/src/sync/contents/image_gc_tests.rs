@@ -571,7 +571,7 @@ async fn r2_upload_ignores_sync_outage_and_registers_safely_after_reopen() {
         );
     }
     control(&url, "gc-s3-due").await;
-    for _ in 0..2 {
+    for _ in 0..8 {
         sync_once(&reopened, &reopened_assets, &sync).await.unwrap();
     }
     reopened_assets
@@ -603,6 +603,43 @@ async fn r2_upload_ignores_sync_outage_and_registers_safely_after_reopen() {
     for asset in [&original, &outputs[0], &outputs[2]] {
         let public: String = reopened.read(|conn| Ok(conn.query_row("SELECT l.public_url FROM asset_locations l JOIN assets a ON a.sha256=l.sha256 WHERE a.id=?1", [asset], |r| r.get(0))?)).unwrap();
         assert!(reqwest::get(public).await.unwrap().status().is_success());
+    }
+    // A waiting remote generation can be replaced from independent S3 bytes
+    // even while sync is disconnected, rate limited or failing.
+    for status in [500, 429] {
+        let (copy,old,asset)=reopened.read(|conn|Ok(conn.query_row("SELECT c.id,c.public_url,a.id FROM image_public_copies c JOIN assets a ON a.sha256=c.sha256 JOIN asset_locations l ON l.sha256=c.sha256 AND l.object_key=c.object_key WHERE c.remote=1 AND c.state IN ('live','waiting') ORDER BY c.id LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?)).unwrap();
+        reopened
+            .maintenance(|conn| {
+                conn.execute(
+                    "UPDATE image_public_copies SET state='waiting' WHERE id=?1",
+                    [copy],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        reqwest::get(format!("{url}__test/upload-offline?status={status}"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let delivered = crate::assets::version_cleanup::protect_external(
+            &reopened,
+            &reopened_assets,
+            &format!("![export]({old})"),
+        )
+        .await
+        .unwrap();
+        assert!(!delivered.contains(&old));
+        assert_eq!(stats(&url).await["syncRequests"], 0);
+        let current=reopened.read(|conn|Ok(conn.query_row("SELECT public_url FROM asset_locations WHERE sha256=(SELECT sha256 FROM assets WHERE id=?1)",[&asset],|r|r.get::<_,String>(0))?)).unwrap();
+        assert!(delivered.contains(&current));
+        assert!(reqwest::get(&current).await.unwrap().status().is_success());
+        reopened.write(|conn|{conn.execute("UPDATE entries SET content_md='offline edit still saves' WHERE id='older-reference'",[])?;Ok(())}).unwrap();
+        control(&url, "upload-online").await;
+        for _ in 0..3 {
+            sync_once(&reopened, &reopened_assets, &sync).await.unwrap();
+        }
+        assert_eq!(pending(&reopened), 0);
     }
 }
 
@@ -653,7 +690,7 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
     super::super::run(&db, &assets, &sync).await.unwrap();
     requests(&url).await;
     let idle = vec!["GET /v1/sync/image-gc"];
-    let acknowledged = vec!["GET /v1/sync/image-gc", "POST /v1/sync/image-gc/checkpoint"];
+    let acknowledged = idle.clone();
     for _ in 0..2 {
         super::super::run(&db, &assets, &sync).await.unwrap();
         assert_eq!(requests(&url).await, idle);
@@ -690,7 +727,7 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
             .iter()
             .filter(|request| request["path"] == "/v1/sync/pull")
             .count(),
-        1
+        0
     );
     for status in [429, 500] {
         reqwest::get(format!("{url}__test/gc-fail?status={status}"))
@@ -990,20 +1027,22 @@ async fn automatic_private_cleanup_between_devices_restores_an_offline_pending_r
         super::super::response(remote.request(Method::GET, "v1/sync/image-gc").unwrap())
             .await
             .unwrap();
-    assert_eq!(feed.candidates.len(), 3);
-    super::maintain(&b, &b_assets, &sync).await.unwrap();
-    let target = feed.candidates[0]["sha256"].as_str().unwrap();
+    let candidates = feed
+        .copies
+        .iter()
+        .filter(|c| c["backend"] == "private" && c["state"] == "waiting")
+        .collect::<Vec<_>>();
+    assert_eq!(candidates.len(), 3);
+    let target = candidates[0]["sha256"].as_str().unwrap();
     let output = b
         .read(|conn| {
             Ok(
-                conn.query_row("SELECT id FROM assets WHERE sha256=?1", [target], |row| {
-                    row.get::<_, String>(0)
+                conn.query_row("SELECT id FROM assets WHERE sha256=?1", [target], |r| {
+                    r.get::<_, String>(0)
                 })?,
             )
         })
         .unwrap();
-    // B accepted the durable barrier, then edits locally without contacting the service.
-    b.write(|conn|{conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('offline','article','离线草稿','draft',?1,0,0)",[format!("![旧版](asset://{output})")])?;crate::assets::references::sync_entry(conn,"offline",&format!("![旧版](asset://{output})"))}).unwrap();
     reqwest::Client::new()
         .post(format!("{}__test/gc-due", url))
         .send()
@@ -1011,7 +1050,19 @@ async fn automatic_private_cleanup_between_devices_restores_an_offline_pending_r
         .unwrap()
         .error_for_status()
         .unwrap();
-    super::maintain(&a, &a_assets, &sync).await.unwrap();
+    super::maintain(&a, &a_assets, &sync).await.unwrap(); // proposal
+    super::maintain(&b, &b_assets, &sync).await.unwrap(); // B's durable barrier and ACK
+    super::maintain(&a, &a_assets, &sync).await.unwrap(); // A's ACK and cloud admission
+    // B edits after acknowledging the barrier, before the admitted old-key deletion.
+    b.write(|conn|{conn.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('offline','article','离线草稿','draft',?1,0,0)",[format!("![旧版](asset://{output})")])?;crate::assets::references::sync_entry(conn,"offline",&format!("![旧版](asset://{output})"))}).unwrap();
+    let (frozen, generations) = super::super::stage_outbox(&b).unwrap().unwrap();
+    let stale = Remote::open(&b, &sync).await.unwrap();
+    let wire = super::super::prepare_uploads(&b, &b_assets, &stale, &frozen)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        super::maintain(&a, &a_assets, &sync).await.unwrap();
+    }
     let retired: Feed =
         super::super::response(remote.request(Method::GET, "v1/sync/image-gc").unwrap())
             .await
@@ -1030,6 +1081,33 @@ async fn automatic_private_cleanup_between_devices_restores_an_offline_pending_r
         .unwrap(),
         8
     );
+    b.maintenance(|tx| {
+        tx.execute(
+            "DELETE FROM sync_plan_entities WHERE entity_type='image_project'",
+            [],
+        )?;
+        tx.execute("UPDATE sync_plan_meta SET cursor=0", [])?;
+        Ok(())
+    })
+    .unwrap();
+    // Its prepared request still came from the pre-admission GC catalog. A fresh
+    // state number alone must never authorize these old-generation references.
+    let result = super::super::planning::push(&b, &b_assets, &stale, &frozen, &wire)
+        .await
+        .unwrap();
+    assert_eq!(result.status, "applied");
+    assert!(
+        b.read(|tx| Ok(tx.query_row(
+            "SELECT count(*) FROM sync_plan_entities WHERE entity_type='image_project'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?))
+        .unwrap()
+            > 0,
+        "Mirror catch-up must use its own cursor even when native progress is ahead"
+    );
+    b.write(|tx| super::super::apply_outcome(tx, &frozen, &generations, &result))
+        .unwrap();
     super::super::exchange(&b, &b_assets, &sync).await.unwrap();
     super::super::apply_received(&b).unwrap();
     let bytes = b_assets
@@ -1047,7 +1125,7 @@ async fn automatic_private_cleanup_between_devices_restores_an_offline_pending_r
         .find(|copy| copy["sha256"] == target && copy["current"] == true)
         .unwrap();
     assert_eq!(new["state"], "live");
-    assert_ne!(new["id"], feed.candidates[0]["id"]);
+    assert_ne!(new["id"], candidates[0]["id"]);
     super::super::exchange(&a, &a_assets, &sync).await.unwrap();
     super::super::apply_received(&a).unwrap();
     assert!(
@@ -1209,7 +1287,10 @@ async fn managed_s3_remote_retirement_converges_before_another_device_exports() 
         .unwrap()
         .error_for_status()
         .unwrap();
-    super::maintain(&a, &a_assets, &sync).await.unwrap();
+    for _ in 0..8 {
+        super::maintain(&a, &a_assets, &sync).await.unwrap();
+        super::maintain(&b, &b_assets, &sync).await.unwrap();
+    }
     a_assets.maintain_public_versions(&a).await.unwrap();
     super::refresh(&b, &Remote::open(&b, &sync).await.unwrap()).await.unwrap();
     assert_eq!(
@@ -1249,7 +1330,55 @@ async fn managed_s3_remote_retirement_converges_before_another_device_exports() 
         reqwest::get(&old).await.unwrap().status(),
         reqwest::StatusCode::NOT_FOUND
     );
-    super::refresh(&a, &Remote::open(&a, &sync).await.unwrap()).await.unwrap();
+    // Reconcile an independently completed S3 replacement with the actual
+    // legacy restoration state machine, including a lost successful receipt.
+    register_public_uploads(&b, &Remote::open(&b, &sync).await.unwrap())
+        .await
+        .unwrap();
+    let job = b
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT payload_json->>'$.job.id' FROM image_gc_remote WHERE copy_id=?1",
+                [&copy],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    reqwest::Client::new()
+        .post(format!("{base}/__test/legacy-public-restoration"))
+        .json(&json!({"jobId":job}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let legacy = Remote::open(&b, &sync).await.unwrap();
+    assert!(!legacy.client_planning);
+    assert_eq!(
+        flush_local_protections(&b, &legacy)
+            .await
+            .unwrap_err()
+            .code(),
+        "SYNC_HTTP"
+    );
+    flush_local_protections(&b, &legacy).await.unwrap();
+    assert_eq!(
+        b.read(|conn| Ok(conn.query_row(
+            "SELECT count(*) FROM image_public_restore_outbox",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?))
+        .unwrap(),
+        0
+    );
+    reqwest::get(format!("{base}/__test/current-public-restoration"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    super::refresh(&a, &Remote::open(&a, &sync).await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         a.read(|conn| Ok(conn.query_row(
             "SELECT state FROM image_public_copies WHERE id=?1",
@@ -1281,7 +1410,10 @@ async fn managed_s3_remote_retirement_converges_before_another_device_exports() 
         .json()
         .await
         .unwrap();
-    super::maintain(&a, &a_assets, &sync).await.unwrap();
+    for _ in 0..8 {
+        super::maintain(&a, &a_assets, &sync).await.unwrap();
+        super::maintain(&b, &b_assets, &sync).await.unwrap();
+    }
     let states: Vec<Value> = reqwest::get(format!("{base}/__test/gc-expiry-status"))
         .await
         .unwrap()

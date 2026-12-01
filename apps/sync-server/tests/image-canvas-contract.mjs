@@ -13,7 +13,7 @@ export function imageScene(assetId = "image-canvas-input") {
 }
 
 export async function runImageCanvasContract({ ok, push, a, b, lookup, deviceId }) {
-  const { imageSceneHash } = await import("../dist/image-canvas.js");
+  const { imageSceneHash } = await import("./reference-image-canvas.mjs");
   const mutation = (entityType, entityId, payload, baseRevision = 0, operation = "upsert") =>
     ({ entityType, entityId, payload, baseRevision, operation });
   const operation = (...mutations) => ({ operationId: randomUUID(), mutations });

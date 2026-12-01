@@ -4,22 +4,17 @@ use std::io::Cursor;
 
 #[test]
 fn interrupted_public_uploads_migrate_to_a_durable_tenant_scoped_registration_queue() {
-    let (root, db, assets) = crate::assets::tests::setup();
-    let source = assets
-        .import_canvas(&db, "Original", &crate::assets::tests::png())
-        .unwrap();
-    db.maintenance(|conn| {
-        conn.execute("INSERT INTO sync_binding(id,url,instance_id,epoch,device_id) VALUES(1,'http://localhost/','instance','epoch','device')", [])?;
-        for (copy, namespace) in [("pending-copy", "instance-epoch"), ("foreign-copy", "other-epoch")] {
-            conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote)
-                SELECT ?1,sha256,'profile','scope',?2,'generation',sha256,bytes,'https://images.example/old.webp','uploading',1 FROM assets WHERE id=?3",
-                params![copy,format!("prefix/wcbgc-s3-{namespace}-generation.webp"),source])?;
-        }
-        conn.execute_batch("DROP TABLE image_public_registration; PRAGMA user_version=39;")?;
-        Ok(())
-    }).unwrap();
-    drop(assets);
-    drop(db);
+    let root = tempfile::tempdir().unwrap();
+    let legacy = crate::db::legacy_database(&root.path().join("content.db"), 39).unwrap();
+    legacy.execute("INSERT INTO sync_binding(id,url,instance_id,epoch,device_id) VALUES(1,'http://localhost/','instance','epoch','device')",[]).unwrap();
+    legacy.execute("INSERT INTO assets(id,sha256,mime_type,kind,bytes,created_at,name) VALUES('source',?1,'image/png','original',10,0,'Source')",["a".repeat(64)]).unwrap();
+    for (copy, namespace) in [
+        ("pending-copy", "instance-epoch"),
+        ("foreign-copy", "other-epoch"),
+    ] {
+        legacy.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote) VALUES(?1,?2,'profile','scope',?3,'generation',?2,10,'https://images.example/old.webp','uploading',1)",params![copy,"a".repeat(64),format!("prefix/wcbgc-s3-{namespace}-generation.webp")]).unwrap();
+    }
+    drop(legacy);
     let reopened = Workspace::open(&root.path().join("content.db")).unwrap();
     reopened
         .read(|conn| {

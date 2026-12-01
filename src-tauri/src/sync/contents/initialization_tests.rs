@@ -29,7 +29,11 @@ async fn restored_original_can_requeue_a_rejected_initialization_asset() {
     // This file was created by the test inside its own temporary asset root.
     std::fs::remove_file(&path).unwrap();
     let sync = SyncConnection::new().unwrap();
-    let remote = Remote { image_gc: 0, image_public_registration: 0,
+    let remote = Remote {
+        client_planning: false,
+        seed_status: "ready".into(),
+        image_gc: 0,
+        image_public_registration: 0,
         sync: &sync,
         base: Url::parse("http://127.0.0.1:1/").unwrap(),
         token: "isolated".into(),
@@ -120,7 +124,11 @@ async fn network_failure_keeps_the_frozen_operation_and_dirty_generation() {
     let (operation, generations) = stage_outbox(&db).unwrap().unwrap();
     let frozen = encode(&operation).unwrap();
     let sync = SyncConnection::new().unwrap();
-    let remote = Remote { image_gc: 0, image_public_registration: 0,
+    let remote = Remote {
+        client_planning: false,
+        seed_status: "ready".into(),
+        image_gc: 0,
+        image_public_registration: 0,
         sync: &sync,
         base: Url::parse("http://127.0.0.1:1/").unwrap(),
         token: "isolated".into(),
@@ -430,6 +438,7 @@ fn rejected_category_group_retries_after_rename_and_preserves_other_blockers() {
         let (operation, generations) = stage_outbox(&db).unwrap().unwrap();
         assert_eq!(operation.mutations.len(), 2);
         let rejected = Outcome {
+            cursor: None,
             status: "rejected".into(),
             reason: Some("category_name_conflict".into()),
             versions: None,
@@ -503,10 +512,30 @@ fn successful_receipts_retire_old_local_rejections_but_keep_newer_or_version_con
                 tx.execute("UPDATE assets SET name='Newer' WHERE id='asset'",[])?;
                 issue(tx,&operation.mutations[0].key,generations[0]+1,"SYNC_ASSET: newer rejection",None)?;
             }
-            apply_outcome(tx,&operation,&generations,&Outcome{status:"applied".into(),reason:None,versions:Some(vec![Version{key:operation.mutations[0].key.clone(),remote_revision:1}])})?;
-            let count=tx.query_row("SELECT COUNT(*) FROM sync_issues",[],|row|row.get::<_,i64>(0))?;
-            assert_eq!(count,if case=="old-local"{0}else{1},"{case}");
-            if case=="newer-local" {assert_eq!(generation(tx,&operation.mutations[0].key)?,Some(generations[0]+1));}
+            apply_outcome(
+                tx,
+                &operation,
+                &generations,
+                &Outcome {
+                    cursor: None,
+                    status: "applied".into(),
+                    reason: None,
+                    versions: Some(vec![Version {
+                        key: operation.mutations[0].key.clone(),
+                        remote_revision: 1,
+                    }]),
+                },
+            )?;
+            let count = tx.query_row("SELECT COUNT(*) FROM sync_issues", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            assert_eq!(count, if case == "old-local" { 0 } else { 1 }, "{case}");
+            if case == "newer-local" {
+                assert_eq!(
+                    generation(tx, &operation.mutations[0].key)?,
+                    Some(generations[0] + 1)
+                );
+            }
             Ok(())
         }).unwrap();
     }

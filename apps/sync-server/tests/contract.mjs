@@ -1,3 +1,4 @@
+import {clientRequests} from "./reference-client.mjs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { runImageCanvasContract } from "./image-canvas-contract.mjs";
@@ -14,7 +15,7 @@ const entry = (entityId, contentMd, baseRevision = 0, categoryId = null) => ({
 const operation = (...mutations) => ({ operationId: randomUUID(), mutations });
 
 export async function runContract(base, setupSecret) {
-  const request = async (path, method = "GET", headers = {}, data) => {
+  const transport = async (path, method = "GET", headers = {}, data) => {
     headers = { "X-Sync-Protocol": "3", ...headers };
     const json = data !== undefined && !Buffer.isBuffer(data);
     let response;
@@ -34,6 +35,7 @@ export async function runContract(base, setupSecret) {
       : bytes;
     return { status: response.status, body, bytes: bytes.length, headers: response.headers };
   };
+  const request=clientRequests(transport);
   const ok = async (expected, ...args) => {
     const res = await request(...args);
     assert.equal(res.status, expected, args[0] + " " + JSON.stringify(res.body).slice(0, 400));
@@ -342,7 +344,7 @@ export async function runContract(base, setupSecret) {
   assert.deepEqual(await ok(200, "sync/entities/entry/draft", "GET", recoveredHeaders), draftBeforeRecovery);
   assert.equal(digest(await ok(200, "blobs/" + hash, "GET", recoveredHeaders)), hash);
   const diagnostics = await ok(200, "sync/diagnostics", "GET", recoveredHeaders);
-  assert.ok(diagnostics.checked > 0);
-  assert.deepEqual(diagnostics.issues, []);
+  assert.ok(diagnostics.entities.length > 0);
+  assert.equal(diagnostics.validationRequired, true);
   return { instanceId: meta.serverInstanceId, credentials: recoveredHeaders, retainedHash: hash, pageBytes: wide.bytes };
 }

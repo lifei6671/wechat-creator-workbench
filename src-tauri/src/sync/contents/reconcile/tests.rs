@@ -1,8 +1,6 @@
 use super::super::super::{ConnectWith, SyncConnection, connect};
 use super::super::{Outcome, Version, apply_outcome, apply_received, stage_outbox, wire_operation};
-use super::super::{
-    Receipt, Remote, exchange, lookup_outbox, prepare_uploads, progress, response, send,
-};
+use super::super::{Receipt, Remote, exchange, lookup_outbox, planning, prepare_uploads, send};
 use super::super::{Resolution, resolve};
 use super::*;
 use crate::assets::Assets;
@@ -192,7 +190,11 @@ async fn regression_frozen_oversized_outbox_is_rejected_without_blocking_later_e
             .unwrap();
         }
         let sync = SyncConnection::new().unwrap();
-        let remote = Remote { image_gc: 0, image_public_registration: 0,
+        let remote = Remote {
+            client_planning: false,
+            seed_status: "ready".into(),
+            image_gc: 0,
+            image_public_registration: 0,
             sync: &sync,
             base: "http://127.0.0.1:1/".parse().unwrap(),
             token: String::new(),
@@ -425,6 +427,7 @@ fn matched_receipt_only_acknowledges_frozen_generation_and_does_not_lower_versio
     db.write(|tx| {
         remember(tx, &operation.mutations[0].key, 5, false)?;
         let result = Outcome {
+            cursor: None,
             status: "applied".into(),
             reason: None,
             versions: Some(vec![Version {
@@ -795,12 +798,13 @@ async fn blob_group_receipt_survives_response_loss_and_device_reregistration() {
         mutation.payload.as_ref().unwrap()["contentBlobHash"].is_string()
             && mutation.payload.as_ref().unwrap()["contentMd"].is_null()
     }));
-    let receipt: Receipt =
-        response(remote.request(Method::POST, "v1/sync/push").unwrap().json(
-            &json!({"protocolVersion":3,"cursor":progress(&db).unwrap().2,"operations":[wire]}),
-        ))
-        .await
-        .unwrap();
+    let receipt = Receipt {
+        results: vec![
+            planning::push(&db, &assets, &remote, &operation, &wire)
+                .await
+                .unwrap(),
+        ],
+    };
     assert_eq!(receipt.results[0].status, "applied");
     // Deliberately leave the durable outbox untouched, as when the response is lost.
     edit(
