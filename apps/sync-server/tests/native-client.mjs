@@ -76,7 +76,7 @@ for (const testName of selected) {
       if (path === "/__test/gc-trace") return Response.json(gcTrace.splice(0));
       if (path === "/__test/gc-fail") { failGcStatus = Number(new URL(request.url).searchParams.get("status")); return new Response(null, { status: 204 }); }
       if (path === "/__test/gc-legacy") { legacyGcFeed = true; return new Response(null, { status: 204 }); }
-      if (path === "/__test/gc-stale-next-checkpoint") { staleCheckpoint = true; return new Response(null, { status: 204 }); }
+      if (path === "/__test/gc-stale-next-checkpoint") { await db.batch([["UPDATE image_gc_state SET revision=revision+1"]]); staleCheckpoint = true; return new Response(null, { status: 204 }); }
       if (path.startsWith("/v1/sync/image-gc")) gcRequests.push(`${request.method} ${path}`);
       if (path === "/v1/sync/image-gc/checkpoint" && staleCheckpoint) {
         staleCheckpoint = false;
@@ -128,17 +128,38 @@ for (const testName of selected) {
     }
     if (testName === "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds") {
       const known = request.headers.get("If-None-Match");
+      const knownData = request.headers.get("X-Image-Gc-Data-Tag");
       if (legacyGcFeed && path === "/v1/sync/image-gc") {
         request = new Request(request);
         request.headers.delete("If-None-Match");
+        request.headers.delete("X-Image-Gc-Data-Tag");
+        request.headers.delete("X-Image-Gc-Delta");
       }
       let response;
       if (failGcStatus && path === "/v1/sync/image-gc") {
         response = Response.json({ error: "internal_error" }, { status: failGcStatus });
         failGcStatus = null;
       } else response = await app.fetch(request);
+      let dataUnchanged = null;
+      let dataDelta = null, returnedCopies = null;
+      if (path === "/v1/sync/image-gc" && response.status === 200) {
+        const body = await response.clone().json();
+        dataUnchanged = body.dataUnchanged ?? false;
+        dataDelta = body.dataDelta ?? false;
+        returnedCopies = body.copies.length;
+        if (legacyGcFeed) {
+          delete body.dataTag;
+          delete body.expiryTag;
+          delete body.dataUnchanged;
+          delete body.dataDelta;
+          delete body.removedCopies;
+          delete body.removedJobs;
+          for (const job of body.jobs) delete job.expiryCheck;
+          response = Response.json(body, { headers: response.headers });
+        }
+      }
       if (legacyGcFeed) response.headers.delete("ETag");
-      gcTrace.push({ path, method: request.method, known, status: response.status });
+      gcTrace.push({ path, method: request.method, known, knownData, dataUnchanged, dataDelta, returnedCopies, status: response.status });
       return response;
     }
     return app.fetch(request);

@@ -25,6 +25,7 @@ mod canvas_conflicts;
 mod image_conflicts;
 mod image_gc;
 pub(super) use image_gc::CachedFeed as ImageGcFeedCache;
+pub(crate) use image_gc::retained_public_expiry;
 pub(crate) use image_gc::{protect as protect_image_versions,public_request as image_public_request,public_backup as image_public_backup,restore_blob as restore_image_blob};
 #[cfg(test)]
 mod image_tests;
@@ -1031,23 +1032,40 @@ async fn download_changes(db: &Workspace, remote: &Remote<'_>, mut cursor: i64) 
     }
 }
 
-async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Result<Option<image_gc::Feed>> {
+#[cfg(test)]
+async fn exchange(
+    db: &Workspace,
+    assets: &Assets,
+    sync: &SyncConnection,
+) -> Result<Option<image_gc::Feed>> {
     let remote = Remote::open(db, sync).await?;
-    let feed = image_gc::refresh(db, assets, sync).await?;
+    exchange_remote(db, assets, &remote).await
+}
+
+async fn exchange_remote(
+    db: &Workspace,
+    assets: &Assets,
+    remote: &Remote<'_>,
+) -> Result<Option<image_gc::Feed>> {
+    let feed = image_gc::refresh(db, remote).await?;
     let (initialized, _, cursor, staged) = progress(db)?;
     // Automatic scheduling waits for staged snapshots; manual retry can replace a failed one.
-    let failed = db.read(|conn| Ok(conn.query_row(
-        "SELECT bootstrap_failed_cursor IS NOT NULL FROM sync_progress", [], |row| row.get::<_, bool>(0),
-    )?))?;
+    let failed = db.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT bootstrap_failed_cursor IS NOT NULL FROM sync_progress",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
+    })?;
     if failed {
-        download_baseline(db, &remote).await?;
+        download_baseline(db, remote).await?;
         return Ok(feed);
     }
     // A completed snapshot must be applied before any further conditional writes.
     if staged.is_some() {
         return Ok(feed);
     }
-    let unresolved = lookup_outbox(db, &remote).await?;
+    let unresolved = lookup_outbox(db, remote).await?;
     let changed_device = unresolved
         && db.read(|conn| {
             Ok(conn.query_row(
@@ -1057,14 +1075,14 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
             )?)
         })?;
     if !initialized {
-        let meta = sync.meta(&remote.base).await?;
+        let meta = remote.sync.meta(&remote.base).await?;
         remote.check(&meta.server_instance_id, &meta.sync_epoch)?;
         if meta.seed_status == "ready" {
             db.write(|tx| {
                 tx.execute("UPDATE sync_progress SET seeding=0", [])?;
                 Ok(())
             })?;
-            download_baseline(db, &remote).await?;
+            download_baseline(db, remote).await?;
             return Ok(feed);
         }
         if meta.seed_status == "seeding"
@@ -1079,7 +1097,7 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
         if !progress(db)?.1 {
             queue_existing(db)?;
         }
-        while push_one(db, assets, &remote, cursor).await? {}
+        while push_one(db, assets, remote, cursor).await? {}
         let pending = db.read(|conn| {
             Ok(
                 conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_dirty)", [], |row| {
@@ -1089,10 +1107,22 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
         })?;
         if pending {
             let state = activity(db)?.ok_or_else(protocol_error)?;
-            let detail = state.blocking_issue.map(|issue| format!("{} {}：{}",issue.entity_type,issue.entity_id,issue.reason))
+            let detail = state
+                .blocking_issue
+                .map(|issue| {
+                    format!(
+                        "{} {}：{}",
+                        issue.entity_type, issue.entity_id, issue.reason
+                    )
+                })
                 .unwrap_or_else(|| "请检查待处理记录".into());
-            return Err(AppError::new("SYNC_INITIALIZATION_BLOCKED", format!(
-                "云端初始化受阻，待上传 {} 项，已拒绝 {} 项。{detail}。修复后点击“立即同步”重试。", state.pending_count, state.rejected_count)));
+            return Err(AppError::new(
+                "SYNC_INITIALIZATION_BLOCKED",
+                format!(
+                    "云端初始化受阻，待上传 {} 项，已拒绝 {} 项。{detail}。修复后点击“立即同步”重试。",
+                    state.pending_count, state.rejected_count
+                ),
+            ));
         }
         remote.seed("finish").await?;
         db.write(|tx| {
@@ -1101,23 +1131,29 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
         })?;
     }
     if changed_device {
-        download_baseline(db, &remote).await?;
+        download_baseline(db, remote).await?;
         return Ok(feed);
     }
-    match download_changes(db, &remote, cursor).await {
+    match download_changes(db, remote, cursor).await {
         Err(error) if error.code() == "SYNC_CURSOR_EXPIRED" => {
-            lookup_outbox(db, &remote).await?;
-            download_baseline(db, &remote).await?;
+            lookup_outbox(db, remote).await?;
+            download_baseline(db, remote).await?;
             return Ok(feed);
         }
         result => result?,
     }
     let (_, _, cursor, _) = progress(db)?;
-    while push_one(db, assets, &remote, cursor).await? {}
-    match download_changes(db, &remote, cursor).await {
+    let mut pushed = false;
+    while push_one(db, assets, remote, cursor).await? {
+        pushed = true;
+    }
+    if !pushed {
+        return Ok(feed);
+    }
+    match download_changes(db, remote, cursor).await {
         Err(error) if error.code() == "SYNC_CURSOR_EXPIRED" => {
-            lookup_outbox(db, &remote).await?;
-            download_baseline(db, &remote).await
+            lookup_outbox(db, remote).await?;
+            download_baseline(db, remote).await
         }
         result => result,
     }?;
@@ -1126,10 +1162,11 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
 
 /// Exchanges persisted data. The caller owns the shared synchronization gate.
 pub(super) async fn run(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Result<()> {
-    let result = match exchange(db, assets, sync).await {
-        Ok(feed) => image_gc::maintain_fetched(db, sync, feed).await,
-        Err(error) => Err(error),
-    };
+    let result = async {
+        let remote = Remote::open(db, sync).await?;
+        let feed = exchange_remote(db, assets, &remote).await?;
+        image_gc::maintain_fetched(db, &remote, feed).await
+    }.await;
     if result.is_ok() && let Some(binding) = Binding::read(db)? {
         db.set_setting("sync-last-success", &(binding.instance_id,binding.epoch,crate::db::now()))?;
     }
@@ -1609,8 +1646,11 @@ async fn recovery_remote<'a>(db: &Workspace, sync: &'a SyncConnection) -> Result
 
 async fn stage_recovery(db: &Workspace, sync: &SyncConnection) -> Result<()> {
     let remote = recovery_remote(db, sync).await?;
-    image_gc::refresh_remote(db,&remote,false).await?;
-    match download_baseline(db, &remote).await {
+    let result = async {
+        image_gc::refresh_remote(db, &remote, false).await?;
+        download_baseline(db, &remote).await
+    }.await;
+    match result {
         Err(error) if error.code() == "SYNC_CREDENTIAL" => Err(AppError::new(
             "SYNC_REAUTH",
             "请重新连接此设备，再建立同步基线",

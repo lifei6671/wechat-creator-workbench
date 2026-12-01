@@ -111,7 +111,9 @@ export async function apply(db: Database, client: Client, cursor: number, input:
       WHERE ${applyGate}
         AND NOT EXISTS (SELECT 1 FROM sync_operations WHERE (epoch, device_id, operation_id) = (?, ?, ?))`,
       now, mutations, client.instanceId, client.epoch, client.deviceId, cursor, client.deviceId, client.tokenHash, ...key],
-    ["SELECT image_reason,gc_reason FROM sync_image_dependencies CROSS JOIN sync_image_gc_dependencies"],
+    [`INSERT INTO sync_pending_image_validation
+      SELECT 1,image_reason,gc_reason FROM sync_image_dependencies CROSS JOIN sync_image_gc_dependencies
+      RETURNING image_reason,gc_reason`],
     [`INSERT INTO sync_operations (epoch, device_id, operation_id, request_hash, group_id, status, reason, versions_json)
       SELECT ?, ?, ?, ?, ?,
         CASE WHEN reason IS NULL THEN 'applied'
@@ -136,10 +138,9 @@ export async function apply(db: Database, client: Client, cursor: number, input:
          ))
       FROM (
         SELECT COALESCE(reason, dependency_reason, canvas_reason, image_reason, gc_reason) AS reason
-        FROM sync_validation CROSS JOIN sync_article_dependencies CROSS JOIN sync_canvas_dependencies CROSS JOIN sync_image_dependencies CROSS JOIN sync_image_gc_dependencies
+        FROM sync_validation CROSS JOIN sync_article_dependencies CROSS JOIN sync_canvas_dependencies CROSS JOIN sync_pending_image_validation
       ) WHERE EXISTS (SELECT 1 FROM sync_pending)
-        AND NOT EXISTS (SELECT 1 FROM sync_image_dependencies WHERE image_reason = 'image_asset_immutable')
-        AND NOT EXISTS (SELECT 1 FROM sync_image_gc_dependencies WHERE gc_reason IS NOT NULL)`, ...key, digest, groupId],
+        AND NOT EXISTS (SELECT 1 FROM sync_pending_image_validation WHERE image_reason = 'image_asset_immutable' OR gc_reason IS NOT NULL)`, ...key, digest, groupId],
     [`INSERT INTO sync_entities (entity_type, entity_id, revision, payload_json, deleted_at, updated_at)
       SELECT entity_type, entity_id, revision, payload_json, deleted_at, ?
       FROM sync_pending WHERE EXISTS (SELECT 1 FROM sync_operations WHERE group_id = ? AND status = 'applied')
@@ -158,6 +159,7 @@ export async function apply(db: Database, client: Client, cursor: number, input:
     ["SELECT * FROM sync_operations WHERE (epoch, device_id, operation_id) = (?, ?, ?)", ...key],
     [`SELECT sync_watermarks.*, EXISTS (SELECT 1 FROM sync_devices WHERE id = ? AND token_hash = ? AND revoked_at IS NULL) AS active
       FROM sync_watermarks`, client.deviceId, client.tokenHash],
+    ["DELETE FROM sync_pending_image_validation"],
   ]);
   const state = stateRows[0] as Identity & { active: number };
   if (!state.active) throw new SyncError(401, "invalid_device");

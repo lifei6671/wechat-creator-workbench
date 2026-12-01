@@ -2,7 +2,7 @@ import { hashPattern, id, integer, invalid, SyncError } from "./protocol.js";
 import { query, identity, type BlobStore, type Database, type Statement } from "./storage.js";
 import { checkIdentity, type Client } from "./sync.js";
 import { checkedBytes } from "./image-gc-store.js";
-import { IMAGE_GC_RECOVERY_MS } from "./image-gc.js";
+import { gcExpiryCheck, gcExpiryRetained, IMAGE_GC_RECOVERY_MS } from "./image-gc.js";
 
 async function active(db: Database, client: Client) {
   const state=await identity(db); checkIdentity(state,client);
@@ -86,7 +86,7 @@ export async function registerPublic(db: Database, client: Client, input: Record
 }
 async function job(db:Database,client:Client,jobId:string) {
   const state=await active(db,client);
-  const [row]=await query<{id:string;copy_id:string;generation:string;content_sha256:string;size_bytes:number;state:string;backup_key:string|null;backup_verified:number;created_epoch:string;removed_at:number|null;expires_at:number|null}>(db,
+  const [row]=await query<{id:string;copy_id:string;generation:string;content_sha256:string;size_bytes:number;state:string;backup_key:string|null;backup_verified:number;created_epoch:string;removed_at:number|null;expires_at:number|null;restored_copy_id:string|null}>(db,
     ["SELECT j.*,c.content_sha256,c.size_bytes,c.created_epoch FROM image_gc_jobs j JOIN image_gc_copies c ON c.id=j.copy_id WHERE j.id=? AND c.backend='s3'",id(jobId)]);
   if(!row||row.created_epoch!==client.epoch) throw new SyncError(409,"gc_object_identity_changed");
   return {...row, key:`wcbgc_recycle_${state.instance_id}_${state.workspace_id}_${state.epoch}_${row.id}_${row.content_sha256}`};
@@ -134,13 +134,13 @@ export async function expirePublic(db:Database,store:BlobStore,client:Client,job
   const j=await job(db,client,jobId);
   if(j.state==='expired') return {expired:true};
   if(!store.remove) throw new SyncError(501,'gc_storage_unsupported');
-  const [claimed]=await batch(db,client,[[`UPDATE image_gc_jobs AS j SET state='expiring' WHERE id=? AND backup_verified=1
+  const timestamp=Date.now();
+  if(j.restored_copy_id===null && await gcExpiryRetained(db,client,j.id,timestamp)) throw new SyncError(409,'gc_recovery_retained');
+  const [,claimed]=await batch(db,client,[gcExpiryCheck(client,j.id,timestamp),[`UPDATE image_gc_jobs AS j SET state='expiring' WHERE id=? AND backup_verified=1
     AND expires_at<=? AND state IN ('retired','restored','expiring') AND backup_key=?
     AND (EXISTS(SELECT 1 FROM image_gc_copies c WHERE c.id=j.restored_copy_id AND c.state='live')
-      OR (NOT EXISTS(SELECT 1 FROM image_gc_live_hashes WHERE sha256=(SELECT source_sha256 FROM image_gc_copies WHERE id=j.copy_id))
-       AND NOT EXISTS(SELECT 1 FROM image_gc_active_checkpoint_roots p WHERE p.sha256=(SELECT source_sha256 FROM image_gc_copies WHERE id=j.copy_id))
-       AND NOT EXISTS(SELECT 1 FROM image_gc_recovery_hashes r JOIN image_gc_copies c ON c.id=j.copy_id
-       WHERE r.sha256=c.source_sha256 AND r.origin_copy_id<>j.copy_id))) RETURNING id`,j.id,Date.now(),j.key]]);
+      OR (EXISTS(SELECT 1 FROM image_gc_expiry_checks x WHERE x.job_id=j.id AND x.unreferenced=1)
+       AND NOT EXISTS(SELECT 1 FROM image_gc_active_checkpoint_roots p WHERE p.sha256=(SELECT source_sha256 FROM image_gc_copies WHERE id=j.copy_id)))) RETURNING id`,j.id,timestamp,j.key]]);
   if(!claimed.length) throw new SyncError(409,'gc_recovery_retained');
   const source=await store.get(j.key);
   if(source) {await checkedBytes(source,j.content_sha256,j.size_bytes);await store.remove(j.key);}

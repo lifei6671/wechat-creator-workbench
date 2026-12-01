@@ -8,7 +8,7 @@ import { openSqlite } from "../dist/adapters/sqlite.js";
 import { authenticate, claim, connect } from "../dist/auth.js";
 import { identity } from "../dist/storage.js";
 import { seed, apply } from "../dist/sync.js";
-import { gcImportHistory, gcFeed, gcCheckpoint, gcProtect, gcBeginDelete, IMAGE_GC_WAIT_MS, IMAGE_GC_RECOVERY_MS } from "../dist/image-gc.js";
+import { gcImportHistory, gcFeed, gcCheckpoint, gcProtect, gcBeginDelete, gcExpiryCheck, IMAGE_GC_WAIT_MS, IMAGE_GC_RECOVERY_MS } from "../dist/image-gc.js";
 import { putManagedPrivate, privateLocation, gcRunPrivateJob, gcRestorePrivate, gcExpirePrivate } from "../dist/image-gc-store.js";
 import { reservePublic, registerPublic, commitPublic, backupPublic, completePublic, publicBackup, restoredPublic, expirePublic } from "../dist/image-gc-s3.js";
 import { createApp } from "../dist/app.js";
@@ -92,6 +92,63 @@ test("text-only updates refresh the barrier without rebuilding image references,
   const newEpoch = await gcFeed(db, { ...client, epoch: "new-epoch" }, now + 120000, updated.etag);
   assert.deepEqual(newEpoch.candidates, []);
   assert.equal(newEpoch.copies.find(copy => copy.id === "copy-0").state, "live");
+});
+
+test("data tags reuse copies while refreshing the cursor fence, and legacy clients still get full data", async t => {
+  const { db, client, now } = await fixture(t);
+  const first = await gcFeed(db, client, now);
+  await db.batch([["UPDATE sync_entities SET payload_json=json_set(payload_json,'$.contentMd','body only') WHERE entity_type='entry' AND entity_id='article'"]]);
+  const next = await gcFeed(db, client, now + 1, first.etag, first.dataTag);
+  assert.equal(next.dataUnchanged, true);
+  assert.equal(next.dataTag, first.dataTag);
+  assert.deepEqual(next.copies, []);
+  assert.deepEqual(next.jobs, []);
+  assert.notEqual(next.roundId, first.roundId);
+  await assert.rejects(checkpoint(db, client, first), { code: "gc_checkpoint_stale" });
+  await checkpoint(db, client, next);
+  assert.equal(await gcFeed(db, client, now + 2, next.etag, next.dataTag), null);
+  const legacy = await gcFeed(db, client, now + 2);
+  assert.equal(legacy.dataUnchanged, false);
+  assert.deepEqual(legacy.copies, first.copies);
+  const raced = { async batch(statements) {
+    if (statements.length === 5) await db.batch([["INSERT INTO image_gc_public_locations VALUES('copy-0','https://images.example/changed',NULL)"]]);
+    return db.batch(statements);
+  } };
+  const changed = await gcFeed(raced, client, now + 3, undefined, next.dataTag);
+  assert.equal(changed.dataUnchanged, false);
+  assert.equal(changed.copies.find(copy => copy.id === "copy-0").publicUrl, "https://images.example/changed");
+});
+
+test("copy insertion invalidates a data tag even before a private head or public URL exists", async t => {
+  const { db, client, now } = await fixture(t);
+  const first = await gcFeed(db, client, now);
+  await db.batch([[`INSERT INTO image_gc_copies SELECT 'inserted',backend,scope,'new-key','new-generation',source_sha256,
+    content_sha256,size_bytes,managed,state,created_at,due_at,created_epoch FROM image_gc_copies WHERE id='copy-0'`]]);
+  const next = await gcFeed(db, client, now, first.etag, first.dataTag);
+  assert.equal(next.dataUnchanged, false);
+  assert.ok(next.copies.some(copy => copy.id === "inserted"));
+});
+
+test("delta feeds deliver changed copies, jobs and tombstones without losing untouched objects", async t => {
+  const { db, client, now } = await fixture(t);
+  const first = await gcFeed(db, client, now);
+  await db.batch([["INSERT INTO image_gc_public_locations VALUES('copy-0','https://images.example/first',NULL)"]]);
+  const next = await gcFeed(db, client, now, first.etag, first.dataTag, true);
+  assert.equal(next.dataDelta, true);
+  assert.deepEqual(next.copies.map(copy => copy.id), ["copy-0"]);
+  await db.batch([[`INSERT INTO image_gc_copies SELECT 'second-copy',backend,scope,'second-key','new-generation',source_sha256,
+    content_sha256,size_bytes,managed,state,created_at,due_at,created_epoch FROM image_gc_copies WHERE id='copy-0'`],
+    ["INSERT INTO image_gc_jobs(id,copy_id,generation,round_id,executor,state,created_at) VALUES('delta-job','copy-0','generation-1',?,?,'claimed',0)", next.roundId, client.deviceId]]);
+  const withJob = await gcFeed(db, client, now, next.etag, next.dataTag, true);
+  assert.deepEqual(withJob.jobs.map(job => job.id), ["delta-job"]);
+  assert.deepEqual(withJob.copies.map(copy => copy.id), ["second-copy"]);
+  await db.batch([["DELETE FROM image_gc_jobs WHERE id='delta-job'"], ["DELETE FROM image_gc_copies WHERE id='second-copy'"]]);
+  const removed = await gcFeed(db, client, now, withJob.etag, withJob.dataTag, true);
+  assert.deepEqual(removed.removedCopies, ["second-copy"]);
+  assert.deepEqual(removed.removedJobs, ["delta-job"]);
+  const foreign = await gcFeed(db, client, now, undefined, "another-server:epoch:0:0", true);
+  assert.equal(foreign.dataDelta, false);
+  assert.deepEqual(foreign.copies.map(copy => copy.id), (await gcFeed(db, client, now)).copies.map(copy => copy.id));
 });
 
 test("checkpoint root deltas and device revocation invalidate planning without losing other device roots", async t => {
@@ -268,6 +325,93 @@ async function privateFixture(t) {
   return { ...base, store, bytes, hash, copy, job };
 }
 
+test("retained expiry results do not rewrite unchanged checks and release after protection removal", async t => {
+  const { db, client, store, job, now, hash } = await privateFixture(t);
+  const due = now + IMAGE_GC_WAIT_MS + IMAGE_GC_RECOVERY_MS;
+  await gcRunPrivateJob(db, store, client, job.id, now + IMAGE_GC_WAIT_MS);
+  await db.batch([["INSERT INTO image_gc_protections VALUES(?,'restoring','expiry-cache',?)", hash, due]]);
+  await gcFeed(db, client, due);
+  await assert.rejects(gcExpirePrivate(db, store, client, job.id, due), { code: "gc_recovery_retained" });
+  const hinted = await gcFeed(db, client, due);
+  const hint = hinted.jobs.find(item => item.id === job.id).expiryCheck;
+  assert.equal(hint.stamp, hinted.expiryTag);
+  assert.ok(hint.retryAt > due);
+  const [[before]] = await db.batch([["SELECT total_changes() AS changes"]]);
+  for (let repeat = 0; repeat < 8; repeat++) await assert.rejects(
+    gcExpirePrivate(db, store, client, job.id, due + 1), { code: "gc_recovery_retained" });
+  const [[after]] = await db.batch([["SELECT total_changes() AS changes"]]);
+  assert.equal(after.changes, before.changes, "Unchanged retained checks must not write cache or job rows");
+  await db.batch([["DELETE FROM image_gc_protections WHERE owner='expiry-cache'"]]);
+  const released = await gcFeed(db, client, due + 2);
+  assert.notEqual(released.expiryTag, hint.stamp);
+  assert.equal((await gcExpirePrivate(db, store, client, job.id, due + 2)).expired, true);
+});
+
+test("a cached retained result does not block cleanup after a verified replacement is current", async t => {
+  const { db, client, store, job, now, hash } = await privateFixture(t);
+  const due = now + IMAGE_GC_WAIT_MS + IMAGE_GC_RECOVERY_MS;
+  await gcRunPrivateJob(db, store, client, job.id, now + IMAGE_GC_WAIT_MS);
+  await gcRestorePrivate(db, store, client, hash, true);
+  await gcFeed(db, client, due);
+  await db.batch([gcExpiryCheck(client, job.id, due)]);
+  const [[check]] = await db.batch([["SELECT unreferenced FROM image_gc_expiry_checks WHERE job_id=?", job.id]]);
+  assert.equal(check.unreferenced, 0);
+  const unavailable = { ...store, get: async () => { throw Error("R2 temporarily unavailable"); } };
+  await assert.rejects(gcExpirePrivate(db, unavailable, client, job.id, due), /R2 temporarily unavailable/);
+  const retry = await gcFeed(db, client, due);
+  const retryJob = retry.jobs.find(item => item.id === job.id);
+  assert.equal(retryJob.state, "expiring");
+  assert.ok(retryJob.restored_copy_id);
+  assert.equal(retryJob.expiryCheck, null, "A live replacement must permit retry after storage recovers");
+  assert.equal((await gcExpirePrivate(db, store, client, job.id, due)).expired, true);
+  assert.equal((await privateLocation(db, hash)).state, "live");
+});
+
+test("a private head move invalidates both copies in a delta", async t => {
+  const { db, client, store, copy, now, hash, bytes } = await privateFixture(t);
+  const before = await gcFeed(db, client, now);
+  const replacement = await putManagedPrivate(db, store, client, hash, bytes.length, new Response(bytes).body);
+  const after = await gcFeed(db, client, now, before.etag, before.dataTag, true);
+  assert.equal(after.copies.find(item => item.id === copy.copyId).current, false);
+  assert.equal(after.copies.find(item => item.id === replacement.copyId).current, true);
+});
+
+test("a cached expiry decision never bypasses a new checkpoint or another backup deadline", async t => {
+  const { db, client, store, job, now, hash } = await privateFixture(t);
+  const due = now + IMAGE_GC_WAIT_MS + IMAGE_GC_RECOVERY_MS;
+  await gcRunPrivateJob(db, store, client, job.id, now + IMAGE_GC_WAIT_MS);
+  const feed = await gcFeed(db, client, due);
+  await db.batch([[`INSERT INTO image_gc_jobs(id,copy_id,generation,round_id,executor,state,created_at,expires_at)
+    VALUES('later-backup','copy-0','generation-1',?,?,'claimed',?,?)`, feed.roundId, client.deviceId, due, due + 100]]);
+  await db.batch([gcExpiryCheck(client, job.id, due)]);
+  const [[saved]] = await db.batch([["SELECT * FROM image_gc_expiry_checks WHERE job_id=?", job.id]]);
+  assert.equal(saved.unreferenced, 1);
+  assert.equal(saved.valid_until, due + 100);
+  await db.batch([gcExpiryCheck(client, job.id, due + 100)]);
+  const [[refreshed]] = await db.batch([["SELECT valid_until FROM image_gc_expiry_checks WHERE job_id=?", job.id]]);
+  assert.ok(refreshed.valid_until > due + 100);
+  await checkpoint(db, client, feed, [hash]);
+  await assert.rejects(gcExpirePrivate(db, store, client, job.id, due + 101), { code: "gc_recovery_retained" });
+  await checkpoint(db, client, feed);
+  assert.equal((await gcExpirePrivate(db, store, client, job.id, due + 102)).expired, true);
+});
+
+test("an older planner cannot certify a live hash snapshot it did not compute", async t => {
+  const { db, client, store, job, now, hash } = await privateFixture(t);
+  const due = now + IMAGE_GC_WAIT_MS + IMAGE_GC_RECOVERY_MS;
+  await gcRunPrivateJob(db, store, client, job.id, now + IMAGE_GC_WAIT_MS);
+  await gcFeed(db, client, due);
+  await db.batch([gcExpiryCheck(client, job.id, due)]);
+  await db.batch([["INSERT INTO image_gc_protections VALUES(?,'restoring','older-worker',?)", hash, due],
+    // These are the existing 0012 planner stamps, which know nothing about the cache.
+    ["UPDATE image_gc_state SET evaluated_at=?,planned_revision=revision,planned_plan_revision=plan_revision,planned_cursor=(SELECT head_cursor FROM sync_watermarks)", due + 1]]);
+  await assert.rejects(gcExpirePrivate(db, store, client, job.id, due + 2), { code: "gc_recovery_retained" });
+  await gcFeed(db, client, due + 3);
+  const [[state]] = await db.batch([["SELECT *,plan_revision||':'||evaluated_at AS expected FROM image_gc_state"]]);
+  assert.equal(state.live_hashes_stamp, state.expected);
+  assert.ok(JSON.parse(state.live_hashes_json).includes(hash));
+});
+
 test("private retirement requires a verified byte backup and remains resumable after readback failure", async t => {
   const { db, client, store, copy, job, now, hash } = await privateFixture(t);
   let removed = 0;
@@ -407,7 +551,7 @@ test("expiry resumes an already committed claim after a lost response", async t 
   let once = true;
   const lost = { batch: async statements => {
     const rows = await db.batch(statements);
-    if (once && statements[0][0].includes("UPDATE image_gc_jobs AS j")) { once = false; throw Error("lost response after claim"); }
+    if (once && statements.some(([sql]) => sql.includes("UPDATE image_gc_jobs AS j"))) { once = false; throw Error("lost response after claim"); }
     return rows;
   } };
   await assert.rejects(gcExpirePrivate(lost, store, client, job.id, now + IMAGE_GC_WAIT_MS + IMAGE_GC_RECOVERY_MS));

@@ -103,3 +103,28 @@ npm run recovery:cloudflare -- DEVICE_ID
 发生退休后，完整重建应使用新版客户端；不要回滚到不识别物理映射的旧服务端。普通旧客户端在回收前仍可同步，但不能确认清理能力。
 
 详见[实施说明](../../docs/image-version-cleanup-implementation.md)与[验收记录](../../docs/image-version-cleanup-validation.md)。自动验收只使用隔离数据库、目录、R2 绑定和本进程 S3 测试服务，不接触生产文章图片。
+
+## D1 性能与本地验收
+
+`0013_image_gc_active_budget.sql` 优化提交校验与备份到期检查，并为图片清单建立增量索引。升级时先应用迁移，再更新服务端和客户端，沿用原数据库、桶及凭据。
+
+图片清理响应的 `ETag` 仍覆盖当前 round、revision 和 cursor。客户端缓存完整清单后，可在后续请求携带响应的 `dataTag`，请求头为 `X-Image-Gc-Data-Tag`，并设置 `X-Image-Gc-Delta: 1`。`dataUnchanged: true` 表示复用清单；`dataDelta: true` 表示按 ID 合并 `copies`、`jobs`，并移除 `removedCopies`、`removedJobs` 中的项。每次仍须处理当前屏障和候选项。缓存必须限定到工作区、服务地址、实例、世代和设备，丢失缓存后重新获取完整响应。未协商增量的客户端继续收到完整清单。
+
+稳定轮询复用本轮连接信息，只需元信息、图片清单和增量拉取三个请求。只有成功确认过相同 `ETag` 且本地完整引用集合相同时，才复用 checkpoint 回执；候选删除和备份到期任务仍正常处理。无 `ETag` 的旧服务继续逐次确认。备份的 `expiryCheck` 提示仅在 `stamp` 与当前 `expiryTag` 一致且未到 `retryAt` 时生效；存在恢复替代副本时不复用该提示。引用、设备屏障和保留期限变化均会重新触发检查，真正删除仍由服务端即时授权。
+
+云端改动交付前运行本地 D1/R2 功能和性能回归：
+
+```sh
+npm ci
+npm test
+```
+
+Windows 上补充采集本地 workerd 进程的 CPU 和内存：
+
+```powershell
+./scripts/measure-image-gc.ps1 -OutputDirectory ../../output/d1-resource-check
+```
+
+性能回归覆盖 754/1508 个素材、94/188 个托管副本和 8 个设备身份，包含无变化轮询、持续正文编辑、图片登记、真实本地 R2 备份到期、55/111 个长期保留任务、保留任务并发重试，以及清理后的多设备增量收敛。每日预算按每 30/300 秒同步、24 小时运行、256 轮编辑、16 次图片登记和整批旧副本到期核算，额外保留每个设备反复检查一个受保护任务的成本。
+
+门槛为每日读取少于 400 万行、写入少于 8 万行、Worker 请求少于 8 万次、HTTP 正文传输少于 512 MiB；本地带指标的 HTTP p99 小于 1 秒；Worker 采样堆内存少于 96 MiB。传输计数不含 HTTP 头和 TLS 开销。Windows 采集脚本检查整轮 workerd 累计 CPU 少于 60 秒、单进程采样 RSS 少于 512 MiB、并发进程 RSS 少于 768 MiB。进程指标包含本地 D1/R2、代理和启动开销，不能当作生产 Worker 的计费 CPU 或 isolate 内存；实际值和适用范围写入输出目录。每日值根据实测单轮消耗推算，不代表连续运行 24 小时的实测。

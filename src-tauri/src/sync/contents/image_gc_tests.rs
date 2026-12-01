@@ -386,43 +386,107 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
     let db = Workspace::open(&root.path().join("sync.db")).unwrap();
     let assets = Assets::new(root.path().join("assets"), &db).unwrap();
     let sync = super::super::SyncConnection::new().unwrap();
-    let binding = connect(&db, &sync, &url, "GC request budget", ConnectWith::Claim, &setup)
-        .await.unwrap();
+    let binding = connect(
+        &db,
+        &sync,
+        &url,
+        "GC request budget",
+        ConnectWith::Claim,
+        &setup,
+    )
+    .await
+    .unwrap();
     struct Key<'a>(&'a Workspace, crate::sync::Binding);
     impl Drop for Key<'_> {
-        fn drop(&mut self) { self.1.key(self.0).unwrap().delete_credential().unwrap(); }
+        fn drop(&mut self) {
+            self.1.key(self.0).unwrap().delete_credential().unwrap();
+        }
     }
     let _key = Key(&db, binding);
     async fn requests(url: &str) -> Vec<String> {
-        reqwest::get(format!("{url}__test/gc-requests")).await.unwrap()
-            .error_for_status().unwrap().json().await.unwrap()
+        reqwest::get(format!("{url}__test/gc-requests"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     }
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(32, 24)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    assets
+        .import_canvas(&db, "GC cache source", png.get_ref())
+        .unwrap();
+    super::super::run(&db, &assets, &sync).await.unwrap();
     super::super::run(&db, &assets, &sync).await.unwrap();
     requests(&url).await;
+    let idle = vec!["GET /v1/sync/image-gc"];
     let acknowledged = vec!["GET /v1/sync/image-gc", "POST /v1/sync/image-gc/checkpoint"];
     for _ in 0..2 {
         super::super::run(&db, &assets, &sync).await.unwrap();
-        assert_eq!(requests(&url).await, acknowledged);
+        assert_eq!(requests(&url).await, idle);
     }
     async fn trace(url: &str) -> Vec<Value> {
-        reqwest::get(format!("{url}__test/gc-trace")).await.unwrap()
-            .error_for_status().unwrap().json().await.unwrap()
+        reqwest::get(format!("{url}__test/gc-trace"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     }
     trace(&url).await;
     super::super::run(&db, &assets, &sync).await.unwrap();
-    assert_eq!(requests(&url).await, acknowledged);
+    assert_eq!(requests(&url).await, idle);
     let unchanged = trace(&url).await;
-    let conditional = unchanged.iter().find(|request| request["path"] == "/v1/sync/image-gc").unwrap();
+    let conditional = unchanged
+        .iter()
+        .find(|request| request["path"] == "/v1/sync/image-gc")
+        .unwrap();
     assert_eq!(conditional["status"], 304);
     assert!(conditional["known"].is_string());
-    assert!(unchanged.iter().filter(|request| request["path"] == "/v1/meta").count() <= 4);
-    assert_eq!(unchanged.iter().filter(|request| request["path"] == "/v1/sync/pull").count(), 2);
+    assert!(
+        unchanged
+            .iter()
+            .filter(|request| request["path"] == "/v1/meta")
+            .count()
+            == 1
+    );
+    assert_eq!(
+        unchanged
+            .iter()
+            .filter(|request| request["path"] == "/v1/sync/pull")
+            .count(),
+        1
+    );
     for status in [429, 500] {
-        reqwest::get(format!("{url}__test/gc-fail?status={status}")).await.unwrap().error_for_status().unwrap();
-        assert_eq!(super::super::run(&db, &assets, &sync).await.unwrap_err().code(), "SYNC_HTTP");
-        assert!(trace(&url).await.iter().any(|request| request["status"] == status));
+        reqwest::get(format!("{url}__test/gc-fail?status={status}"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            super::super::run(&db, &assets, &sync)
+                .await
+                .unwrap_err()
+                .code(),
+            "SYNC_HTTP"
+        );
+        assert!(
+            trace(&url)
+                .await
+                .iter()
+                .any(|request| request["status"] == status)
+        );
         db.set_setting("gc-outage-local-save", &status).unwrap();
-        assert_eq!(db.setting::<i32>("gc-outage-local-save").unwrap(), Some(status));
+        assert_eq!(
+            db.setting::<i32>("gc-outage-local-save").unwrap(),
+            Some(status)
+        );
         requests(&url).await;
     }
     db.write(|conn| {
@@ -435,20 +499,184 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
     assert_eq!(requests(&url).await, vec!["GET /v1/sync/image-gc"]);
     super::super::run(&db, &assets, &sync).await.unwrap();
     assert_eq!(requests(&url).await, acknowledged);
-    reqwest::get(format!("{url}__test/gc-stale-next-checkpoint")).await.unwrap()
-        .error_for_status().unwrap();
+    trace(&url).await;
+    let previous = sync
+        .image_gc_feed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .feed
+        .clone();
+    assert!(!previous.copies.is_empty());
+    db.write(|conn| {
+        conn.execute(
+            "UPDATE entries SET content_md='body changed' WHERE id='changed'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    requests(&url).await;
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    assert_eq!(requests(&url).await, acknowledged);
+    let updated = sync
+        .image_gc_feed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .feed
+        .clone();
+    assert_ne!(previous.round_id, updated.round_id);
+    assert!(Arc::ptr_eq(&previous.copies, &updated.copies));
+    assert!(Arc::ptr_eq(&previous.jobs, &updated.jobs));
+    assert!(
+        trace(&url)
+            .await
+            .iter()
+            .any(|request| request["dataUnchanged"] == true)
+    );
+    let mut second_png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(33, 25)
+        .write_to(&mut second_png, image::ImageFormat::Png)
+        .unwrap();
+    assets
+        .import_canvas(&db, "Second cache source", second_png.get_ref())
+        .unwrap();
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    requests(&url).await;
+    super::super::run(&db, &assets, &sync).await.unwrap();
+    requests(&url).await;
+    let delta = sync
+        .image_gc_feed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .feed
+        .clone();
+    assert_eq!(delta.copies.len(), previous.copies.len() + 1);
+    assert!(
+        delta
+            .copies
+            .iter()
+            .any(|copy| copy["id"] == previous.copies[0]["id"])
+    );
+    assert!(
+        trace(&url)
+            .await
+            .iter()
+            .any(|request| request["dataDelta"] == true && request["returnedCopies"] == 1)
+    );
+    reqwest::get(format!("{url}__test/gc-stale-next-checkpoint"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     super::super::run(&db, &assets, &sync).await.unwrap();
     assert_eq!(requests(&url).await, acknowledged);
     super::super::run(&db, &assets, &sync).await.unwrap();
     assert_eq!(requests(&url).await, acknowledged);
-    reqwest::get(format!("{url}__test/gc-legacy")).await.unwrap().error_for_status().unwrap();
+    reqwest::get(format!("{url}__test/gc-legacy"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     super::super::run(&db, &assets, &sync).await.unwrap();
     trace(&url).await;
     super::super::run(&db, &assets, &sync).await.unwrap();
     let legacy = trace(&url).await;
-    let feed = legacy.iter().find(|request| request["path"] == "/v1/sync/image-gc").unwrap();
+    let feed = legacy
+        .iter()
+        .find(|request| request["path"] == "/v1/sync/image-gc")
+        .unwrap();
     assert_eq!(feed["status"], 200);
     assert!(feed["known"].is_null());
+}
+
+#[test]
+fn delta_catalog_replaces_and_removes_objects_and_reuses_unchanged_storage() {
+    let original = Arc::new(vec![
+        json!({"id":"a","state":"live"}),
+        json!({"id":"b","state":"live"}),
+    ]);
+    let mut unchanged = Arc::new(Vec::new());
+    merge_catalog(&mut unchanged, &original, &[]).unwrap();
+    assert!(Arc::ptr_eq(&unchanged, &original));
+    let mut delta = Arc::new(vec![
+        json!({"id":"a","state":"retired"}),
+        json!({"id":"c","state":"live"}),
+    ]);
+    merge_catalog(&mut delta, &original, &["b".into()]).unwrap();
+    assert_eq!(
+        *delta,
+        vec![
+            json!({"id":"a","state":"retired"}),
+            json!({"id":"c","state":"live"})
+        ]
+    );
+    assert_eq!(original[0]["state"], "live");
+    assert!(merge_catalog(&mut Arc::new(vec![json!({"state":"live"})]), &original, &[]).is_err());
+}
+
+#[test]
+fn retained_expiry_hints_expire_and_follow_the_current_binding_and_snapshot() {
+    let job = json!({"expiryCheck":{"stamp":"snapshot","retryAt":200}});
+    assert!(expiry_retained(&job, Some("snapshot"), 199));
+    assert!(!expiry_retained(&job, Some("snapshot"), 200));
+    assert!(!expiry_retained(&job, Some("changed"), 199));
+    assert!(!expiry_retained(&job, None, 199));
+    assert!(!expiry_retained(
+        &json!({"restored_copy_id":"replacement","expiryCheck":{"stamp":"snapshot","retryAt":200}}),
+        Some("snapshot"),
+        199
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let db = Workspace::open(&root.path().join("hints.db")).unwrap();
+    let until = crate::db::now() + 60000;
+    db.write(|conn| {
+        conn.execute_batch("INSERT INTO sync_binding(id,url,instance_id,epoch,device_id) VALUES(1,'https://sync.example.test','instance','epoch','device')")?;
+        conn.execute("INSERT INTO image_gc_remote(copy_id,sha256,state,instance_id,epoch,payload_json) VALUES('copy',?1,'retired','instance','epoch',?2)",params!["a".repeat(64),json!({"job":{"expiryCheck":{"stamp":"snapshot","retryAt":until}}}).to_string()])?;
+        Ok(())
+    }).unwrap();
+    db.set_setting(
+        "sync-image-expiry",
+        &(
+            "https://sync.example.test",
+            "instance",
+            "epoch",
+            "device",
+            "snapshot",
+        ),
+    )
+    .unwrap();
+    assert!(retained_public_expiry(&db, "copy").unwrap());
+    db.set_setting(
+        "sync-image-expiry",
+        &(
+            "https://sync.example.test",
+            "instance",
+            "epoch",
+            "device",
+            "changed",
+        ),
+    )
+    .unwrap();
+    assert!(!retained_public_expiry(&db, "copy").unwrap());
+    db.set_setting(
+        "sync-image-expiry",
+        &(
+            "https://other.example.test",
+            "instance",
+            "epoch",
+            "device",
+            "snapshot",
+        ),
+    )
+    .unwrap();
+    assert!(!retained_public_expiry(&db, "copy").unwrap());
 }
 
 #[tokio::test]
@@ -754,7 +982,7 @@ async fn managed_s3_remote_retirement_converges_before_another_device_exports() 
         .unwrap();
     super::maintain(&a, &a_assets, &sync).await.unwrap();
     a_assets.maintain_public_versions(&a).await.unwrap();
-    super::refresh(&b, &b_assets, &sync).await.unwrap();
+    super::refresh(&b, &Remote::open(&b, &sync).await.unwrap()).await.unwrap();
     assert_eq!(
         b.read(|conn| Ok(conn.query_row(
             "SELECT state FROM image_public_copies WHERE id=?1",
@@ -792,7 +1020,7 @@ async fn managed_s3_remote_retirement_converges_before_another_device_exports() 
         reqwest::get(&old).await.unwrap().status(),
         reqwest::StatusCode::NOT_FOUND
     );
-    super::refresh(&a, &a_assets, &sync).await.unwrap();
+    super::refresh(&a, &Remote::open(&a, &sync).await.unwrap()).await.unwrap();
     assert_eq!(
         a.read(|conn| Ok(conn.query_row(
             "SELECT state FROM image_public_copies WHERE id=?1",

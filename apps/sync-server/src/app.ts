@@ -176,7 +176,7 @@ export function createApp(db: Database, blobs: BlobStore, setupSecret: string | 
   app.post("/v1/sync/image-gc/import",smallBody,async c=>c.json(await gcImportHistory(db,c.get("client"),await json(c))));
   app.get("/v1/sync/image-gc", async c => {
     const known = c.req.header("If-None-Match");
-    const feed = await gcFeed(db, c.get("client"), Date.now(), known);
+    const feed = await gcFeed(db, c.get("client"), Date.now(), known, c.req.header("X-Image-Gc-Data-Tag"), c.req.header("X-Image-Gc-Delta") === "1");
     c.header("ETag", feed?.etag ?? known!);
     return feed ? c.json(feed) : c.body(null, 304);
   });

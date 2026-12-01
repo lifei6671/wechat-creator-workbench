@@ -10,7 +10,8 @@ use reqwest::Method;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,9 +20,21 @@ pub(super) struct Feed {
     round_id: String,
     revision: i64,
     cursor: i64,
-    copies: Vec<Value>,
+    copies: Arc<Vec<Value>>,
     candidates: Vec<Value>,
-    jobs: Vec<Value>,
+    jobs: Arc<Vec<Value>>,
+    data_tag: Option<String>,
+    expiry_tag: Option<String>,
+    #[serde(skip)]
+    etag: Option<String>,
+    #[serde(default)]
+    data_unchanged: bool,
+    #[serde(default)]
+    data_delta: bool,
+    #[serde(default)]
+    removed_copies: Vec<String>,
+    #[serde(default)]
+    removed_jobs: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -31,6 +44,25 @@ pub(crate) struct CachedFeed {
     identity: (String, String, String),
     etag: String,
     feed: Feed,
+    checkpoint: Option<Arc<CheckpointAck>>,
+}
+
+struct CheckpointAck {
+    etag: String,
+    roots: BTreeSet<String>,
+}
+
+impl CachedFeed {
+    fn matches(&self, workspace: &str, remote: &Remote<'_>) -> bool {
+        self.workspace == workspace
+            && self.server == remote.base
+            && self.identity
+                == (
+                    remote.binding.instance_id.clone(),
+                    remote.binding.epoch.clone(),
+                    remote.binding.device_id.clone(),
+                )
+    }
 }
 
 async fn post(remote: &Remote<'_>, route: &str, input: Value) -> Result<Value> {
@@ -54,36 +86,27 @@ fn valid_hash(hash: &str) -> bool {
 #[cfg(test)]
 pub(super) async fn maintain(
     db: &Workspace,
-    assets: &Assets,
-    sync: &super::SyncConnection,
-) -> Result<()> {
-    maintain_mode(db, assets, sync, true).await.map(|_| ())
-}
-pub(super) async fn refresh(
-    db: &Workspace,
-    assets: &Assets,
-    sync: &super::SyncConnection,
-) -> Result<Option<Feed>> {
-    maintain_mode(db, assets, sync, false).await
-}
-async fn maintain_mode(
-    db: &Workspace,
     _assets: &Assets,
     sync: &super::SyncConnection,
-    ack: bool,
-) -> Result<Option<Feed>> {
+) -> Result<()> {
     let remote = Remote::open(db, sync).await?;
+    maintain_mode(db, &remote, true).await.map(|_| ())
+}
+pub(super) async fn refresh(db: &Workspace, remote: &Remote<'_>) -> Result<Option<Feed>> {
+    maintain_mode(db, remote, false).await
+}
+async fn maintain_mode(db: &Workspace, remote: &Remote<'_>, ack: bool) -> Result<Option<Feed>> {
     if remote.image_gc != 1 {
         return Ok(None);
     }
-    if !progress(db)?.0 && sync.meta(&remote.base).await?.seed_status != "ready" {
+    if !progress(db)?.0 && remote.sync.meta(&remote.base).await?.seed_status != "ready" {
         return Ok(None);
     }
     // Complete older reservations before their hashes can participate in a push.
-    register_public_uploads(db, &remote).await?;
-    let feed = read_feed(db, &remote).await?;
+    register_public_uploads(db, remote).await?;
+    let feed = read_feed(db, remote).await?;
     if ack {
-        acknowledge(db, &remote, &feed).await?;
+        acknowledge(db, remote, &feed).await?;
     }
     Ok(Some(feed))
 }
@@ -101,12 +124,11 @@ pub(super) async fn refresh_remote(db: &Workspace, remote: &Remote<'_>, ack: boo
 
 pub(super) async fn maintain_fetched(
     db: &Workspace,
-    sync: &super::SyncConnection,
+    remote: &Remote<'_>,
     feed: Option<Feed>,
 ) -> Result<()> {
     if let Some(feed) = feed {
-        let remote = Remote::open(db, sync).await?;
-        acknowledge(db, &remote, &feed).await?;
+        acknowledge(db, remote, &feed).await?;
     }
     Ok(())
 }
@@ -158,28 +180,58 @@ async fn register_public_uploads(db: &Workspace, remote: &Remote<'_>) -> Result<
 }
 
 async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
-    let (workspace, imported) = db.read(|conn| {
-        Ok((crate::db::workspace_id(conn)?, conn.query_row(
+    let (workspace, imported) =
+        db.read(|conn| {
+            Ok((crate::db::workspace_id(conn)?, conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM image_gc_remote WHERE instance_id=?1 AND epoch=?2)",
             params![remote.binding.instance_id, remote.binding.epoch], |row| row.get::<_, bool>(0),
         )?))
-    })?;
-    let identity = (remote.binding.instance_id.clone(), remote.binding.epoch.clone(), remote.binding.device_id.clone());
-    let cached = remote.sync.image_gc_feed.lock().expect("image GC cache lock poisoned").as_ref()
-        .filter(|cached| cached.workspace == workspace && cached.server == remote.base && cached.identity == identity
-            && (imported || cached.feed.copies.is_empty())).cloned();
+        })?;
+    let identity = (
+        remote.binding.instance_id.clone(),
+        remote.binding.epoch.clone(),
+        remote.binding.device_id.clone(),
+    );
+    let cached = remote
+        .sync
+        .image_gc_feed
+        .lock()
+        .expect("image GC cache lock poisoned")
+        .as_ref()
+        .filter(|cached| {
+            cached.matches(&workspace, remote) && (imported || cached.feed.copies.is_empty())
+        })
+        .cloned();
     let mut request = remote.request(Method::GET, "v1/sync/image-gc")?;
     if let Some(cached) = &cached {
         request = request.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
+        if let Some(tag) = &cached.feed.data_tag {
+            request = request.header("X-Image-Gc-Data-Tag", tag);
+            request = request.header("X-Image-Gc-Delta", "1");
+        }
     }
-    let response = request.header("X-Sync-Protocol", "3").send().await.map_err(super::super::network_error)?;
+    let response = request
+        .header("X-Sync-Protocol", "3")
+        .send()
+        .await
+        .map_err(super::super::network_error)?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-        return cached.map(|cached| cached.feed).ok_or_else(super::protocol_error);
+        return cached
+            .map(|cached| cached.feed)
+            .ok_or_else(super::protocol_error);
     }
     let response = super::super::received(response).await?;
-    let etag = response.headers().get(reqwest::header::ETAG)
-        .map(|value| value.to_str().map(str::to_owned)).transpose().map_err(super::super::invalid_response)?;
-    let feed: Feed = response.json().await.map_err(super::super::invalid_response)?;
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(super::super::invalid_response)?;
+    let mut feed: Feed = response
+        .json()
+        .await
+        .map_err(super::super::invalid_response)?;
+    feed.etag = etag.clone();
     if feed.capability != 1
         || feed.revision < 0
         || feed.cursor < 0
@@ -187,9 +239,66 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
     {
         return Err(super::protocol_error());
     }
+    let mut import_ids = None;
+    if feed.data_unchanged {
+        let previous = cached
+            .as_ref()
+            .filter(|cached| feed.data_tag.is_some() && feed.data_tag == cached.feed.data_tag)
+            .ok_or_else(super::protocol_error)?;
+        feed.copies = Arc::clone(&previous.feed.copies);
+        feed.jobs = Arc::clone(&previous.feed.jobs);
+    } else if feed.data_delta {
+        let previous = cached
+            .as_ref()
+            .filter(|cached| cached.feed.data_tag.is_some() && feed.data_tag.is_some())
+            .ok_or_else(super::protocol_error)?;
+        let mut ids = BTreeSet::new();
+        for copy in feed.copies.iter() {
+            ids.insert(
+                copy["id"]
+                    .as_str()
+                    .ok_or_else(super::protocol_error)?
+                    .to_owned(),
+            );
+        }
+        for job in feed
+            .jobs
+            .iter()
+            .chain(previous.feed.jobs.iter().filter(|job| {
+                job["id"]
+                    .as_str()
+                    .is_some_and(|id| feed.removed_jobs.iter().any(|removed| removed == id))
+            }))
+        {
+            ids.insert(
+                job["copy_id"]
+                    .as_str()
+                    .ok_or_else(super::protocol_error)?
+                    .to_owned(),
+            );
+        }
+        merge_catalog(
+            &mut feed.copies,
+            &previous.feed.copies,
+            &feed.removed_copies,
+        )?;
+        merge_catalog(&mut feed.jobs, &previous.feed.jobs, &feed.removed_jobs)?;
+        import_ids = Some(ids);
+    }
     db.maintenance(|conn| {
+        if let Some(tag) = &feed.expiry_tag {
+            let value = serde_json::to_string(&(&remote.binding.url,&remote.binding.instance_id,&remote.binding.epoch,&remote.binding.device_id,tag))
+                .map_err(super::super::invalid_response)?;
+            conn.execute("INSERT INTO app_settings(key,value) VALUES('sync-image-expiry',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE app_settings.value IS NOT excluded.value",[value])?;
+        } else {
+            conn.execute("DELETE FROM app_settings WHERE key='sync-image-expiry'",[])?;
+        }
+        if !feed.data_unchanged {
         conn.execute("DELETE FROM image_gc_remote WHERE instance_id<>?1 OR epoch<>?2",params![remote.binding.instance_id,remote.binding.epoch])?;
-        for copy in &feed.copies {
+        for id in &feed.removed_copies {
+            conn.execute("DELETE FROM image_gc_remote WHERE copy_id=?1", [id])?;
+        }
+        for copy in feed.copies.iter().filter(|copy| import_ids.as_ref().is_none_or(|ids| copy["id"].as_str().is_some_and(|id| ids.contains(id)))) {
             let hash=copy["sha256"].as_str().filter(|h|valid_hash(h)).ok_or_else(super::protocol_error)?;
             let id=copy["id"].as_str().ok_or_else(super::protocol_error)?;
             let state=copy["state"].as_str().ok_or_else(super::protocol_error)?;
@@ -203,18 +312,101 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
                 }])?;
         }
         // Resolve live replacements after importing the whole feed, independent of UUID order.
+        if import_ids.as_ref().is_none_or(|ids| !ids.is_empty()) {
         conn.execute("UPDATE asset_locations AS l SET (object_key,public_url,content_sha256)=(SELECT c.object_key,c.public_url,c.content_sha256 FROM image_public_copies c WHERE c.sha256=l.sha256 AND c.profile_id=l.storage_profile_id AND c.state='live' ORDER BY c.id LIMIT 1),uploaded_at=?1,deleted_at=NULL WHERE l.deleted_at IS NOT NULL AND EXISTS(SELECT 1 FROM image_public_copies c WHERE c.sha256=l.sha256 AND c.profile_id=l.storage_profile_id AND c.state='live')",[crate::db::now()])?;
+        }
+        }
         for candidate in &feed.candidates {
             let hash=candidate["sha256"].as_str().filter(|h|valid_hash(h)).ok_or_else(super::protocol_error)?;
             conn.execute("INSERT INTO image_gc_barriers VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(sha256) DO UPDATE SET instance_id=excluded.instance_id,epoch=excluded.epoch,round_id=excluded.round_id,revision=excluded.revision,cursor=excluded.cursor",
                 params![hash,remote.binding.instance_id,remote.binding.epoch,feed.round_id,feed.revision,feed.cursor])?;
+            if feed.data_unchanged || feed.data_delta {
+                conn.execute("UPDATE image_gc_remote SET payload_json=json_set(payload_json,'$.roundId',?2) WHERE copy_id=?1",
+                    params![candidate["id"].as_str().ok_or_else(super::protocol_error)?,feed.round_id])?;
+            }
         }
         Ok(())
     })?;
-    *remote.sync.image_gc_feed.lock().expect("image GC cache lock poisoned") = etag.map(|etag| CachedFeed {
-        workspace, server: remote.base.clone(), identity, etag, feed: feed.clone(),
+    *remote
+        .sync
+        .image_gc_feed
+        .lock()
+        .expect("image GC cache lock poisoned") = etag.map(|etag| CachedFeed {
+        workspace,
+        server: remote.base.clone(),
+        identity,
+        etag,
+        feed: feed.clone(),
+        checkpoint: cached.and_then(|cached| cached.checkpoint),
     });
     Ok(feed)
+}
+
+fn merge_catalog(
+    items: &mut Arc<Vec<Value>>,
+    previous: &Arc<Vec<Value>>,
+    removed: &[String],
+) -> Result<()> {
+    if items.is_empty() && removed.is_empty() {
+        *items = Arc::clone(previous);
+        return Ok(());
+    }
+    let mut merged: Vec<Value> = previous
+        .iter()
+        .filter(|item| {
+            !item["id"]
+                .as_str()
+                .is_some_and(|id| removed.iter().any(|removed| removed == id))
+        })
+        .cloned()
+        .collect();
+    let mut positions = BTreeMap::new();
+    for (index, item) in merged.iter().enumerate() {
+        positions.insert(
+            item["id"]
+                .as_str()
+                .ok_or_else(super::protocol_error)?
+                .to_owned(),
+            index,
+        );
+    }
+    for item in items.iter() {
+        let id = item["id"].as_str().ok_or_else(super::protocol_error)?;
+        if let Some(index) = positions.get(id) {
+            merged[*index] = item.clone();
+        } else {
+            positions.insert(id.to_owned(), merged.len());
+            merged.push(item.clone());
+        }
+    }
+    *items = Arc::new(merged);
+    Ok(())
+}
+
+fn expiry_retained(job: &Value, tag: Option<&str>, timestamp: i64) -> bool {
+    job["restored_copy_id"].is_null()
+        && tag.is_some_and(|tag| {
+            job["expiryCheck"]["stamp"].as_str() == Some(tag)
+                && job["expiryCheck"]["retryAt"]
+                    .as_i64()
+                    .is_some_and(|due| due > timestamp)
+        })
+}
+
+pub(crate) fn retained_public_expiry(db: &Workspace, copy_id: &str) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    db.read(|conn| {
+        let saved = conn.query_row("SELECT s.value,r.payload_json,b.url,b.instance_id,b.epoch,b.device_id
+            FROM app_settings s CROSS JOIN sync_binding b CROSS JOIN image_gc_remote r
+            WHERE s.key='sync-image-expiry' AND r.copy_id=?1 AND r.instance_id=b.instance_id AND r.epoch=b.epoch",[copy_id],|row| {
+            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?))
+        }).optional()?;
+        let Some((saved,payload,url,instance,epoch,device)) = saved else {return Ok(false)};
+        let (old_url,old_instance,old_epoch,old_device,tag): (String,String,String,String,String) = serde_json::from_str(&saved).map_err(super::super::invalid_response)?;
+        if old_url!=url || old_instance!=instance || old_epoch!=epoch || old_device!=device {return Ok(false)}
+        let payload: Value = serde_json::from_str(&payload).map_err(super::super::invalid_response)?;
+        Ok(expiry_retained(&payload["job"],Some(&tag),crate::db::now()))
+    })
 }
 
 async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result<()> {
@@ -232,18 +424,48 @@ async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result
     if progress(db)?.2 != feed.cursor {
         return Ok(());
     }
-    match post(
-        remote,
-        "checkpoint",
-        json!({"roundId":feed.round_id,"revision":feed.revision,"cursor":feed.cursor,
+    let workspace = db.read(crate::db::workspace_id)?;
+    let acknowledged = remote
+        .sync
+        .image_gc_feed
+        .lock()
+        .expect("image GC cache lock poisoned")
+        .as_ref()
+        .filter(|cached| cached.matches(&workspace, remote))
+        .and_then(|cached| cached.checkpoint.as_ref())
+        .is_some_and(|ack| feed.etag.as_deref() == Some(&ack.etag) && roots == ack.roots);
+    if !acknowledged {
+        match post(
+            remote,
+            "checkpoint",
+            json!({"roundId":feed.round_id,"revision":feed.revision,"cursor":feed.cursor,
         "capability":1,"complete":true,"barrierPersisted":true,"roots":roots}),
-    )
-    .await
-    {
-        // Ordinary sync or another device can invalidate the fetched round. A later
-        // sync will acknowledge a new round; never delete against this stale one.
-        Err(error) if error.code() == "SYNC_GC_CHECKPOINT_STALE" => return Ok(()),
-        result => { result?; }
+        )
+        .await
+        {
+            // Ordinary sync or another device can invalidate the fetched round. A later
+            // sync will acknowledge a new round; never delete against this stale one.
+            Err(error) if error.code() == "SYNC_GC_CHECKPOINT_STALE" => return Ok(()),
+            result => {
+                result?;
+            }
+        }
+        if let Some(etag) = &feed.etag {
+            let mut cache = remote
+                .sync
+                .image_gc_feed
+                .lock()
+                .expect("image GC cache lock poisoned");
+            if let Some(cached) = cache
+                .as_mut()
+                .filter(|cached| cached.matches(&workspace, remote) && cached.etag == *etag)
+            {
+                cached.checkpoint = Some(Arc::new(CheckpointAck {
+                    etag: etag.clone(),
+                    roots,
+                }));
+            }
+        }
     }
     for candidate in &feed.candidates {
         let copy = feed
@@ -273,7 +495,7 @@ async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result
         }
         break;
     }
-    for job in &feed.jobs {
+    for job in feed.jobs.iter() {
         let Some(copy) = feed
             .copies
             .iter()
@@ -295,6 +517,9 @@ async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result
                 .as_i64()
                 .is_some_and(|due| due <= crate::db::now())
         {
+            if expiry_retained(job, feed.expiry_tag.as_deref(), crate::db::now()) {
+                continue;
+            }
             match post(remote, "expire", json!({"jobId":job["id"]})).await {
                 Err(error) if error.code() == "SYNC_GC_RETAINED" => continue,
                 result => {

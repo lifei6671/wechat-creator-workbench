@@ -539,6 +539,7 @@ impl Assets {
     }
 
     async fn expire_public(&self, db: &Workspace, copy: &Copy) -> Result<()> {
+        if copy.remote && crate::sync::contents::retained_public_expiry(db,&copy.id)? { return Ok(()); }
         let eligible=db.read(|conn|Ok(conn.query_row("SELECT expires_at<=?2 AND state IN ('removed','superseded','expiring','expired') FROM image_public_copies WHERE id=?1",params![copy.id,now()],|row|row.get::<_,Option<bool>>(0))?.unwrap_or(false)))?;
         if !eligible {
             return Ok(());
