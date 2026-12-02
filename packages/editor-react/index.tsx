@@ -15,7 +15,7 @@ import DOMPurify from "dompurify";
 import { CaseSensitive, ChevronDown, ChevronRight, ChevronUp, Regex, Replace, ReplaceAll, WholeWord, X } from "lucide-react";
 import { SearchQuery, type SearchResult } from "prosemirror-search";
 import { runCommand, textEditingScope, type EditorCommand } from "./commands";
-import { clipboardMarkdownCtx, hrefPattern, richCommonmark, richSchema } from "./schema";
+import { hrefPattern, richCommonmark, richSchema } from "./schema";
 import { imageContext, imagePattern, imageReplacement, prepareImageContext, type EditorImages, type ImageContext } from "./image-view";
 import { editorPresentation, foldedSections, showContextCaret } from "./presentation";
 import { editorOutline, lastBodyBlock } from "./outline";
@@ -188,15 +188,9 @@ function mapRange(range: Range, tr: Transaction): Range | undefined {
   return { from, to };
 }
 
-function markdownSlice(editor: Editor, text: string, clipboard = false) {
+function markdownSlice(editor: Editor, text: string) {
   if (!text) return Slice.empty;
-  return editor.action(ctx => {
-    const parse = ctx.get(parserCtx);
-    if (!clipboard) return Slice.maxOpen(parse(text).content, false);
-    ctx.set(clipboardMarkdownCtx, true);
-    try { return Slice.maxOpen(parse(text).content, false); }
-    finally { ctx.set(clipboardMarkdownCtx, false); }
-  });
+  return editor.action(ctx => Slice.maxOpen(ctx.get(parserCtx)(text).content, false));
 }
 
 function unlinkFootnoteNames(tr: Transform, ranges: { from: number; to: number }[]) {
@@ -309,7 +303,7 @@ function htmlSlice(view: EditorView, html: string) {
 }
 
 function clipboardSlice(editor: Editor, view: EditorView, payload: ClipboardContent, plainText?: boolean) {
-  if (typeof payload === "string") return plainText ? plainSlice(view, payload) : markdownSlice(editor, payload, true);
+  if (typeof payload === "string") return plainText ? plainSlice(view, payload) : markdownSlice(editor, payload);
   const rich = htmlSlice(view, payload.html);
   if (!payload.text) return rich;
   if (plainText) return plainSlice(view, payload.text);
@@ -320,7 +314,7 @@ function clipboardSlice(editor: Editor, view: EditorView, payload: ClipboardCont
   const block = rich.content.firstChild;
   const code = rich.content.childCount === 1 && block?.type.name === "code_block";
   const codeLanguage = code ? String(block.attrs.language ?? "").toLowerCase() : "";
-  if (codeLanguage === "md" || codeLanguage === "markdown") return markdownSlice(editor, payload.text, true);
+  if (codeLanguage === "md" || codeLanguage === "markdown") return markdownSlice(editor, payload.text);
   if (codeLanguage) return rich;
   let htmlParagraphs = true;
   rich.content.forEach(node => { htmlParagraphs &&= node.type.name === "paragraph"; });
@@ -332,7 +326,7 @@ function clipboardSlice(editor: Editor, view: EditorView, payload: ClipboardCont
     semanticHtml ||= (node.isInline && node.isAtom && !node.isText && node.type.name !== "hardbreak")
       || node.marks.some(mark => mark.type.name === "link" || mark.type.name === "inlineCode");
   });
-  const markdown = markdownSlice(editor, payload.text, true);
+  const markdown = markdownSlice(editor, payload.text);
   if (styled || semanticHtml) {
     let hasFootnote = false;
     markdown.content.descendants(node => {
@@ -785,7 +779,6 @@ export function MarkdownEditor(props: Props) {
 
     const editor = Editor.make()
       .config(ctx => {
-        ctx.inject(clipboardMarkdownCtx);
         ctx.set(rootCtx, element);
         ctx.set(defaultValueCtx, value);
         ctx.update(editorViewOptionsCtx, options => ({

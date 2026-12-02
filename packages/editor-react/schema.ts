@@ -1,5 +1,4 @@
 import { parserCtx, serializerCtx } from "@milkdown/kit/core";
-import { createSlice } from "@milkdown/kit/ctx";
 import { blockContainerTypes, blockquoteSchema, commonmark, htmlSchema, imageSchema, remarkHtmlTransformer } from "@milkdown/kit/preset/commonmark";
 import { footnoteDefinitionSchema, footnoteReferenceSchema, tableCellSchema, tableHeaderSchema } from "@milkdown/kit/preset/gfm";
 import { markRule } from "@milkdown/kit/prose";
@@ -13,17 +12,15 @@ import remarkMath from "remark-math";
 import { renderMarkdown, sanitizeRenderedMarkdown } from "../markdown-core";
 import { readCalloutMarker } from "../markdown-core/callouts";
 import { editorIconButton, imageView, type EditorImages } from "./image-view";
-import { documentLinkFootnotes, sentencePunctuation } from "./link-footnotes";
+import { documentLinkFootnotes } from "./link-footnotes";
 
 export const hrefPattern = /^(?:https?:\/\/|mailto:|#)/i;
 export const richCommonmark = commonmark.filter(plugin => !remarkHtmlTransformer.includes(plugin));
-export const clipboardMarkdownCtx = createSlice(false, "clipboardMarkdown");
 
 type Tree = {
   type: string;
   value?: unknown;
   disclosureHeader?: string;
-  url?: string;
   children?: Tree[];
   literalCallout?: boolean;
   position?: { start: { offset?: number }; end: { offset?: number } };
@@ -34,23 +31,15 @@ type Tree = {
 const richNodes = $remark("workbenchRichNodes", ctx =>
   () => (tree: Tree, file: { value: unknown }) => {
     const source = String(file.value);
-    const isClipboard = ctx.get(clipboardMarkdownCtx);
     const containers = ctx.get(blockContainerTypes.key);
     const nestedFootnotes: Tree[] = [];
     const visit = (parent: Tree) => {
       if (!parent.children) return;
-      if (isClipboard) parent.children = parent.children.flatMap((child, index, siblings) => {
+      parent.children = parent.children.flatMap(child => {
         const start = child.position?.start.offset;
-        const end = child.position?.end.offset;
-        const url = child.url;
-        if (child.type !== "link" || !url || start === undefined || end === undefined || source.slice(start, end) !== url) return [child];
-        const boundary = url.search(sentencePunctuation);
-        // An implicit URL in pasted prose can absorb the rest of a Chinese sentence. Keep explicit and standalone URLs intact.
-        const previous = siblings[index - 1];
-        const prose = previous?.type === "text" && typeof previous.value === "string" && previous.value.split(/\r?\n/).at(-1)?.trim();
-        if (boundary < 0 || !/[。！？；]$/.test(url) || !prose) return [child];
-        const address = url.slice(0, boundary);
-        return [{ ...child, url: address, children: [{ type: "text", value: address }] }, { type: "text", value: url.slice(boundary) }];
+        // GFM also parses bare URLs and emails as links. Keep only explicit Markdown link syntax.
+        if (child.type !== "link" || start !== undefined && (source[start] === "<" || source[start] === "[")) return [child];
+        return child.children!;
       });
       parent.children = parent.children.filter(child => {
         if (parent.type === "tableCell" && child.type === "html" && /^<br\s*\/?>$/i.test(String(child.value))) {
