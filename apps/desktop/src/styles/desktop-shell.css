@@ -399,6 +399,8 @@
   background: var(--panel-bg); container-type: inline-size;
 }
 .timeline-heading { flex: none; padding-inline: 8px 24px; }
+.timeline-heading > .button-strip { flex: none; }
+.timeline-heading .timeline-status-filter[aria-pressed="true"] { color: var(--accent-11); background: var(--accent-3); }
 .timeline-folder-title { display: flex; align-items: center; min-width: 0; gap: 6px; padding-inline-start: 8px; }
 .timeline-folder-title > .sidebar-toggle { margin: 0; }
 .timeline-folder-title > svg { flex: none; color: var(--text-muted); }

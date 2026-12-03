@@ -102,6 +102,7 @@ export const entrySortOrders = ["name", "nameDesc", "updated", "updatedAsc", "cr
 export type EntrySortOrder = typeof entrySortOrders[number];
 export type TimelineSelection = { kind: "folder" | "tag"; id: string } | { kind: "root" | "untagged" };
 export interface EntryFilter {
+  status?: EntryStatus;
   sort?: EntrySortOrder | "relevance";
   pinned?: boolean;
   timelineScope?: TimelineSelection;

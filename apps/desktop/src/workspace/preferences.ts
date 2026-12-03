@@ -1,4 +1,4 @@
-import { entrySortOrders, type TimelineSelection } from "../../../../packages/shared-types";
+import { entrySortOrders, statuses, type EntryStatus, type TimelineSelection } from "../../../../packages/shared-types";
 import { persist } from "../ui";
 import type { ViewMode } from "./Document";
 import type { Section } from "./Explorer";
@@ -100,6 +100,7 @@ export function saveWorkspaceLayout(layout: WorkspaceLayout) {
 
 type WorkspaceNavigation = {
   categoryId?: string;
+  timelineStatus?: EntryStatus;
   timelineSelection: TimelineSelection;
   includeTimelineChildren: boolean;
   query: string;
@@ -108,13 +109,14 @@ type WorkspaceNavigation = {
 const navigationKey = (workspaceId: string) => `workspace-navigation:${workspaceId}`;
 
 export function readWorkspaceNavigation(workspaceId: string): WorkspaceNavigation {
-  const { categoryId, timelineSelection, includeTimelineChildren, query, caseSensitive } = record(readPreference(navigationKey(workspaceId)));
+  const { categoryId, timelineSelection, timelineStatus, includeTimelineChildren, query, caseSensitive } = record(readPreference(navigationKey(workspaceId)));
   const { kind, id } = record(timelineSelection);
   const selection: TimelineSelection = (kind === "folder" || kind === "tag") && typeof id === "string" ? { kind, id }
     : { kind: kind === "untagged" ? kind : "root" };
   return {
     categoryId: typeof categoryId === "string" ? categoryId : undefined,
     timelineSelection: selection,
+    timelineStatus: statuses.article.find(status => status === timelineStatus),
     includeTimelineChildren: includeTimelineChildren !== false,
     query: typeof query === "string" ? query : "",
     caseSensitive: caseSensitive === true,

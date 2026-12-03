@@ -352,6 +352,41 @@ fn timeline_projects_previews_and_pages_a_folder_by_updated_time() {
 }
 
 #[test]
+fn timeline_status_filter_applies_to_pins_and_pagination() {
+    let db = memory();
+    let mut ready_pin = None;
+    for status in ["draft", "ready", "published", "archived", "ready", "ready", "ready", "ready"] {
+        let mut fields = article(status, "正文");
+        fields.status = status.into();
+        let entry = db.create_entry(Kind::Article, Some(fields), None).unwrap();
+        if ready_pin.is_none() && status == "ready" {
+            db.set_timeline_entry_pinned(&entry.row.id, &TimelineSelection::Root, true).unwrap();
+            ready_pin = Some(entry.row.id);
+        }
+    }
+    let page = |pinned, offset| db.entries(serde_json::from_value(serde_json::json!({
+        "kind": "article", "status": "ready", "exactCategory": true,
+        "timelineScope": { "kind": "root" }, "pinned": pinned,
+        "sort": "created", "deleted": false, "offset": offset, "limit": 2,
+        "includePreview": true,
+    })).unwrap()).unwrap();
+    let pinned = page(true, 0);
+    assert_eq!(pinned.items.len(), 1);
+    assert_eq!(Some(&pinned.items[0].id), ready_pin.as_ref());
+    let first = page(false, 0);
+    let second = page(false, 2);
+    assert_eq!(first.items.len(), 2);
+    assert_eq!(first.next_offset, Some(2));
+    assert_eq!(second.items.len(), 2);
+    assert_eq!(second.next_offset, None);
+    for item in first.items.iter().chain(&second.items) {
+        assert_eq!(item.status, "ready");
+        assert_ne!(Some(&item.id), ready_pin.as_ref());
+    }
+    assert!(first.items.iter().all(|item| second.items.iter().all(|other| item.id != other.id)));
+}
+
+#[test]
 fn workspace_search_matches_persisted_scopes_before_pagination() {
     let db = memory();
     let root = db.save_category(None, None, "Notes", None, None).unwrap();

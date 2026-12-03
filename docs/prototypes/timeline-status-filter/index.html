@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>时间流发布状态筛选</title><link rel="icon" href="data:,">
+  <style>
+    :root { color-scheme:light; --gray-1:#fcfcfd; --gray-3:#f0f0f3; --gray-6:#d9d9e0; --gray-8:#b9bbc6; --gray-11:#60646c; --gray-12:#1c2024; --sand-2:#f9f9f8; --sand-4:#e9e8e6; --indigo-3:#e9edff; --indigo-8:#8da4ef; --indigo-11:#3a5bc7; --green-11:#218358; --amber-11:#ab6400; }
+    :root[data-theme="dark"] { color-scheme:dark; --gray-1:#111113; --gray-3:#212225; --gray-6:#363a3f; --gray-8:#5a6169; --gray-11:#b0b4ba; --gray-12:#edeef0; --sand-2:#191918; --sand-4:#2a2a28; --indigo-3:#182449; --indigo-8:#3e63dd; --indigo-11:#9eb1ff; --green-11:#3dd68c; --amber-11:#ffca16; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--gray-3); color:var(--gray-12); font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif; }
+    button { font:inherit; color:inherit; border:0; background:none; cursor:pointer; }
+    button:focus-visible { outline:.5px solid var(--indigo-8); outline-offset:-.5px; }
+    [hidden] { display:none!important; }
+    svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+    .demo { max-width:950px; padding:24px 0 16px; margin:0 auto; display:flex; align-items:center; justify-content:space-between; }
+    .demo h1 { margin:0; font-size:16px; font-weight:600; }
+    .demo p { margin:4px 0 0; color:var(--gray-11); font-size:12px; }
+    .theme { padding:4px 12px; height:32px; border:.5px solid var(--gray-8); border-radius:4px; }
+    .workbench { display:flex; width:min(950px,calc(100vw - 48px)); height:640px; margin:0 auto 24px; border:.5px solid var(--gray-8); border-radius:6px; overflow:hidden; background:var(--gray-1); }
+    .directories { width:218px; flex:none; background:var(--sand-2); border-right:.5px solid var(--gray-6); }
+    .chrome { height:40px; display:flex; gap:8px; align-items:center; padding:0 12px; background:var(--sand-2); border-bottom:.5px solid var(--gray-6); color:var(--gray-11); }
+    .chrome .current { color:var(--gray-12); background:var(--sand-4); padding:6px; width:30px; height:30px; border-radius:4px; }
+    .directory-label { font-size:12px; color:var(--gray-11); padding:20px 16px 8px; }
+    .folder { height:34px; margin:0 8px; padding:0 12px; display:flex; align-items:center; gap:8px; }
+    .folder.selected { background:var(--sand-4); border-radius:4px; }
+    .folder small { margin-left:auto; color:var(--gray-11); font-size:12px; }
+    .timeline { width:416px; flex:none; border-right:.5px solid var(--gray-6); }
+    .heading { height:40px; padding:0 16px; display:flex; align-items:center; gap:6px; position:relative; }
+    .heading h2 { margin:0; font-size:14px; font-weight:600; flex:1; }
+    .tools { display:flex; gap:4px; align-items:center; }
+    .icon { width:30px; height:30px; padding:0; display:grid; place-items:center; border-radius:4px; color:var(--gray-11); }
+    .icon:hover { background:var(--gray-3); color:var(--gray-12); }
+    .icon[aria-pressed="true"] { color:var(--indigo-11); background:var(--indigo-3); }
+    .icon[aria-expanded="true"] { background:var(--gray-3); }
+    .menu { position:absolute; right:16px; top:42px; z-index:2; width:164px; padding:4px; border:.5px solid var(--gray-8); border-radius:6px; background:var(--gray-1); }
+    .menu button { width:100%; height:32px; display:flex; gap:8px; align-items:center; padding:0 8px; text-align:left; border-radius:4px; font-size:14px; }
+    .menu button:hover,.menu button:focus-visible { background:var(--indigo-3); color:var(--indigo-11); outline:none; }
+    .menu .check { width:14px; height:14px; visibility:hidden; }
+    .menu [aria-checked="true"] .check { visibility:visible; }
+    .menu hr { margin:4px; border:0; border-top:.5px solid var(--gray-6); }
+    .group-label { margin:0; padding:12px 20px 4px; font-size:12px; color:var(--gray-11); font-weight:600; }
+    .entry { padding:12px 20px; border-bottom:.5px solid var(--gray-6); }
+    .entry h3 { margin:0; font-size:14px; font-weight:600; }
+    .entry p { margin:6px 0 10px; font-size:12px; color:var(--gray-11); }
+    .metadata { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--gray-11); }
+    .status { padding:0 4px; border:.5px solid var(--gray-8); border-radius:3px; }
+    .status[data-status="ready"] { color:var(--amber-11); }
+    .status[data-status="published"] { color:var(--green-11); }
+    .editor { flex:1; min-width:0; }
+    .editor .chrome { color:var(--gray-12); font-size:12px; }
+    .empty-editor { height:100%; display:grid; place-content:center; padding:24px; color:var(--gray-11); }
+  </style>
+</head>
+<body>
+  <svg hidden><defs>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2Z"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+    <symbol id="filter-icon" viewBox="0 0 24 24"><path d="M22 3H2l8 9.5V20l4 2V12.5Z"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  </defs></svg>
+  <header class="demo"><div><h1>发布状态筛选</h1><p>点击文章列表右上角的筛选图标，切换发布状态。</p></div><button class="theme" id="theme">深色</button></header>
+  <main class="workbench">
+    <aside class="directories"><div class="chrome"><svg><use href="#folder"/></svg><svg class="current"><use href="#list"/></svg></div>
+      <div class="directory-label">目录</div><div class="folder"><svg><use href="#folder"/></svg>根目录<small>3</small></div>
+      <div class="folder selected"><svg><use href="#folder"/></svg>文章<small>12</small></div><div class="folder"><svg><use href="#folder"/></svg>参考资料<small>6</small></div>
+      <div class="directory-label">标签</div><div class="folder">公众号<small>8</small></div>
+    </aside>
+    <section class="timeline" aria-label="文章时间流"><div class="chrome"></div>
+      <div class="heading"><svg><use href="#folder"/></svg><h2>文章</h2><div class="tools">
+        <span class="icon" title="包含子目录" aria-hidden="true"><svg><use href="#layers"/></svg></span>
+        <button id="filter" class="icon" aria-label="发布状态：全部状态" title="发布状态：全部状态" aria-haspopup="menu" aria-expanded="false" aria-pressed="false"><svg><use href="#filter-icon"/></svg></button>
+      </div>
+      <div id="menu" class="menu" role="menu" aria-label="发布状态" hidden>
+        <button role="menuitemradio" aria-checked="true" data-status="all"><svg class="check"><use href="#check"/></svg>全部状态</button><hr>
+        <button role="menuitemradio" aria-checked="false" data-status="draft"><svg class="check"><use href="#check"/></svg>草稿</button>
+        <button role="menuitemradio" aria-checked="false" data-status="ready"><svg class="check"><use href="#check"/></svg>待发布</button>
+        <button role="menuitemradio" aria-checked="false" data-status="published"><svg class="check"><use href="#check"/></svg>已发布</button>
+        <button role="menuitemradio" aria-checked="false" data-status="archived"><svg class="check"><use href="#check"/></svg>已归档</button>
+      </div></div>
+      <div id="entries"></div>
+    </section>
+    <section class="editor"><div class="chrome">写作工作区</div><div class="empty-editor">选择文章开始写作</div></section>
+  </main>
+  <script>
+    const labels = { all:'全部状态', draft:'草稿', ready:'待发布', published:'已发布', archived:'已归档' };
+    const articles = [
+      { title:'把灵感变成一篇文章', summary:'从一个真实的问题开始，留下值得继续写的线索。', status:'draft', pinned:true },
+      { title:'这个月的内容规划', summary:'整理近期选题，把准备发布的文章集中起来。', status:'ready' },
+      { title:'持续记录的小习惯', summary:'给每条记录一个能重新找到它的位置。', status:'published' },
+      { title:'去年的写作记录', summary:'已经完成整理的旧文与素材。', status:'archived' },
+    ];
+    const filter = document.querySelector('#filter'), menu = document.querySelector('#menu');
+    const options = [...menu.querySelectorAll('[role=menuitemradio]')];
+    let status = 'all';
+    function render() {
+      const selected = articles.filter(article => status === 'all' || article.status === status);
+      const parent = document.querySelector('#entries'); parent.replaceChildren();
+      for (const pinned of [true,false]) {
+        const items = selected.filter(article => !!article.pinned === pinned); if (!items.length) continue;
+        const group = document.createElement('section'); const heading = document.createElement('h3'); heading.className = 'group-label'; heading.textContent = pinned ? '已固定' : '今天'; group.append(heading);
+        for (const item of items) {
+          const row = document.createElement('article'); row.className = 'entry';
+          const title = document.createElement('h3'); title.textContent = item.title;
+          const copy = document.createElement('p'); copy.textContent = item.summary;
+          const meta = document.createElement('div'); meta.className = 'metadata'; const state = document.createElement('span'); state.className = 'status'; state.dataset.status = item.status; state.textContent = labels[item.status]; meta.append(state,document.createTextNode('10:24')); row.append(title,copy,meta); group.append(row);
+        } parent.append(group);
+      }
+      filter.setAttribute('aria-pressed',String(status !== 'all'));
+      filter.title = '发布状态：'+labels[status]; filter.setAttribute('aria-label',filter.title);
+      options.forEach(option => option.setAttribute('aria-checked',String(option.dataset.status === status)));
+    }
+    function close(focus = false) { menu.hidden = true; filter.setAttribute('aria-expanded','false'); if (focus) filter.focus(); }
+    filter.onclick = () => { const open = menu.hidden; menu.hidden = !open; filter.setAttribute('aria-expanded',String(open)); if (open) options.find(option => option.dataset.status === status).focus(); };
+    options.forEach(option => option.onclick = () => { status = option.dataset.status; render(); close(true); });
+    menu.onkeydown = event => {
+      const index = options.indexOf(document.activeElement);
+      if (event.key === 'Escape') { event.preventDefault(); close(true); }
+      if (['ArrowDown','ArrowUp','Home','End'].includes(event.key)) { event.preventDefault(); options[event.key === 'Home' ? 0 : event.key === 'End' ? options.length-1 : (index+(event.key === 'ArrowDown' ? 1 : -1)+options.length)%options.length].focus(); }
+    };
+    document.addEventListener('pointerdown',event => { if (!menu.contains(event.target) && !filter.contains(event.target)) close(); });
+    document.querySelector('#theme').onclick = event => { const dark = document.documentElement.dataset.theme !== 'dark'; document.documentElement.dataset.theme = dark ? 'dark' : 'light'; event.target.textContent = dark ? '浅色' : '深色'; };
+    render();
+  </script>
+</body></html>

@@ -37,7 +37,8 @@ desktop.importDocument = async (file, categoryId) => {
   return { entry, unavailableImages: file.name.startsWith("images") ? 1 : 0 };
 };
 desktop.entries = async filter => ({ items: filter.pinned ? [] : [...createdEntries, article,
-  ...(new URLSearchParams(location.search).has("statuses") ? [{ ...second, status: "ready" as const }, { ...article, id: "published", title: "已经发布的文章", status: "published" as const }] : [second])], nextOffset: null });
+  ...(new URLSearchParams(location.search).has("statuses") ? [{ ...second, status: "ready" as const }, { ...article, id: "published", title: "已经发布的文章", status: "published" as const }] : [second])]
+  .filter(row => !filter.status || row.status === filter.status), nextOffset: null });
 desktop.entry = async id => createdEntries.find(entry => entry.id === id) ?? (id === second.id ? second : article);
 
 let created = 0;

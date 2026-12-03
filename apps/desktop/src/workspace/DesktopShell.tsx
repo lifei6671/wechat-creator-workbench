@@ -151,6 +151,7 @@ export function DesktopShell() {
   const [page, setPage] = useState<EntryPage | null>(null);
   const [categoryId, setCategoryId] = useState<string>();
   const [timelineSelection, setTimelineSelection] = useState<TimelineSelection>({ kind: "root" });
+  const [timelineStatus, setTimelineStatus] = useState<EntryFilter["status"]>();
   const [timelineDirectory, setTimelineDirectory] = useState<TimelineDirectory>(initialLayout.timelineDirectory);
   const directoryMode = useRef(timelineDirectory);
   const [includeTimelineChildren, setIncludeTimelineChildren] = useState(true);
@@ -597,13 +598,14 @@ export function DesktopShell() {
     setQuery(saved.query);
     setCaseSensitive(saved.caseSensitive);
     setIncludeTimelineChildren(saved.includeTimelineChildren);
+    setTimelineStatus(saved.timelineStatus);
     setNavigationWorkspace(library.workspaceId);
   }, [library, navigationWorkspace]);
   useEffect(() => {
     if (workspaceId && navigationWorkspace === workspaceId) {
-      saveWorkspaceNavigation(workspaceId, { categoryId, timelineSelection, includeTimelineChildren, query, caseSensitive });
+      saveWorkspaceNavigation(workspaceId, { categoryId, timelineSelection, timelineStatus, includeTimelineChildren, query, caseSensitive });
     }
-  }, [workspaceId, navigationWorkspace, categoryId, timelineSelection, includeTimelineChildren, query, caseSensitive]);
+  }, [workspaceId, navigationWorkspace, categoryId, timelineSelection, timelineStatus, includeTimelineChildren, query, caseSensitive]);
 
   const restoreTabs = useEffectEvent(async (workspaceId: string, isCurrent: () => boolean) => {
     try {
@@ -2500,6 +2502,7 @@ export function DesktopShell() {
                       explorerTree.current?.revealTimelineTag(id, keyboard && timelineTag?.id !== id);
                     }}
                     includeChildren={includeTimelineChildren} onIncludeChildren={setIncludeTimelineChildren}
+                    status={timelineStatus} onStatusChange={status => { ++viewIntent.current; setTimelineStatus(status); }}
                     onPin={(id, pinned, scope) => run(async () => {
                       await desktop.setEntryPinned(id, pinned, scope);
                       refresh();

@@ -120,6 +120,83 @@ function dropWorkspaceFiles(target: Element, names: string[]) {
   flushSync(() => target.dispatchEvent(event));
 }
 
+async function chooseTimelineStatus(label: string) {
+  flushSync(() => container.querySelector<HTMLButtonElement>(".timeline-status-filter")!
+    .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+  const option = await vi.waitFor(() => {
+    const option = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(item => item.textContent === label);
+    expect(option).toBeDefined(); return option!;
+  });
+  flushSync(() => option.click());
+  await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
+}
+
+it("filters timeline pins and pages by status before displaying results and resets pagination on changes", async () => {
+  const ready = Array.from({ length: 65 }, (_, index) => ({ ...entry(`ready-${index}`), status: "ready" as const, createdAt: index + 1 }));
+  const published = { ...entry("published"), status: "published" as const, createdAt: 1 };
+  const pins = [{ ...entry("pin-ready"), status: "ready" as const, pinned: true }, { ...entry("pin-draft"), pinned: true }];
+  vi.mocked(desktop.entries).mockImplementation(async filter => {
+    const rows = (filter.pinned ? pins : [...ready, published]).filter(row => !filter.status || row.status === filter.status);
+    const end = filter.offset + (filter.limit ?? 60);
+    return { items: rows.slice(filter.offset, end), nextOffset: rows.length > end ? end : null };
+  });
+  saveWorkspaceLayout({ section: "timeline", explorerOverride: true, timelineDirectory: "shown", focusMode: false, aiOpen: false });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector(".timeline-status-filter")).not.toBeNull());
+  await chooseTimelineStatus("待发布");
+  await vi.waitFor(() => {
+    expect(container.querySelector("#timeline-row-ready-59")).not.toBeNull();
+    expect(container.querySelector("#timeline-row-pin-draft")).toBeNull();
+  });
+  expect(container.querySelector("#timeline-row-pin-ready")).not.toBeNull();
+  expect(container.querySelector("#timeline-row-pin-draft")).toBeNull();
+  expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ status: "ready", pinned: true, timelineScope: { kind: "root" } }));
+  flushSync(() => container.querySelector<HTMLButtonElement>(".timeline-more")!.click());
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-ready-64")).not.toBeNull());
+  expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ status: "ready", offset: 60 }));
+  await chooseTimelineStatus("已发布");
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-published")).not.toBeNull());
+  expect(container.querySelector("#timeline-row-ready-0")).toBeNull();
+  expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ status: "published", offset: 0, limit: 60 }));
+  const calls = vi.mocked(desktop.entries).mock.calls.length;
+  await chooseTimelineStatus("已发布");
+  expect(vi.mocked(desktop.entries).mock.calls).toHaveLength(calls);
+  await chooseTimelineStatus("全部状态");
+  await vi.waitFor(() => expect(container.querySelector(".timeline-status-filter")?.getAttribute("aria-pressed")).toBe("false"));
+});
+
+it("restores the timeline status and combines it with later directory and tag navigation", async () => {
+  const library = await desktop.library();
+  vi.mocked(desktop.library).mockResolvedValue({ ...library, tags: [{ id: "wechat", name: "微信" }] });
+  localStorage.setItem(`workspace-navigation:${workspaceId}`, JSON.stringify({ timelineStatus: "ready" }));
+  saveWorkspaceLayout({ section: "timeline", explorerOverride: true, timelineDirectory: "shown", focusMode: false, aiOpen: false });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector(".timeline-status-filter")?.getAttribute("aria-label")).toBe("发布状态：待发布"));
+  flushSync(() => container.querySelector<HTMLButtonElement>("#folder-row-closed")!.click());
+  await vi.waitFor(() => expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ categoryId: "closed", status: "ready", pinned: false })));
+  flushSync(() => container.querySelector<HTMLButtonElement>("#timeline-tag-wechat")!.click());
+  await vi.waitFor(() => expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ tagIds: ["wechat"], status: "ready", pinned: false })));
+  expect(JSON.parse(localStorage.getItem(`workspace-navigation:${workspaceId}`)!).timelineStatus).toBe("ready");
+});
+
+it("keeps the latest status when an earlier status request completes later", async () => {
+  let releaseDraft!: () => void;
+  const draftGate = new Promise<void>(resolve => { releaseDraft = resolve; });
+  vi.mocked(desktop.entries).mockImplementation(async filter => {
+    if (filter.status === "draft") await draftGate;
+    return { items: filter.pinned ? [] : [entry(filter.status ?? "all")], nextOffset: null };
+  });
+  saveWorkspaceLayout({ section: "timeline", explorerOverride: true, timelineDirectory: "shown", focusMode: false, aiOpen: false });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-all")).not.toBeNull());
+  await chooseTimelineStatus("草稿");
+  await chooseTimelineStatus("已发布");
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-published")).not.toBeNull());
+  releaseDraft(); await act(async () => {});
+  expect(container.querySelector("#timeline-row-draft")).toBeNull();
+  expect(container.querySelector("#timeline-row-published")).not.toBeNull();
+});
+
 it.each(["同步已断开", "HTTP 429", "HTTP 500"])("imports documents locally while sync reports %s", async message => {
   vi.mocked(desktop.syncStatus).mockRejectedValue(new Error(message));
   vi.mocked(desktop.syncActivity).mockRejectedValue(new Error(message));
