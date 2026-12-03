@@ -1,0 +1,13 @@
+diff --git a/lib/coreBundle.js b/lib/coreBundle.js
+index 7d8468fd89fd4d292eade471c36e757c23cbec44..344289d047c456ec4e3a4f86ada557a35648f175 100644
+--- a/lib/coreBundle.js
++++ b/lib/coreBundle.js
+@@ -34428,6 +34428,8 @@ var init_chromiumSwitches = __esm({
+       "AutoDeElevate",
+       // See https://github.com/microsoft/playwright/issues/37714
+       "RenderDocument",
++      // Backport https://github.com/microsoft/playwright/pull/43605.
++      process.platform === "win32" && "TcpPortRandomizationWin",
+       // Prevents downloading optimization hints on startup.
+       "OptimizationHints",
+       // Disables forced sign-in in Edge.
