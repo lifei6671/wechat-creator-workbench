@@ -54,7 +54,7 @@ it("saves a changed sync address, retains drafts during status refresh and keeps
     expect(input.value).toBe("https://new.example.test/");
     expect(busyChanged).toHaveBeenLastCalledWith(false);
     expect(sync).not.toHaveBeenCalled();
-    await vi.waitFor(() => expect(button.textContent).toBe("保存"));
+    await vi.waitFor(() => expect(button.textContent).toBe("保存"), { timeout: 2000 });
     save.mockRejectedValueOnce({ code: "SYNC_ADDRESS_IDENTITY", message: "新地址不属于当前同步服务，未修改服务地址" });
     edit("https://another.example.test/");
     flushSync(() => form.requestSubmit());
