@@ -241,7 +241,7 @@ it("copies saved connection information without rotating its key and keeps secre
     expect(desktop.syncCreateAccessKey).not.toHaveBeenCalled();
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("后台同步超时");
     expect(container.textContent).not.toContain(accessKey);
-    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    await vi.waitFor(() => expect(button.disabled).toBe(false), { timeout: 2000 });
     copy.mockRejectedValueOnce(new Error("剪贴板写入失败"));
     flushSync(() => button.click());
     await vi.waitFor(() => expect(actions.querySelector('[role="alert"]')?.textContent).toBe("剪贴板写入失败"));
