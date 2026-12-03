@@ -113,6 +113,51 @@ function openTabs() {
   return [...container.querySelectorAll('.tabs [role="tab"]')].map(tab => tab.id.replace(/^tab-/, ""));
 }
 
+function dropWorkspaceFiles(target: Element, names: string[]) {
+  const files = names.map(name => new File(["正文"], name));
+  const event = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "dataTransfer", { value: { types: ["Files"], files, items: [] } });
+  flushSync(() => target.dispatchEvent(event));
+}
+
+it.each(["同步已断开", "HTTP 429", "HTTP 500"])("imports documents locally while sync reports %s", async message => {
+  vi.mocked(desktop.syncStatus).mockRejectedValue(new Error(message));
+  vi.mocked(desktop.syncActivity).mockRejectedValue(new Error(message));
+  const importDocument = vi.spyOn(desktop, "importDocument").mockImplementation(async (file, categoryId) => ({
+    entry: entry(file.name, categoryId), unavailableImages: 0,
+  }));
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")).not.toBeNull());
+  dropWorkspaceFiles(container.querySelector("#folder-row-closed")!, ["离线.md", "笔记.txt"]);
+  await vi.waitFor(() => expect(editorQueues.has("离线.md")).toBe(true));
+  expect(importDocument.mock.calls.map(([file, categoryId]) => [file.name, categoryId])).toEqual([["离线.md", "closed"], ["笔记.txt", "closed"]]);
+  expect(container.querySelector(".file-import-error [role=alert]")).toBeNull();
+});
+
+it("finishes the whole dropped batch before beginning native exit", async () => {
+  let requestExit!: () => void, release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const order: string[] = [];
+  vi.mocked(desktop.onExit).mockImplementation(async callback => { requestExit = callback; return () => {}; });
+  const begin = vi.spyOn(desktop, "beginExit").mockImplementation(async () => { order.push("begin"); });
+  const finish = vi.spyOn(desktop, "finishExit").mockImplementation(async () => { order.push("finish"); });
+  vi.spyOn(desktop, "cancelExit").mockResolvedValue();
+  vi.spyOn(desktop, "importDocument").mockImplementation(async (file, categoryId) => {
+    order.push(file.name);
+    if (file.name === "第一份.md") await pending;
+    return { entry: entry(file.name, categoryId), unavailableImages: 0 };
+  });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")).not.toBeNull());
+  dropWorkspaceFiles(container.querySelector("#folder-row-closed")!, ["第一份.md", "第二份.txt"]);
+  flushSync(() => requestExit());
+  await act(async () => {});
+  expect(begin).not.toHaveBeenCalled(); expect(finish).not.toHaveBeenCalled();
+  release();
+  await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+  expect(order).toEqual(["第一份.md", "第二份.txt", "begin", "finish"]);
+});
+
 it.each([undefined, "name"])("uses relevance by default and preserves saved search sort %s", async saved => {
   if (saved) localStorage.setItem("workspace-search-sort", JSON.stringify(saved));
   flushSync(() => root.render(<DesktopShell />));

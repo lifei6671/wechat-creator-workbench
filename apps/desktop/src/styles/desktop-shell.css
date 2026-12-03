@@ -83,6 +83,22 @@
 .divider:is(:hover, [data-separator="active"], :focus-visible)::after { border-color: var(--focus-color); }
 
 .explorer { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+[data-file-import-active] { outline: .5px solid var(--accent-7); outline-offset: -1px; background: var(--accent-3) !important; }
+.folder-row[data-file-import-active], .folder-select[data-file-import-active] { color: var(--accent-11); border-radius: var(--control-radius); }
+.folder-row[data-file-import-active] .folder-select { background: transparent; }
+.file-import-ghost {
+  position: fixed; inset: 0 auto auto 0; z-index: 50; width: 240px; pointer-events: none;
+  padding: 8px 12px; border: .5px solid var(--accent-7); border-radius: 6px;
+  background: var(--panel-bg); color: var(--text-main); font-size: var(--workspace-font);
+}
+.file-import-ghost > div { display: flex; align-items: center; gap: 8px; }
+.file-import-ghost svg { flex: none; }
+.file-import-ghost span, .file-import-ghost p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-import-ghost p { margin: 3px 0 0; color: var(--accent-11); font-size: var(--small-font); }
+.file-import-copy { margin-left: auto; color: var(--green-11); }
+.file-import-ghost[data-valid="false"] { border-color: var(--gray-8); }
+.file-import-ghost[data-valid="false"] p { color: var(--text-muted); }
+.file-import-error { flex: 0 0 36px; min-height: 36px; padding: 0 12px; overflow: auto; align-content: center; font-size: var(--small-font); }
 .directory-tools { position: relative; display: flex; flex: none; justify-content: center; align-items: center; gap: 10px; min-height: 36px; }
 .directory-tools > .chrome-icon { width: 28px; min-width: 28px; margin-inline: 0; }
 .directory-tools > .sidebar-toggle { position: absolute; inset-inline-end: calc(var(--navigation-divider-hit-inset) + 1px); }

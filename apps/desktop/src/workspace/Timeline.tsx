@@ -9,6 +9,7 @@ import { CoverThumbnail } from "./Assets";
 import { allEntries, BlankAreaMenu, ContentRow, type RowActions } from "./Explorer";
 import { folderIcons } from "./folder-icons";
 import { WindowDragRegion } from "./WindowTitle";
+import { FileImportError } from "./file-drop-import";
 
 const pageSize = 60;
 const dayLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric" });
@@ -51,7 +52,8 @@ function groupEntries(items: EntryRow[]) {
   return groups;
 }
 
-export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSelectTag, includeChildren, onIncludeChildren, onPin, revision, actions, sidebarToggle, navigation, directoryToggle, blankMenu }: {
+export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSelectTag, includeChildren, onIncludeChildren, onPin, revision, actions, sidebarToggle, navigation, directoryToggle, blankMenu, fileImportError }: {
+  fileImportError?: string;
   workspaceId: string | undefined;
   root: boolean;
   folder: Category | null;
@@ -205,7 +207,7 @@ export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSel
           onClick={() => onIncludeChildren(!includeChildren)}><Layers size={16} /></Tool>}
       </div>}
     <BlankAreaMenu label="文章区操作" actions={switching ? null : blankMenu}>
-      <div className="timeline-content" inert={switching} onContextMenu={event => {
+      <div className="timeline-content" data-file-import-folder={hasSelection && !tag && !untagged ? folder?.id ?? "" : undefined} inert={switching} onContextMenu={event => {
         if (event.target instanceof Element && event.target.closest("button, input")) event.preventDefault();
       }}>
         {hasSelection && <div ref={list} className="timeline-entries explorer-list-scroll" aria-busy={switching || pending} onPointerDown={event => {
@@ -225,6 +227,7 @@ export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSel
         </div>}
       </div>
     </BlankAreaMenu>
+    <FileImportError error={fileImportError} />
   </aside>;
 }
 

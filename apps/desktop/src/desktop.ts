@@ -230,6 +230,12 @@ export const desktop = {
   importClipping: (clipping: Omit<WebClipping, "unavailableAttachments">, categoryId: string | null, downloadImages: boolean) =>
     invoke<Extract<LinkImportResult, { kind: "article" }>["article"]>("import_clipping", { clipping, categoryId, downloadImages }),
   importMarkdown: (categoryId: string | null) => invoke<{ entry: Entry; unavailableImages: number } | null>("import_markdown", { categoryId }),
+  importDocument: async (file: File, categoryId: string | null) => {
+    if (file.size > 8 * 1024 * 1024) throw new Error("单个文档不能超过 8 MB");
+    return invoke<{ entry: Entry; unavailableImages: number }>("import_document", await file.arrayBuffer(), {
+      headers: { "x-document-metadata": encodeURIComponent(JSON.stringify({ name: file.name, categoryId })) },
+    });
+  },
   retryWechatImages: (entry: string) => invoke<WechatImportJob>("wechat_retry_images", { entry }),
   wechatGraphics: (markdown: string) => invoke<SourceFragment[]>("wechat_graphics", { markdown }),
   mcpStatus: () => invoke<McpStatus>("mcp_status"),

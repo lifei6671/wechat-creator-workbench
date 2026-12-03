@@ -32,7 +32,7 @@ import { startSyncApplication } from "./sync-scheduler";
 import { defaultViewShortcut, matchesViewShortcut } from "./view-shortcut";
 import { readWorkspaceShortcuts, workspaceShortcutForEvent, workspaceShortcutLabel, type WorkspaceShortcutId } from "./workspace-shortcuts";
 import { flushSync } from "react-dom";
-import { flushSaveBarriers, hasActiveSaveBarriers } from "../editor/save-barriers";
+import { flushSaveBarriers, hasActiveSaveBarriers, registerSaveBarrier } from "../editor/save-barriers";
 import { aiAvailability, ModelSettings } from "./AiSettings";
 import { AiTargetPicker } from "./AiTargetPicker";
 import { BackupPanel, backupDate, backupProgress, type PreparedBackup } from "./Backup";
@@ -50,6 +50,7 @@ import { RightSidebarToolbar, type RightSidebarMode } from "./RightSidebar";
 import { ReviewPanel } from "./ReviewPanel";
 import { ReviewSettings } from "./ReviewSettings";
 import { useReducedMotion } from "../../../../packages/ui-react/motion";
+import { useFileDropImport, type FileImportTarget } from "./file-drop-import";
 import "../styles/right-sidebar.css";
 import "../styles/wechat-publication.css";
 import "./collection-canvas.css";
@@ -1195,6 +1196,7 @@ export function DesktopShell() {
   }
 
   function toggleFolder(id: string) {
+    ++viewIntent.current;
     setCategoryId(id);
     toggleFolderExpanded(id);
   }
@@ -1323,6 +1325,41 @@ export function DesktopShell() {
       if (result.unavailableImages) showError(`已导入文档，${result.unavailableImages} 张图片未能加入上传队列。`);
     }));
   }
+
+  function importDroppedFiles(files: File[], target: FileImportTarget, progress: (value: UploadProgress) => void) {
+    const intent = viewIntent.current;
+    const selectionIntent = selecting.current;
+    const job = (async () => {
+      const errors: string[] = [];
+      let first: Entry | undefined;
+      for (const [index, file] of files.entries()) {
+        progress({ completed: index + 1, total: files.length });
+        try {
+          if (!/\.(md|markdown|txt)$/i.test(file.name)) throw new Error("仅支持 Markdown 和 TXT 文件");
+          const result = await desktop.importDocument(file, target.categoryId);
+          first ??= result.entry;
+          if (result.unavailableImages) errors.push(`${file.name}：${result.unavailableImages} 张图片未能导入，已保留原引用。本地配图请通过「导入 Markdown」选择原文件。`);
+        } catch (error) { errors.push(`${file.name}：${errorMessage(error)}`); }
+      }
+      if (first) {
+        if (!exit.current && intent === viewIntent.current && selectionIntent === selecting.current) {
+          if (section === "timeline") setTimelineSelection(first.categoryId ? { kind: "folder", id: first.categoryId } : { kind: "root" });
+          activateCreated(first);
+        }
+        else refresh();
+      }
+      return errors;
+    })();
+    const unregister = registerSaveBarrier(async () => {
+      const errors = await job;
+      if (errors.length) throw new Error(errors.join("；"));
+    });
+    return trackAssetTask(job).finally(unregister);
+  }
+  const fileImport = useFileDropImport({
+    enabled: Boolean(library) && !globalLock && !modal && !exitMessage && (section === "folders" || section === "timeline"),
+    categories: library?.categories ?? [], onImport: importDroppedFiles,
+  });
 
   function pasteWebClipping(text: string) {
     const parsed = parseWebClipping(text);
@@ -2294,10 +2331,10 @@ export function DesktopShell() {
       : <Explorer {...rowActions} ref={explorerTree} section={section} library={library} page={page}
         onEmptyTrash={() => showModal({ type: "emptyTrash" }, document.getElementById("empty-trash"))}
         activeFolder={queue?.entry.deletedAt === null ? queue.snapshot().fields.categoryId : undefined}
-        timelineSelection={timelineSelection} onTimelineSelect={setTimelineSelection} includeTimelineChildren={includeTimelineChildren}
+        timelineSelection={timelineSelection} onTimelineSelect={selection => { ++viewIntent.current; setTimelineSelection(selection); }} includeTimelineChildren={includeTimelineChildren}
         directoryTrailingAction={showTimelineDirectory ? timelineDirectoryToggle : undefined}
         preserveActiveFolder={tabSelection?.restored}
-        onCreateCurrent={() => create()}
+        onCreateCurrent={() => create()} fileImportError={fileImport.errors.directory}
         onToggleAll={expand => setExpandedFolders(expand ? (library?.categories ?? []).map(folder => folder.id) : [])}
         onLocateCurrent={() => {
           if (queue?.entry.deletedAt !== null) return;
@@ -2458,6 +2495,7 @@ export function DesktopShell() {
                   <Timeline root={timelineRoot} folder={timelineFolder} tag={timelineTag} untagged={timelineSelection.kind === "untagged"} tags={library?.tags ?? []}
                     workspaceId={navigationWorkspace === workspaceId ? workspaceId : undefined}
                     onSelectTag={(id, keyboard) => {
+                      ++viewIntent.current;
                       setTimelineSelection({ kind: "tag", id });
                       explorerTree.current?.revealTimelineTag(id, keyboard && timelineTag?.id !== id);
                     }}
@@ -2467,6 +2505,7 @@ export function DesktopShell() {
                       refresh();
                     })}
                     revision={refreshCount} actions={rowActions} sidebarToggle={hideSidebarButton}
+                    fileImportError={fileImport.errors.timeline}
                     navigation={showTimelineDirectory ? undefined : <div className="button-strip">{navigationButtons}</div>}
                     directoryToggle={showTimelineDirectory ? undefined : timelineDirectoryToggle}
                     blankMenu={timelineFolder || timelineRoot ? {
@@ -2630,12 +2669,13 @@ export function DesktopShell() {
         syncBinding={syncState?.binding} syncActivity={syncState?.activity} syncError={automaticSyncError} syncWaitingReason={syncWaitingReason}
         onSync={trigger => openSettings("sync", trigger)}
         mcpRunning={mcpStatus?.running} mcpError={mcpLoadError || mcpStatus?.error || undefined} onMcp={trigger => openSettings("mcp", trigger)} backupProgress={backupWorking}
-        migrationProgress={migrationWorking} assetRevision={assetsRevision} imageStorageEnabled={Boolean(imageTarget)}
+        migrationProgress={migrationWorking} fileImportProgress={fileImport.progress} assetRevision={assetsRevision} imageStorageEnabled={Boolean(imageTarget)}
         imageUpload={imageUpload?.sessionId === queue?.sessionId ? imageUpload : null} onError={showError}
         onPalette={trigger => showModal({ type: "palette" }, trigger)}
         onTrash={() => navigate("trash")}
         onSettings={trigger => openSettings("appearance", trigger)} />
     </div>
+    {fileImport.ghost}
     {exitMessage && <div className="exit-banner" role="status"><span>{exitMessage}</span>{!restoreRestarting && <Button size="1" variant="soft" onClick={() => {
       if (cleaning) {
         void desktop.cancelCleanup().catch(showError);

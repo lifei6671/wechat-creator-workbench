@@ -6,6 +6,22 @@ use tokio::io::AsyncReadExt;
 use url::Url;
 
 impl Assets {
+    pub(crate) async fn import_dropped_markdown_images(
+        &self,
+        db: &Workspace,
+        markdown: &str,
+    ) -> Result<(String, usize)> {
+        let missing_local = references::urls(markdown)?
+            .into_iter()
+            .filter(|url| !is_http(url) && !url.starts_with("asset://"))
+            .count();
+        let download_remote = Self::automatic_upload_enabled(db)?;
+        let (body, unavailable) = self
+            .download_markdown_images(db, markdown, None, download_remote)
+            .await?;
+        Ok((body, unavailable + missing_local))
+    }
+
     pub(crate) fn automatic_upload_enabled(db: &Workspace) -> Result<bool> {
         Ok(db.read_running(Profile::automatic)?.is_some())
     }
