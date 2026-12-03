@@ -3,6 +3,65 @@ use crate::sync::{ConnectWith, connect, create_access_key};
 use std::io::Cursor;
 
 #[tokio::test]
+async fn expired_protection_does_not_block_refresh_and_completes_after_reupload() {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    use axum::{Json, Router, routing::{get, head, post}, http::StatusCode};
+    let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
+    let bytes = b"reimported local image".to_vec();
+    let hash = super::super::digest(&bytes);
+    let other = "f".repeat(64);
+    db.maintenance(|tx| {
+        tx.execute_batch("INSERT INTO sync_binding(id,url,instance_id,epoch,device_id) VALUES(1,'http://localhost/','instance','epoch','device');
+            UPDATE sync_progress SET initialized=1;")?;
+        for (hash, owner) in [(&hash, "expired-owner"), (&other, "other-owner")] {
+            tx.execute("INSERT INTO sync_protection_outbox VALUES(?1,?2,'instance','epoch')", params![hash, owner])?;
+        }
+        Ok(())
+    }).unwrap();
+    let uploaded = Arc::new(AtomicBool::new(false));
+    let protected = Arc::new(AtomicUsize::new(0));
+    let restored = uploaded.clone();
+    let stored = uploaded.clone();
+    let protected_count = protected.clone();
+    let expired_hash = hash.clone();
+    let expected_bytes = bytes.clone();
+    let app = Router::new()
+        .route("/v1/sync/image-gc/restore", post(move |Json(input): Json<Value>| {
+            let expired = input["sha256"] == expired_hash && !restored.load(Ordering::SeqCst);
+            async move {
+                if expired { (StatusCode::GONE, Json(json!({"error":"gc_recovery_expired"}))) }
+                else { (StatusCode::OK, Json(json!({}))) }
+            }
+        }))
+        .route("/v1/sync/image-gc/protect", post(move || {
+            protected_count.fetch_add(1, Ordering::SeqCst);
+            async { Json(json!({})) }
+        }))
+        .route("/v1/sync/image-gc", get(|| async { Json(json!({"capability":1,"roundId":"round","revision":0,
+            "cursor":0,"copies":[],"candidates":[],"jobs":[]})) }))
+        .route("/v1/blobs/{hash}", head(|| async { StatusCode::GONE }).put(move |body: axum::body::Bytes| {
+            assert_eq!(body.as_ref(), expected_bytes);
+            stored.store(true, Ordering::SeqCst);
+            async { StatusCode::NO_CONTENT }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let sync = super::super::SyncConnection::new().unwrap();
+    let remote = Remote { client_planning: false, seed_status: "ready".into(), image_gc: 1, image_public_registration: 0,
+        sync: &sync, base: reqwest::Url::parse(&url).unwrap(), token: "isolated".into(),
+        binding: crate::sync::Binding { url, instance_id: "instance".into(), epoch: "epoch".into(), device_id: "device".into(), paused: false, pause_reason: None } };
+    refresh(&db, &remote).await.unwrap();
+    assert_eq!(protected.load(Ordering::SeqCst), 1);
+    assert_eq!(db.read(|conn| Ok(conn.query_row("SELECT owner FROM sync_protection_outbox", [], |r| r.get::<_, String>(0))?)).unwrap(), "expired-owner");
+    remote.upload(&hash, bytes, super::super::BlobKind::Image).await.unwrap();
+    refresh(&db, &remote).await.unwrap();
+    assert_eq!(protected.load(Ordering::SeqCst), 2);
+    assert_eq!(db.read(|conn| Ok(conn.query_row("SELECT count(*) FROM sync_protection_outbox", [], |r| r.get::<_, i64>(0))?)).unwrap(), 0);
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires an isolated fresh sync service from native-client.mjs"]
 async fn rejected_public_registration_does_not_block_unrelated_article_sync() {
     let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();

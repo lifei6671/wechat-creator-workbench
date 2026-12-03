@@ -1467,6 +1467,8 @@ fn apply_received_transaction(
                 .ok_or_else(|| AppError::new("SYNC_BACKUP", "首次合并需要先备份本地工作区"))?;
             changed.extend(merge::baseline(tx, backups)?);
         }
+        // The native baseline may skip history that the planning mirror never imported.
+        tx.execute("UPDATE sync_plan_meta SET ready=0", [])?;
         tx.execute("DELETE FROM sync_bootstrap", [])?;
         tx.execute("DELETE FROM sync_inbox WHERE cursor<=?1", [cursor])?;
         changed.network_ready = true;

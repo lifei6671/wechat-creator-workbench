@@ -186,6 +186,25 @@ async fn managed_s3_cleanup_restores_an_inflight_generation_before_external_deli
     let db = Workspace::open(&root.path().join("content.db")).unwrap();
     let assets = Assets::new(root.path().join("assets"), &db).unwrap();
     assets.maintain_public_versions(&db).await.unwrap();
+    assert!(db.read(|conn| Ok(conn.query_row(
+        "SELECT state='waiting' AND backup_path IS NULL FROM image_public_copies", [], |r| r.get::<_, bool>(0)
+    )?)).unwrap());
+    let payload = format!("![旧版]({old})");
+    assert_eq!(super::super::protect_external(&db, &assets, &payload).await.unwrap(), payload);
+    assert!(db.read(|conn| Ok(conn.query_row(
+        "SELECT state='live' AND due_at IS NULL AND backup_path IS NULL FROM image_public_copies", [], |r| r.get::<_, bool>(0)
+    )?)).unwrap());
+    db.maintenance(|conn| {
+        conn.execute("UPDATE image_public_copies SET state='restoring'", [])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(super::super::protect_external(&db, &assets, &payload).await.unwrap(), payload);
+    assert_eq!(db.read(|conn| Ok(conn.query_row("SELECT state FROM image_public_copies", [], |r| r.get::<_, String>(0))?)).unwrap(), "live");
+    db.maintenance(|conn| {
+        conn.execute("DELETE FROM image_version_protection WHERE sha256=?1 AND reason='external'", [&raw])?;
+        Ok(())
+    }).unwrap();
+    assets.maintain_public_versions(&db).await.unwrap();
     db.write(|conn| {
         conn.execute("UPDATE image_public_copies SET due_at=0", [])?;
         Ok(())

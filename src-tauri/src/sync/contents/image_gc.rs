@@ -134,6 +134,7 @@ async fn maintain_mode(db: &Workspace, remote: &Remote<'_>, ack: bool) -> Result
     flush_local_protections(db, remote).await?;
     let feed = read_feed(db, remote).await?;
     if ack {
+        super::planning::ensure(db, remote).await?;
         acknowledge(db, remote, &feed).await?;
     }
     Ok(Some(feed))
@@ -710,6 +711,8 @@ async fn flush_local_protections(db: &Workspace, remote: &Remote<'_>) -> Result<
         Ok(q.query_map(params![remote.binding.instance_id,remote.binding.epoch],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)})?;
     for (hash, owner) in rows {
         match post(remote, "restore", json!({"sha256":hash,"retain":false})).await {
+            // Keep the protection queued while ordinary uploads can publish new local bytes.
+            Err(e) if e.code() == "SYNC_GC_EXPIRED" => continue,
             Err(e) if e.code() == "SYNC_BLOB_NOT_FOUND" => {}
             r => {
                 r?;

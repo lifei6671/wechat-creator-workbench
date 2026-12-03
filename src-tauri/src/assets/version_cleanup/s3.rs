@@ -580,6 +580,21 @@ impl Assets {
             if !rewritten.contains(&old) {
                 continue;
             }
+            if !copy.remote
+                && (copy.state == "waiting" || copy.state == "restoring" && copy.backup.is_none())
+            {
+                // An earlier waiting restore could stop before any recovery backup existed.
+                let cancelled = db.maintenance(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE image_public_copies SET state='live',due_at=NULL,error=NULL WHERE id=?1 AND (state='waiting' OR state='restoring' AND backup_path IS NULL)",
+                        [&copy.id],
+                    )? > 0)
+                })?;
+                if cancelled {
+                    continue;
+                }
+                return Err(AppError::new("IMAGE_CLEANUP_BUSY", "图片正在清理，请稍后重试"));
+            }
             if !copy.remote && copy.state == "expiring" {
                 return Err(AppError::new(
                     "IMAGE_CLEANUP_BUSY",
@@ -612,7 +627,7 @@ impl Assets {
                 continue;
             }
             if !copy.remote {
-                db.write(|conn|{let count=conn.execute("UPDATE image_public_copies SET state='restoring' WHERE id=?1 AND state IN ('deleting','removed','restoring','waiting')",[&copy.id])?;
+                db.write(|conn|{let count=conn.execute("UPDATE image_public_copies SET state='restoring' WHERE id=?1 AND state IN ('deleting','removed','restoring')",[&copy.id])?;
                 if count==0{return Err(AppError::new("IMAGE_CLEANUP_BUSY","图片正在清理，请稍后重试"));}Ok(())})?;
             }
             let p = profile(db, &copy)?;
