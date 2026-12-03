@@ -1,6 +1,6 @@
 import { hashPattern, id, integer, record, sha256, SyncError } from "./protocol.js";
 import { query, type Database, type Statement } from "./storage.js";
-import { checkIdentity, type Client } from "./sync.js";
+import type { Client } from "./sync.js";
 import { coordination } from "./client-planning.js";
 
 type Item = { copyId: string; generation: string; action: "retire" | "expireBackup"; jobId: string | null; retainMs: number };
