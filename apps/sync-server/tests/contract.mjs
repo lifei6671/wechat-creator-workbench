@@ -1,4 +1,3 @@
-import {clientRequests} from "./reference-client.mjs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { runImageCanvasContract } from "./image-canvas-contract.mjs";
@@ -15,6 +14,7 @@ const entry = (entityId, contentMd, baseRevision = 0, categoryId = null) => ({
 const operation = (...mutations) => ({ operationId: randomUUID(), mutations });
 
 export async function runContract(base, setupSecret) {
+  const { clientRequests } = await import("./reference-client.mjs");
   const transport = async (path, method = "GET", headers = {}, data) => {
     headers = { "X-Sync-Protocol": "3", ...headers };
     const json = data !== undefined && !Buffer.isBuffer(data);
