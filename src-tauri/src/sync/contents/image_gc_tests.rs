@@ -4,29 +4,58 @@ use std::io::Cursor;
 
 #[tokio::test]
 async fn expired_protection_does_not_block_refresh_and_completes_after_reupload() {
-    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
-    use axum::{Json, Router, routing::{get, head, post}, http::StatusCode};
-    let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
-    let bytes = b"reimported local image".to_vec();
-    let hash = super::super::digest(&bytes);
-    let other = "f".repeat(64);
-    db.maintenance(|tx| {
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, head, post},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    for available in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
+        let asset_root = root.path().join("assets");
+        let assets = Assets::new(asset_root.clone(), &db).unwrap();
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 3)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = encoded.into_inner();
+        let asset = assets.import_canvas(&db, "重新导入", &bytes).unwrap();
+        let hash = super::super::digest(&bytes);
+        let other = "f".repeat(64);
+        db.maintenance(|tx| {
         tx.execute_batch("INSERT INTO sync_binding(id,url,instance_id,epoch,device_id) VALUES(1,'http://localhost/','instance','epoch','device');
-            UPDATE sync_progress SET initialized=1;")?;
+            UPDATE sync_progress SET initialized=1,capture=1;")?;
+        super::super::remember(tx, &super::super::Key { entity_type: super::super::Kind::Asset, entity_id: asset.clone() }, 1, false)?;
         for (hash, owner) in [(&hash, "expired-owner"), (&other, "other-owner")] {
             tx.execute("INSERT INTO sync_protection_outbox VALUES(?1,?2,'instance','epoch')", params![hash, owner])?;
         }
         Ok(())
     }).unwrap();
-    let uploaded = Arc::new(AtomicBool::new(false));
-    let protected = Arc::new(AtomicUsize::new(0));
-    let restored = uploaded.clone();
-    let stored = uploaded.clone();
-    let protected_count = protected.clone();
-    let expired_hash = hash.clone();
-    let expected_bytes = bytes.clone();
-    let app = Router::new()
+        db.write(|tx| {
+        tx.execute("INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at) VALUES('a-linked','article','引用旧图','draft',?1,0,0),('b-unrelated','article','其他文章','draft','无图片正文',0,0)", [format!("![图](asset://{asset})")])?;
+        crate::assets::references::sync_entry(tx, "a-linked", &format!("![图](asset://{asset})"))
+    }).unwrap();
+        let uploaded = Arc::new(AtomicBool::new(false));
+        let protected = Arc::new(AtomicUsize::new(0));
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let restores = Arc::new(AtomicUsize::new(0));
+        let restored = uploaded.clone();
+        let stored = uploaded.clone();
+        let protected_count = protected.clone();
+        let expired_hash = hash.clone();
+        let expected_bytes = bytes.clone();
+        let before_push = uploaded.clone();
+        let push_count = pushed.clone();
+        let restore_count = restores.clone();
+        let feed_uploaded = uploaded.clone();
+        let feed_hash = hash.clone();
+        let app = Router::new()
         .route("/v1/sync/image-gc/restore", post(move |Json(input): Json<Value>| {
+            restore_count.fetch_add(1, Ordering::SeqCst);
             let expired = input["sha256"] == expired_hash && !restored.load(Ordering::SeqCst);
             async move {
                 if expired { (StatusCode::GONE, Json(json!({"error":"gc_recovery_expired"}))) }
@@ -37,28 +66,127 @@ async fn expired_protection_does_not_block_refresh_and_completes_after_reupload(
             protected_count.fetch_add(1, Ordering::SeqCst);
             async { Json(json!({})) }
         }))
-        .route("/v1/sync/image-gc", get(|| async { Json(json!({"capability":1,"roundId":"round","revision":0,
-            "cursor":0,"copies":[],"candidates":[],"jobs":[]})) }))
+        .route("/v1/sync/image-gc", get(move || {
+            let live = feed_uploaded.load(Ordering::SeqCst);
+            let mut copies = vec![json!({"id":"expired-copy","sha256":feed_hash,"backend":"private","current":!live,"state":"expired"})];
+            if live { copies.push(json!({"id":"new-copy","sha256":feed_hash,"backend":"private","current":true,"state":"live"})); }
+            async move { Json(json!({"capability":1,"roundId":"round","revision":i64::from(live),
+                "cursor":0,"copies":copies,"candidates":[],"jobs":[]})) }
+        }))
         .route("/v1/blobs/{hash}", head(|| async { StatusCode::GONE }).put(move |body: axum::body::Bytes| {
             assert_eq!(body.as_ref(), expected_bytes);
             stored.store(true, Ordering::SeqCst);
             async { StatusCode::NO_CONTENT }
+        }))
+        .route("/v1/sync/push", post(move |Json(input): Json<Value>| {
+            let operation = &input["operations"][0];
+            let versions = operation["mutations"].as_array().unwrap().iter().map(|mutation| {
+                if mutation["entityId"] == "a-linked" { assert!(before_push.load(Ordering::SeqCst)); }
+                json!({"entityType":mutation["entityType"],"entityId":mutation["entityId"],"remoteRevision":1})
+            }).collect::<Vec<_>>();
+            let cursor = push_count.fetch_add(1, Ordering::SeqCst) + 1;
+            async move { Json(json!({"results":[{"status":"applied","cursor":cursor,"versions":versions}]})) }
         }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let sync = super::super::SyncConnection::new().unwrap();
-    let remote = Remote { client_planning: false, seed_status: "ready".into(), image_gc: 1, image_public_registration: 0,
-        sync: &sync, base: reqwest::Url::parse(&url).unwrap(), token: "isolated".into(),
-        binding: crate::sync::Binding { url, instance_id: "instance".into(), epoch: "epoch".into(), device_id: "device".into(), paused: false, pause_reason: None } };
-    refresh(&db, &remote).await.unwrap();
-    assert_eq!(protected.load(Ordering::SeqCst), 1);
-    assert_eq!(db.read(|conn| Ok(conn.query_row("SELECT owner FROM sync_protection_outbox", [], |r| r.get::<_, String>(0))?)).unwrap(), "expired-owner");
-    remote.upload(&hash, bytes, super::super::BlobKind::Image).await.unwrap();
-    refresh(&db, &remote).await.unwrap();
-    assert_eq!(protected.load(Ordering::SeqCst), 2);
-    assert_eq!(db.read(|conn| Ok(conn.query_row("SELECT count(*) FROM sync_protection_outbox", [], |r| r.get::<_, i64>(0))?)).unwrap(), 0);
-    server.abort();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let sync = super::super::SyncConnection::new().unwrap();
+        let mut remote = Remote {
+            client_planning: false,
+            seed_status: "ready".into(),
+            image_gc: 1,
+            image_public_registration: 0,
+            sync: &sync,
+            base: reqwest::Url::parse(&url).unwrap(),
+            token: "isolated".into(),
+            binding: crate::sync::Binding {
+                url,
+                instance_id: "instance".into(),
+                epoch: "epoch".into(),
+                device_id: "device".into(),
+                paused: false,
+                pause_reason: None,
+            },
+        };
+        refresh(&db, &remote).await.unwrap();
+        assert_eq!(protected.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            db.read(|conn| Ok(conn.query_row(
+                "SELECT owner FROM sync_protection_outbox",
+                [],
+                |r| r.get::<_, String>(0)
+            )?))
+            .unwrap(),
+            "expired-owner"
+        );
+        let snapshot = db
+            .read(|conn| super::super::images::snapshot(conn, &asset))
+            .unwrap()
+            .unwrap();
+        if !available {
+            let relative = snapshot.relative().unwrap().unwrap();
+            std::fs::remove_file(asset_root.join(&relative)).unwrap();
+            db.maintenance(|tx| {
+            tx.execute("INSERT INTO image_version_cleanup(id,sha256,relative_path,bytes,state,created_at,due_at) VALUES('expired',?1,?2,?3,'expired',0,0)", params![hash,relative,bytes.len() as i64])?;
+            Ok(())
+        }).unwrap();
+        }
+        let restore_attempts = restores.load(Ordering::SeqCst);
+        flush_local_protections(&db, &remote).await.unwrap();
+        flush_local_protections(&db, &remote).await.unwrap();
+        assert_eq!(restores.load(Ordering::SeqCst), restore_attempts);
+        let (operation, _) = super::super::stage_outbox(&db).unwrap().unwrap();
+        assert_eq!(operation.mutations.len(), 1);
+        assert_eq!(operation.mutations[0].key.entity_id, "a-linked");
+        remote.client_planning = true;
+        let prepared = super::super::prepare_uploads(&db, &assets, &remote, &operation).await;
+        if available {
+            prepared.unwrap();
+            assert_eq!(
+                db.read(|conn| Ok(conn.query_row(
+                    "SELECT size_bytes FROM sync_plan_blobs WHERE sha256=?1",
+                    [&hash],
+                    |r| r.get::<_, i64>(0)
+                )?))
+                .unwrap(),
+                bytes.len() as i64
+            );
+        } else {
+            assert_eq!(prepared.err().unwrap().code(), "SYNC_ASSET");
+        }
+        remote.client_planning = false;
+        let mut steps = 0;
+        while super::super::push_one(&db, &assets, &remote, 0)
+            .await
+            .unwrap()
+        {
+            steps += 1;
+            assert!(steps <= 2);
+        }
+        assert_eq!(pushed.load(Ordering::SeqCst), if available { 2 } else { 1 });
+        assert!(db.read(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_revisions WHERE entity_type='entry' AND entity_id='b-unrelated' AND revision=1)", [], |r| r.get::<_, bool>(0))?)).unwrap());
+        refresh(&db, &remote).await.unwrap();
+        if available {
+            assert!(db.read(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM image_gc_remote WHERE copy_id='new-copy' AND state='live' AND payload_json->>'$.current'=1)", [], |r| r.get::<_, bool>(0))?)).unwrap());
+            refresh(&db, &remote).await.unwrap();
+        }
+        assert_eq!(
+            protected.load(Ordering::SeqCst),
+            if available { 2 } else { 1 }
+        );
+        assert_eq!(
+            db.read(|conn| Ok(conn.query_row(
+                "SELECT count(*) FROM sync_protection_outbox",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?))
+            .unwrap(),
+            i64::from(!available)
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]

@@ -650,7 +650,32 @@ pub(super) async fn prepare_references(
     for hash in hashes {
         let urls=db.read(|conn|{let mut query=conn.prepare("SELECT public_url FROM image_public_copies WHERE sha256=?1 AND state IN ('removed','deleting','restoring')")?;Ok(query.query_map([&hash],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)})?;
         assets.restore_public_versions(db, &urls.join("\n")).await?;
-        post(remote, "restore", json!({"sha256":hash,"retain":false})).await?;
+        match post(remote, "restore", json!({"sha256":hash,"retain":false})).await {
+            Err(error) if error.code() == "SYNC_GC_EXPIRED" => {
+                let source = db.read(|conn| {
+                    use rusqlite::OptionalExtension;
+                    let private: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM image_gc_remote WHERE sha256=?1 AND payload_json->>'$.backend'='private' AND payload_json->>'$.current'=1)", [&hash], |r| r.get(0))?;
+                    if !private { return Ok(None); }
+                    let id: String = conn.query_row("SELECT id FROM assets WHERE sha256=?1 ORDER BY relative_path IS NULL,id LIMIT 1", [&hash], |r| r.get(0)).optional()?
+                        .ok_or_else(|| AppError::new("SYNC_ASSET", "找不到可重新上传的图片，请重新导入"))?;
+                    let snapshot = super::images::snapshot(conn, &id)?
+                        .ok_or_else(|| AppError::new("SYNC_ASSET", "找不到可重新上传的图片，请重新导入"))?;
+                    Ok(Some((id, snapshot)))
+                })?;
+                let Some((id, snapshot)) = source else { return Err(error); };
+                let bytes = assets.sync_upload_bytes(&id, &snapshot, db).await.map_err(|error| {
+                    if matches!(error.code(), "IMAGE_VERSION_EXPIRED" | "SYNC_GC_EXPIRED" | "SYNC_GC_RESTORE" | "SYNC_BLOB_NOT_FOUND") {
+                        AppError::new("SYNC_ASSET", format!("无法重新上传已过期图片，请重新导入：{error}"))
+                    } else { error }
+                })?;
+                let size = bytes.len() as i64;
+                remote.upload(&hash, bytes, super::BlobKind::Image).await?;
+                if remote.client_planning {
+                    db.maintenance(|tx| super::planning::blob(tx, &hash, size))?;
+                }
+            }
+            result => { result?; }
+        }
     }
     Ok(())
 }
@@ -707,7 +732,10 @@ async fn flush_local_protections(db: &Workspace, remote: &Remote<'_>) -> Result<
             })?;
         }
     }
-    let rows=db.read(|conn|{let mut q=conn.prepare("SELECT sha256,owner FROM sync_protection_outbox WHERE instance_id=?1 AND epoch=?2 ORDER BY sha256 LIMIT 32")?;
+    let rows=db.read(|conn|{let mut q=conn.prepare("SELECT o.sha256,o.owner FROM sync_protection_outbox o WHERE o.instance_id=?1 AND o.epoch=?2
+        AND NOT EXISTS(SELECT 1 FROM image_gc_remote g WHERE g.sha256=o.sha256 AND g.instance_id=o.instance_id AND g.epoch=o.epoch
+            AND g.state='expired' AND g.payload_json->>'$.backend'='private' AND g.payload_json->>'$.current'=1)
+        ORDER BY o.sha256 LIMIT 32")?;
         Ok(q.query_map(params![remote.binding.instance_id,remote.binding.epoch],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)})?;
     for (hash, owner) in rows {
         match post(remote, "restore", json!({"sha256":hash,"retain":false})).await {

@@ -167,34 +167,68 @@ async fn baseline_recovery_rebuilds_planning_before_later_changes() {
         Ok(())
     }).unwrap();
     cloud(&db, "draft", "baseline revision two", 2);
-    let entities = db.read(|conn| {
-        let mut query = conn.prepare("SELECT payload_json FROM sync_bootstrap")?;
-        query.query_map([], |r| r.get::<_, String>(0))?
-            .map(|row| serde_json::from_str::<Value>(&row?).map_err(invalid_response))
-            .collect::<Result<Vec<_>>>()
-    }).unwrap();
+    let entities = db
+        .read(|conn| {
+            let mut query = conn.prepare("SELECT payload_json FROM sync_bootstrap")?;
+            query
+                .query_map([], |r| r.get::<_, String>(0))?
+                .map(|row| serde_json::from_str::<Value>(&row?).map_err(invalid_response))
+                .collect::<Result<Vec<_>>>()
+        })
+        .unwrap();
     apply_snapshot(&db).unwrap();
-    assert!(!db.read(|conn| Ok(conn.query_row("SELECT ready FROM sync_plan_meta", [], |r| r.get::<_, bool>(0))?)).unwrap());
+    assert!(
+        !db.read(
+            |conn| Ok(conn.query_row("SELECT ready FROM sync_plan_meta", [], |r| r
+                .get::<_, bool>(0))?)
+        )
+        .unwrap()
+    );
 
-    let app = axum::Router::new().route("/v1/sync/bootstrap", axum::routing::get(move || {
-        let entities = entities.clone();
-        async move { axum::Json(json!({"serverInstanceId":"instance","syncEpoch":"epoch","entities":entities,
-            "nextAfter":null,"snapshotStartCursor":20,"snapshotEndCursor":20})) }
-    }));
+    let app = axum::Router::new().route(
+        "/v1/sync/bootstrap",
+        axum::routing::get(move || {
+            let entities = entities.clone();
+            async move {
+                axum::Json(
+                    json!({"serverInstanceId":"instance","syncEpoch":"epoch","entities":entities,
+            "nextAfter":null,"snapshotStartCursor":20,"snapshotEndCursor":20}),
+                )
+            }
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
     let sync = SyncConnection::new().unwrap();
     let remote = Remote {
-        client_planning: true, seed_status: "ready".into(), image_gc: 0, image_public_registration: 0,
-        sync: &sync, base: Url::parse(&url).unwrap(), token: "isolated".into(),
-        binding: Binding { url, instance_id: "instance".into(), epoch: "epoch".into(), device_id: "old-device".into(), paused: false, pause_reason: None },
+        client_planning: true,
+        seed_status: "ready".into(),
+        image_gc: 0,
+        image_public_registration: 0,
+        sync: &sync,
+        base: Url::parse(&url).unwrap(),
+        token: "isolated".into(),
+        binding: Binding {
+            url,
+            instance_id: "instance".into(),
+            epoch: "epoch".into(),
+            device_id: "old-device".into(),
+            paused: false,
+            pause_reason: None,
+        },
     };
     planning::ensure(&db, &remote).await.unwrap();
-    let later: Change = serde_json::from_value(json!({"entityType":"entry","entityId":"other","remoteRevision":2,
+    let later: Change = serde_json::from_value(
+        json!({"entityType":"entry","entityId":"other","remoteRevision":2,
         "deletedAt":null,"payload":{"kind":"article","title":"Other","contentMd":"later"},
-        "cursor":21,"groupId":"later","groupIndex":0,"groupSize":1})).unwrap();
-    db.maintenance(|tx| planning::received(tx, &[later], 21)).unwrap();
+        "cursor":21,"groupId":"later","groupIndex":0,"groupSize":1}),
+    )
+    .unwrap();
+    db.maintenance(|tx| planning::received(tx, &[later], 21))
+        .unwrap();
     db.read(|conn| {
         let (revision, body): (i64, String) = conn.query_row(
             "SELECT revision,payload_json->>'$.contentMd' FROM sync_plan_entities WHERE entity_type='entry' AND entity_id='draft'",
