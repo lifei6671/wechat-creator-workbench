@@ -331,6 +331,7 @@ fn staging_rejects_missing_columns_and_broken_references_at_the_declared_version
         migration: None,
     };
     let conn = Connection::open(&path).unwrap();
+    crate::assets::version_cleanup::prepare_connection(&conn).unwrap();
     conn.pragma_update(None, "foreign_keys", false).unwrap();
     conn.execute("UPDATE entries SET category_id='missing'", [])
         .unwrap();

@@ -64,17 +64,24 @@ test("connection testing uses an unsaved key with the service disabled and does 
 });
 
 test("connection testing prefers the draft over a saved key and falls back after clearing the field",async({page})=>{
+  await page.clock.install();
   await page.goto("/tests/article-review.html?settings=1");
   const section=page.locator("#settings-section-review");
   const button=section.getByRole("button",{name:"测试连接",exact:true});
   await expect(button).toBeEnabled();
+  await page.clock.pauseAt(new Date(Date.now()+60_000));
+  const feedback=section.getByRole("button",{name:"连接成功",exact:true});
   const key=section.getByLabel("API Key",{exact:true});
   await key.fill("synthetic-replacement-key");
   await button.click();
+  await expect(feedback).toBeDisabled();
+  await page.clock.runFor(999);
+  await expect(feedback).toBeDisabled();
+  await page.clock.runFor(1);
   await expect(button).toBeEnabled();
   await key.fill("");
   await button.click();
-  await expect(section.getByRole("button",{name:"连接成功",exact:true})).toBeDisabled();
+  await expect(feedback).toBeDisabled();
   expect(await page.evaluate(()=>window.reviewSettingsHarness)).toEqual({connectionKeys:["synthetic-replacement-key",undefined],savedSettings:[]});
 });
 

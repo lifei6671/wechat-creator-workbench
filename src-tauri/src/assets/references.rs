@@ -324,14 +324,24 @@ pub(crate) fn cancel_cleanup(conn: &Connection, markdown: &str) -> Result<()> {
 }
 
 pub fn sync_entry(conn: &Connection, entry_id: &str, markdown: &str) -> Result<()> {
-    conn.execute("DELETE FROM entry_assets WHERE entry_id=?1", [entry_id])?;
-    let mut insert = conn.prepare_cached(
-        "INSERT OR IGNORE INTO entry_assets
-         SELECT ?1, id FROM assets WHERE id=?2 OR sha256 IN (SELECT sha256 FROM asset_urls WHERE url=?3)",
-    )?;
+    let mut ids = BTreeSet::new();
+    let mut matches=conn.prepare_cached("SELECT id FROM assets WHERE id=?1 OR sha256 IN (SELECT sha256 FROM asset_urls WHERE url=?2)")?;
     for url in urls(markdown)? {
-        insert.execute(params![entry_id, url.strip_prefix("asset://"), url])?;
+        ids.extend(
+            matches
+                .query_map(params![url.strip_prefix("asset://"), url], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
     }
+    let encoded = serde_json::to_string(&ids)
+        .map_err(|e| AppError::new("ASSET_REFERENCES", e.to_string()))?;
+    conn.execute("DELETE FROM entry_assets WHERE entry_id=?1 AND asset_id NOT IN(SELECT value FROM json_each(?2))",params![entry_id,encoded])?;
+    conn.execute(
+        "INSERT OR IGNORE INTO entry_assets SELECT ?1,value FROM json_each(?2)",
+        params![entry_id, encoded],
+    )?;
     conn.execute("DELETE FROM asset_cleanup_candidates WHERE sha256 IN (SELECT sha256 FROM assets WHERE id IN
         (SELECT asset_id FROM entry_assets WHERE entry_id=?1 UNION SELECT cover_asset_id FROM entries WHERE id=?1))",[entry_id])?;
     cancel_cleanup(conn,markdown)?;

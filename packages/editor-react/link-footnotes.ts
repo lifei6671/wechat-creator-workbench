@@ -1,12 +1,9 @@
 import { Fragment, Slice, type Mark, type Node as ProseNode, type ResolvedPos } from "@milkdown/kit/prose/model";
 import { Transform } from "@milkdown/kit/prose/transform";
-import MarkdownIt from "markdown-it";
 import { footnoteLabels } from "./footnotes";
 import { isWechatArticleLink, sanitizeRenderedMarkdown } from "../markdown-core";
 
 const sourceLink = /^(?:https?:\/\/|mailto:)/i;
-export const sentencePunctuation = /[。！？；，、：）】》」』]/g;
-const linkify = new MarkdownIt().linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 
 function linkMark(node: ProseNode) {
   return node.marks.find(mark => mark.type.name === "link" && sourceLink.test(mark.attrs.href));
@@ -20,8 +17,7 @@ export function hasLinkFootnoteContent(block: ProseNode): boolean {
   block.descendants(node => {
     if (!found) found = node.type.name === "footnote_reference" || node.marks.some(mark => mark.type.name === "link")
       || ((node.type.name === "html" || node.type.name === "html_block") && /\bhref\s*=/i.test(node.attrs.value))
-      || (node.type.name === "github_disclosure" && /\bhref\s*=/i.test(node.attrs.header))
-      || (node.isText && /https?:\/\/|mailto:/i.test(node.text!));
+      || (node.type.name === "github_disclosure" && /\bhref\s*=/i.test(node.attrs.header));
     return !found;
   });
   return found;
@@ -213,20 +209,6 @@ export function linksToFootnotes(slice: Slice, doc: ProseNode, input: "marked" |
         run.push(node);
       } else if (node.content.size && !node.type.spec.code) {
         children.push(node.copy(convert(node.content, position + 1, inDefinition || node.type === footnote_definition)));
-      } else if (input !== "marked" && !inDefinition && node.text && !node.marks.some(mark => mark.type.name === "link" || mark.type.spec.code)) {
-        const matches = linkify.match(node.text.replace(sentencePunctuation, " "))?.filter(match => sourceLink.test(match.url) && !isWechatArticleLink(match.url));
-        if (!matches?.length) { children.push(node); return; }
-        let offset = 0;
-        for (const { index, lastIndex, url } of matches) {
-          if (alreadyFootnoted(position + index, position + lastIndex)) continue;
-          if (offset < index) children.push(node.cut(offset, index));
-          const visible = node.cut(index, lastIndex);
-          const citation = reference(schema.marks.link.create({ href: url }));
-          children.push(visible, citation);
-          if (input === "document") edits.push({ from: position + index, to: position + lastIndex, content: Fragment.fromArray([visible, citation]) });
-          offset = lastIndex;
-        }
-        if (offset < node.nodeSize) children.push(node.cut(offset));
       } else children.push(node);
     });
     flush();

@@ -24,8 +24,14 @@ const MAX_GROUP: usize = 256;
 mod canvas_conflicts;
 mod image_conflicts;
 mod image_gc;
+mod planning;
 pub(super) use image_gc::CachedFeed as ImageGcFeedCache;
-pub(crate) use image_gc::{protect as protect_image_versions,public_request as image_public_request,public_backup as image_public_backup,restore_blob as restore_image_blob};
+pub(crate) use image_gc::public_gc_allowed;
+pub(crate) use image_gc::retained_public_expiry;
+pub(crate) use image_gc::{
+    protect as protect_image_versions, public_backup as image_public_backup,
+    public_request as image_public_request, restore_blob as restore_image_blob,
+};
 #[cfg(test)]
 mod image_tests;
 mod dependencies;
@@ -151,6 +157,7 @@ struct Outcome {
     status: String,
     reason: Option<String>,
     versions: Option<Vec<Version>>,
+    cursor: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +168,15 @@ struct Version {
     remote_revision: i64,
 }
 
+#[derive(Clone, Copy)]
+enum BlobKind {
+    Image,
+    Body,
+}
+
 struct Remote<'a> {
+    client_planning: bool,
+    seed_status: String,
     image_gc: u32,
     image_public_registration: u32,
     sync: &'a SyncConnection,
@@ -177,6 +192,8 @@ impl<'a> Remote<'a> {
         let adopted=db.read(|conn|Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM image_gc_remote WHERE instance_id=?1 AND epoch=?2)",params![binding.instance_id,binding.epoch],|row|row.get::<_,bool>(0))?))?;
         if meta.image_version_gc!=1 && adopted {return Err(AppError::new("SYNC_SERVER_UPDATE","此工作区已启用图片回收，请更新同步服务后继续同步"));}
         Ok(Self {
+            client_planning: meta.client_planning,
+            seed_status: meta.seed_status,
             image_gc: meta.image_version_gc,
             image_public_registration: meta.image_public_registration,
             sync,
@@ -194,6 +211,10 @@ impl<'a> Remote<'a> {
             .request(method, url)
             .header("X-Sync-Instance", &self.binding.instance_id)
             .header("X-Sync-Epoch", &self.binding.epoch)
+            .header(
+                "X-Sync-Planning",
+                if self.client_planning { "1" } else { "0" },
+            )
             .bearer_auth(&self.token))
     }
 
@@ -213,7 +234,7 @@ impl<'a> Remote<'a> {
         Ok(())
     }
 
-    async fn upload(&self, hash: &str, bytes: Vec<u8>) -> Result<()> {
+    async fn upload(&self, hash: &str, bytes: Vec<u8>, kind: BlobKind) -> Result<()> {
         if bytes.len() > MAX_BLOB {
             return Err(AppError::new("SYNC_SIZE", "单个同步附件不能超过 25 MiB"));
         }
@@ -235,7 +256,11 @@ impl<'a> Remote<'a> {
                 ));
             }
         }
-        send(self.request(Method::PUT, &route)?.header("X-Image-Version-Gc", self.image_gc.to_string()).body(bytes)).await?;
+        let mut request = self.request(Method::PUT, &route)?;
+        if matches!(kind, BlobKind::Image) {
+            request = request.header("X-Image-Version-Gc", self.image_gc.to_string());
+        }
+        send(request.body(bytes)).await?;
         Ok(())
     }
 
@@ -626,19 +651,33 @@ async fn prepare_uploads(
             continue;
         };
         if mutation.key.entity_type == Kind::Asset {
-            if image_gc::history_only(db,remote,&mutation.key.entity_id,data).await? {continue;}
+            if image_gc::history_only(db, remote, &mutation.key.entity_id, data).await? {
+                if remote.client_planning {
+                    db.maintenance(|tx| {tx.execute("INSERT INTO sync_plan_imports VALUES(?1,?2,?3,?4) ON CONFLICT(asset_id) DO UPDATE SET sha256=excluded.sha256,source_key=excluded.source_key,size_bytes=excluded.size_bytes",
+                        params![mutation.key.entity_id,data["sha256"].as_str().ok_or_else(protocol_error)?,data["sourceKey"].as_str().ok_or_else(protocol_error)?,data["bytes"].as_i64().ok_or_else(protocol_error)?])?;Ok(())})?;
+                }
+                continue;
+            }
             let asset = serde_json::from_value::<images::Snapshot>(data.clone())
                 .map_err(invalid_response)?;
             if let Some(hash) = asset.sha256.as_deref() {
                 let bytes = assets
                     .sync_upload_bytes(&mutation.key.entity_id, &asset, db)
                     .await.map_err(|error|if error.code()=="IMAGE_VERSION_EXPIRED" && remote.image_gc!=1 {AppError::new("SYNC_SERVER_UPDATE","部分闲置历史图片已回收，请更新同步服务后继续同步")}else{error})?;
-                remote.upload(hash, bytes).await?;
+                let length = bytes.len() as i64;
+                remote.upload(hash, bytes, BlobKind::Image).await?;
+                if remote.client_planning {
+                    db.maintenance(|tx| planning::blob(tx, hash, length))?;
+                }
             }
         }
     }
     for (hash, bytes) in bodies {
-        remote.upload(&hash, bytes).await?;
+        let length = bytes.len() as i64;
+        remote.upload(&hash, bytes, BlobKind::Body).await?;
+        if remote.client_planning {
+            db.maintenance(|tx| planning::blob(tx, &hash, length))?;
+        }
     }
     Ok(wire)
 }
@@ -737,7 +776,7 @@ async fn push_one(
     }
     let wire = match prepare_uploads(db, assets, remote, &operation).await {
         Ok(wire) => wire,
-        Err(error) if matches!(error.code(), "SYNC_SIZE" | "SYNC_ASSET" | "ASSET_MISSING") => {
+        Err(error) if matches!(error.code(), "SYNC_SIZE" | "SYNC_ASSET" | "ASSET_MISSING" | "SYNC_IMAGE_REGISTRATION") => {
             reject_outbox(db, &operation, &generations, &format!("{}: {}", error.code(), error))?;
             return Ok(true);
         }
@@ -746,6 +785,11 @@ async fn push_one(
     let encoded = encode(&json!({"protocolVersion":3,"cursor":cursor,"operations":[wire]}))?;
     if operation.mutations.len() > MAX_GROUP || encoded.len() > 1024 * 1024 {
         reject_outbox(db, &operation, &generations, "变更组超过服务限制")?;
+        return Ok(true);
+    }
+    if remote.client_planning {
+        let result = planning::push(db, assets, remote, &operation, &wire).await?;
+        db.write(|tx| apply_outcome(tx, &operation, &generations, &result))?;
         return Ok(true);
     }
     remote.sync.phase("syncing");
@@ -772,6 +816,7 @@ fn apply_outcome(
     }
     match result.status.as_str() {
         "applied" | "already_applied" => {
+            planning::acknowledged(tx, operation, result)?;
             let versions = result.versions.as_ref().ok_or_else(protocol_error)?;
             if versions.len() != operation.mutations.len() {
                 return Err(protocol_error());
@@ -862,10 +907,14 @@ async fn lookup_outbox(db: &Workspace, remote: &Remote<'_>) -> Result<bool> {
         }
         Err(error) => return Err(error),
     };
+    let mut lookup = serde_json::to_value(&wire).map_err(invalid_response)?;
+    if let Some(declarations) = planning::frozen(db)? {
+        lookup["declarations"] = declarations;
+    }
     let result: Outcome = response(
         remote
             .request(Method::POST, "v1/sync/receipts/lookup")?
-            .json(&json!({"originDeviceId":origin,"operation":wire})),
+            .json(&json!({"originDeviceId":origin,"operation":lookup})),
     )
     .await?;
     if result.status == "not_found" {
@@ -994,6 +1043,19 @@ async fn download_changes(db: &Workspace, remote: &Remote<'_>, mut cursor: i64) 
     loop {
         let page = remote.pull(cursor, None).await?;
         let more = page.has_more;
+        if remote.client_planning {
+            for change in &page.changes {
+                if change.group_size < 1
+                    || change.group_size as usize > MAX_GROUP
+                    || change.group_index >= change.group_size as usize
+                    || change.cursor <= cursor
+                    || change.cursor > page.next_cursor
+                {
+                    return Err(protocol_error());
+                }
+            }
+            db.maintenance(|tx| planning::received(tx, &page.changes, page.next_cursor))?;
+        }
         for mut change in page.changes {
             if change.group_size < 1
                 || change.group_size as usize > MAX_GROUP
@@ -1031,23 +1093,41 @@ async fn download_changes(db: &Workspace, remote: &Remote<'_>, mut cursor: i64) 
     }
 }
 
-async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Result<Option<image_gc::Feed>> {
+#[cfg(test)]
+async fn exchange(
+    db: &Workspace,
+    assets: &Assets,
+    sync: &SyncConnection,
+) -> Result<Option<image_gc::Feed>> {
     let remote = Remote::open(db, sync).await?;
-    let feed = image_gc::refresh(db, assets, sync).await?;
+    exchange_remote(db, assets, &remote).await
+}
+
+async fn exchange_remote(
+    db: &Workspace,
+    assets: &Assets,
+    remote: &Remote<'_>,
+) -> Result<Option<image_gc::Feed>> {
+    planning::ensure(db, remote).await?;
+    let feed = image_gc::refresh(db, remote).await?;
     let (initialized, _, cursor, staged) = progress(db)?;
     // Automatic scheduling waits for staged snapshots; manual retry can replace a failed one.
-    let failed = db.read(|conn| Ok(conn.query_row(
-        "SELECT bootstrap_failed_cursor IS NOT NULL FROM sync_progress", [], |row| row.get::<_, bool>(0),
-    )?))?;
+    let failed = db.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT bootstrap_failed_cursor IS NOT NULL FROM sync_progress",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
+    })?;
     if failed {
-        download_baseline(db, &remote).await?;
+        download_baseline(db, remote).await?;
         return Ok(feed);
     }
     // A completed snapshot must be applied before any further conditional writes.
     if staged.is_some() {
         return Ok(feed);
     }
-    let unresolved = lookup_outbox(db, &remote).await?;
+    let unresolved = lookup_outbox(db, remote).await?;
     let changed_device = unresolved
         && db.read(|conn| {
             Ok(conn.query_row(
@@ -1057,14 +1137,14 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
             )?)
         })?;
     if !initialized {
-        let meta = sync.meta(&remote.base).await?;
+        let meta = remote.sync.meta(&remote.base).await?;
         remote.check(&meta.server_instance_id, &meta.sync_epoch)?;
         if meta.seed_status == "ready" {
             db.write(|tx| {
                 tx.execute("UPDATE sync_progress SET seeding=0", [])?;
                 Ok(())
             })?;
-            download_baseline(db, &remote).await?;
+            download_baseline(db, remote).await?;
             return Ok(feed);
         }
         if meta.seed_status == "seeding"
@@ -1079,7 +1159,7 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
         if !progress(db)?.1 {
             queue_existing(db)?;
         }
-        while push_one(db, assets, &remote, cursor).await? {}
+        while push_one(db, assets, remote, cursor).await? {}
         let pending = db.read(|conn| {
             Ok(
                 conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_dirty)", [], |row| {
@@ -1089,10 +1169,22 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
         })?;
         if pending {
             let state = activity(db)?.ok_or_else(protocol_error)?;
-            let detail = state.blocking_issue.map(|issue| format!("{} {}：{}",issue.entity_type,issue.entity_id,issue.reason))
+            let detail = state
+                .blocking_issue
+                .map(|issue| {
+                    format!(
+                        "{} {}：{}",
+                        issue.entity_type, issue.entity_id, issue.reason
+                    )
+                })
                 .unwrap_or_else(|| "请检查待处理记录".into());
-            return Err(AppError::new("SYNC_INITIALIZATION_BLOCKED", format!(
-                "云端初始化受阻，待上传 {} 项，已拒绝 {} 项。{detail}。修复后点击“立即同步”重试。", state.pending_count, state.rejected_count)));
+            return Err(AppError::new(
+                "SYNC_INITIALIZATION_BLOCKED",
+                format!(
+                    "云端初始化受阻，待上传 {} 项，已拒绝 {} 项。{detail}。修复后点击“立即同步”重试。",
+                    state.pending_count, state.rejected_count
+                ),
+            ));
         }
         remote.seed("finish").await?;
         db.write(|tx| {
@@ -1101,23 +1193,35 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
         })?;
     }
     if changed_device {
-        download_baseline(db, &remote).await?;
+        download_baseline(db, remote).await?;
         return Ok(feed);
     }
-    match download_changes(db, &remote, cursor).await {
+    let unchanged =
+        remote.client_planning && feed.as_ref().is_some_and(|feed| feed.cursor == cursor);
+    match if unchanged {
+        Ok(())
+    } else {
+        download_changes(db, remote, cursor).await
+    } {
         Err(error) if error.code() == "SYNC_CURSOR_EXPIRED" => {
-            lookup_outbox(db, &remote).await?;
-            download_baseline(db, &remote).await?;
+            lookup_outbox(db, remote).await?;
+            download_baseline(db, remote).await?;
             return Ok(feed);
         }
         result => result?,
     }
     let (_, _, cursor, _) = progress(db)?;
-    while push_one(db, assets, &remote, cursor).await? {}
-    match download_changes(db, &remote, cursor).await {
+    let mut pushed = false;
+    while push_one(db, assets, remote, cursor).await? {
+        pushed = true;
+    }
+    if !pushed {
+        return Ok(feed);
+    }
+    match download_changes(db, remote, cursor).await {
         Err(error) if error.code() == "SYNC_CURSOR_EXPIRED" => {
-            lookup_outbox(db, &remote).await?;
-            download_baseline(db, &remote).await
+            lookup_outbox(db, remote).await?;
+            download_baseline(db, remote).await
         }
         result => result,
     }?;
@@ -1126,10 +1230,11 @@ async fn exchange(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Res
 
 /// Exchanges persisted data. The caller owns the shared synchronization gate.
 pub(super) async fn run(db: &Workspace, assets: &Assets, sync: &SyncConnection) -> Result<()> {
-    let result = match exchange(db, assets, sync).await {
-        Ok(feed) => image_gc::maintain_fetched(db, sync, feed).await,
-        Err(error) => Err(error),
-    };
+    let result = async {
+        let remote = Remote::open(db, sync).await?;
+        let feed = exchange_remote(db, assets, &remote).await?;
+        image_gc::maintain_fetched(db, &remote, feed).await
+    }.await;
     if result.is_ok() && let Some(binding) = Binding::read(db)? {
         db.set_setting("sync-last-success", &(binding.instance_id,binding.epoch,crate::db::now()))?;
     }
@@ -1362,6 +1467,8 @@ fn apply_received_transaction(
                 .ok_or_else(|| AppError::new("SYNC_BACKUP", "首次合并需要先备份本地工作区"))?;
             changed.extend(merge::baseline(tx, backups)?);
         }
+        // The native baseline may skip history that the planning mirror never imported.
+        tx.execute("UPDATE sync_plan_meta SET ready=0", [])?;
         tx.execute("DELETE FROM sync_bootstrap", [])?;
         tx.execute("DELETE FROM sync_inbox WHERE cursor<=?1", [cursor])?;
         changed.network_ready = true;
@@ -1598,6 +1705,8 @@ async fn recovery_remote<'a>(db: &Workspace, sync: &'a SyncConnection) -> Result
         .active
         .ok_or_else(reauth)?;
     Ok(Remote {
+        client_planning: meta.client_planning,
+        seed_status: meta.seed_status,
         image_gc: meta.image_version_gc,
         image_public_registration: meta.image_public_registration,
         sync,
@@ -1609,8 +1718,11 @@ async fn recovery_remote<'a>(db: &Workspace, sync: &'a SyncConnection) -> Result
 
 async fn stage_recovery(db: &Workspace, sync: &SyncConnection) -> Result<()> {
     let remote = recovery_remote(db, sync).await?;
-    image_gc::refresh_remote(db,&remote,false).await?;
-    match download_baseline(db, &remote).await {
+    let result = async {
+        image_gc::refresh_remote(db, &remote, false).await?;
+        download_baseline(db, &remote).await
+    }.await;
+    match result {
         Err(error) if error.code() == "SYNC_CREDENTIAL" => Err(AppError::new(
             "SYNC_REAUTH",
             "请重新连接此设备，再建立同步基线",
@@ -1678,7 +1790,7 @@ fn replace_baseline(db: &Workspace, backups: &crate::backup::Backups) -> Result<
         let mut changed = Applied { changed_entries,changed_collections,publication_defaults_changed:true,..Applied::default() };
         release_asset_aliases(tx)?;
         changed.extend(apply_baseline(tx)?);
-        tx.execute_batch("DELETE FROM sync_bootstrap; UPDATE sync_binding SET paused=0,pause_reason=NULL")?;
+        tx.execute_batch("DELETE FROM sync_bootstrap; DELETE FROM sync_plan_inbox; UPDATE sync_plan_meta SET ready=0,next_scan_at=0; UPDATE sync_binding SET paused=0,pause_reason=NULL")?;
         tx.execute(
             "UPDATE sync_progress SET capture=1,seeding=0,initialized=1,cursor=?1,bootstrap_cursor=NULL,bootstrap_failed_cursor=NULL,bootstrap_error=NULL,active_batch=NULL",
             [cursor],
@@ -3298,16 +3410,14 @@ mod tests {
         })
         .unwrap();
         let (frozen, _) = stage_outbox(&a).unwrap().unwrap();
-        let (_, _, cursor, _) = progress(&a).unwrap();
         let remote = Remote::open(&a, &sync).await.unwrap();
-        let receipt: Receipt = response(
-            remote
-                .request(Method::POST, "v1/sync/push")
-                .unwrap()
-                .json(&json!({"protocolVersion":3,"cursor":cursor,"operations":[frozen]})),
-        )
-        .await
-        .unwrap();
+        let receipt = Receipt {
+            results: vec![
+                planning::push(&a, &a_assets, &remote, &frozen, &frozen)
+                    .await
+                    .unwrap(),
+            ],
+        };
         assert_eq!(receipt.results[0].status, "applied");
         a.write(|tx| {
             tx.execute(

@@ -3,20 +3,24 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": "24.x" },
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node dist/node.js",
-    "dev:worker": "wrangler dev",
+    "dev:worker": "node --import ./scripts/local-runtime.mjs node_modules/wrangler/bin/wrangler.js dev",
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
     "recovery:cloudflare": "node scripts/cloudflare-recovery.mjs",
-    "test": "npm run build && node --test tests/*.test.mjs",
+    "test": "npm run build && node --import ./scripts/local-runtime.mjs --test tests/*.test.mjs",
     "test:remote": "node --test tests/remote.test.mjs",
-    "test:native": "npm run build && node tests/native-client.mjs"
+    "test:native": "npm run build && node --import ./scripts/local-runtime.mjs tests/native-client.mjs"
   },
   "cloudflare": {
     "bindings": {
-      "SETUP_SECRET": { "description": "Paste a random 32-byte hex connection key. Keep the same key for new devices and reinstalls until explicitly rotated." }
+      "SETUP_SECRET": {
+        "description": "Paste a random 32-byte hex connection key. Keep the same key for new devices and reinstalls until explicitly rotated."
+      }
     }
   },
   "dependencies": {
@@ -28,6 +32,7 @@
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.0.0",
     "typescript": "~6.0.0",
-    "wrangler": "4.164.0"
+    "wrangler": "4.170.0",
+    "ws": "8.21.0"
   }
 }

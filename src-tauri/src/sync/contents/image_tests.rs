@@ -24,6 +24,7 @@ fn fixture() -> (tempfile::TempDir, Workspace, Assets, String, Value) {
 }
 fn acknowledge(db: &Workspace, operation: &Operation, generations: &[i64]) {
     let outcome = Outcome {
+        cursor: None,
         status: "applied".into(),
         reason: None,
         versions: Some(

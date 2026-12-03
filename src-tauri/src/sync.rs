@@ -155,6 +155,8 @@ impl Binding {
 struct Meta {
     protocol_version: u32,
     #[serde(default)]
+    client_planning: bool,
+    #[serde(default)]
     image_version_gc: u32,
     #[serde(default)]
     image_public_registration: u32,
@@ -306,7 +308,16 @@ async fn received(response: reqwest::Response) -> Result<reqwest::Response> {
     let status = response.status();
     let code: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
     let error = match code["error"].as_str() {
-        Some("unsupported_protocol") => AppError::new("SYNC_PROTOCOL", "同步协议不兼容，请配套更新同步服务与所有设备上的客户端"),
+        Some("unsupported_protocol") => AppError::new(
+            "SYNC_PROTOCOL",
+            "同步协议不兼容，请配套更新同步服务与所有设备上的客户端",
+        ),
+        Some("client_planning_required") => {
+            AppError::new("SYNC_SERVER_UPDATE", "请更新客户端后继续同步")
+        }
+        Some("snapshot_changed") => {
+            AppError::new("SYNC_SNAPSHOT_CHANGED", "同步版本已变化，稍后重新核对")
+        }
         Some("invalid_setup_secret") => AppError::new("SYNC_CODE", "认领密钥无效"),
         Some("invalid_access_key") => AppError::new("SYNC_CODE", "连接密钥无效或已更换"),
         Some("invalid_recovery_key") => AppError::new("SYNC_CODE", "恢复密钥无效、已使用或已撤销"),
@@ -332,9 +343,11 @@ async fn received(response: reqwest::Response) -> Result<reqwest::Response> {
         }
         Some("gc_not_eligible") => AppError::new("SYNC_GC_NOT_ELIGIBLE", "等待其他设备完成图片引用检查"),
         Some("gc_checkpoint_stale") => AppError::new("SYNC_GC_CHECKPOINT_STALE", "图片清理状态已变化"),
+        Some("gc_object_identity_changed") if status == StatusCode::CONFLICT => AppError::new("SYNC_GC_IDENTITY", "图片存储对象与云端登记记录不一致"),
         Some("gc_recovery_retained") => AppError::new("SYNC_GC_RETAINED", "图片仍需要保留"),
         Some("blob_not_found") => AppError::new("SYNC_BLOB_NOT_FOUND", "云端不存在这张图片"),
         Some("gc_restore_required") => AppError::new("SYNC_GC_RESTORE", "图片需要先从回收副本恢复"),
+        Some("gc_job_changed") => AppError::new("SYNC_GC_JOB_CHANGED", "图片回收任务状态已变化"),
         Some("gc_backup_pending") => AppError::new("SYNC_GC_BACKUP_PENDING", "图片仍在备份，请稍后重试"),
         Some("gc_recovery_expired") => AppError::new("SYNC_GC_EXPIRED", "图片回收副本已到期，请重新导入图片"),
         Some("seed_in_progress") => AppError::new("SYNC_WAITING_SEED", "等待云端初始化"),

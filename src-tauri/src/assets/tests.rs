@@ -973,6 +973,15 @@ async fn restart_resumes_interrupted_uploads_and_preserves_the_registered_object
         upload.file.hash.as_deref().unwrap(),
     )
     .unwrap();
+    let protected_at = db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT created_at FROM asset_public_protection WHERE sha256=?1",
+                [&upload.file.hash],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
     complete_upload(
         &db,
         &upload,
@@ -999,6 +1008,16 @@ async fn restart_resumes_interrupted_uploads_and_preserves_the_registered_object
     assert_eq!(retry.key, upload.key);
     assert!(retry.registered);
     assert_eq!(resumed.read_file(&db, &retry.file).await.unwrap(), bytes);
+    register_target(&db, &retry, &retry.key, retry.file.hash.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        db.read(|conn| Ok(conn.query_row(
+            "SELECT count(*),min(created_at) FROM asset_public_protection WHERE sha256=?1",
+            [&retry.file.hash],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?))
+        .unwrap(),
+        (1, protected_at)
+    );
     complete_upload(&db, &retry, Ok(())).unwrap();
     assert!(claim(&db).unwrap().is_none());
     let detail = resumed.detail(&db, &asset).unwrap().unwrap();

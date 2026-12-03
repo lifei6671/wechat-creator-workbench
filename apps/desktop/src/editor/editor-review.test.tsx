@@ -247,6 +247,9 @@ it("reuses link footnotes across plain paragraph splits and refreshes numbering 
     m.view.dispatch(m.view.state.tr.split(3));
     expect(m.container.querySelector(".rich-link-notes")).toBe(notes);
     m.view.dispatch(m.view.state.tr.insertText("https://example.com/new", 1));
+    expect(m.container.querySelector(".rich-link-notes")).toBe(notes);
+    expect([...m.container.querySelectorAll(".rich-link-citation")].map(node => node.textContent)).toEqual(["[^1]"]);
+    m.handle.insert("<https://example.com/explicit>");
     expect(m.container.querySelector(".rich-link-notes")).not.toBe(notes);
     expect([...m.container.querySelectorAll(".rich-link-citation")].map(node => node.textContent)).toEqual(["[^1]", "[^2]"]);
   } finally { m.dispose(); }

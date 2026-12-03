@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { unstable_dev } from "wrangler";
 import { IMAGE_GC_WAIT_MS, IMAGE_GC_RECOVERY_MS } from "../dist/image-gc.js";
 
-test("D1 and R2 execute checkpoint, verified retirement, generation restore and backup expiry", { timeout: 120000 }, async t => {
+test("D1 and R2 execute client-approved retirement, verified restore and backup expiry", { timeout: 120000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "wcb-gc-d1-"));
   assert.equal(resolve(dirname(directory)), resolve(tmpdir()));
   let worker;
@@ -31,6 +31,15 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   await rpc("/sql", [["UPDATE sync_identity SET claimed=1,seed_status='ready'"], ["INSERT INTO sync_devices(id,name,token_hash,created_at,revoked_at) VALUES('gc-device','GC device',?,0,NULL)", "a".repeat(64)]]);
   const [[state]] = await rpc("/sql", [["SELECT * FROM sync_watermarks"]]);
   const client = { instanceId: state.instance_id, epoch: state.epoch, deviceId: "gc-device", tokenHash: "a".repeat(64) };
+  const frame=async()=>{const [[s]]=await rpc('/sql',[["SELECT g.revision,s.head_cursor FROM image_gc_state g CROSS JOIN sync_watermarks s"]]);return {revision:s.revision,headCursor:s.head_cursor};};
+  async function admit(copyId,action='retire',jobId=null) {
+    const [[copy]]=await rpc('/sql',[["SELECT * FROM image_gc_copies WHERE id=?",copyId]]);
+    if(action==='retire')await rpc('/coord/intents',{client,...await frame(),changes:[{copyId,generation:copy.generation,state:'waiting',dueAt:0}]});
+    else await rpc('/sql',[["UPDATE image_gc_jobs SET expires_at=0 WHERE id=?",jobId]]);
+    const f=await frame(),plan=await rpc('/coord/plans',{client,...f,items:[{copyId,generation:copy.generation,action,jobId,retainMs:IMAGE_GC_RECOVERY_MS}]});
+    await rpc('/coord/ack',{client,...f,planId:plan.id,digest:plan.digest,complete:true,barrierPersisted:true,allowed:[0]});
+    assert.equal((await rpc('/coord/admit',{client,...f,planId:plan.id})).admitted,1);
+  }
   // Existing unmanaged copies retain their linear compatibility budget.
   // Managed graphs and repeated multi-device cycles are budgeted in image-gc-performance.test.mjs.
   for (const size of [754, 1508]) {
@@ -79,13 +88,14 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   assert.equal(uploaded.status, 200, await uploaded.clone().text());
   const copy = await uploaded.json();
   const feed = await rpc("/feed", { client, timestamp: now });
-  assert.equal(feed.candidates.length, 1);
-  await rpc("/checkpoint", { client, roundId: feed.roundId, revision: feed.revision, cursor: feed.cursor, capability: 1, complete: true, barrierPersisted: true, roots: [] });
+  assert.deepEqual(feed.candidates,[]);
+  await admit(copy.copyId);
   const job = await rpc("/begin", { client, copyId: copy.copyId, roundId: feed.roundId, timestamp: now + IMAGE_GC_WAIT_MS });
   await rpc("/run", { client, jobId: job.id, timestamp: now + IMAGE_GC_WAIT_MS });
   assert.equal((await rpc("/location", { client, hash })).state, "retired");
   const restored = await rpc("/restore", { client, hash });
   assert.notEqual(restored.key, copy.key);
+  await admit(copy.copyId,"expireBackup",job.id);
   await rpc("/expire", { client, jobId: job.id, timestamp: now + IMAGE_GC_WAIT_MS + IMAGE_GC_RECOVERY_MS });
   const generations = await rpc("/feed", { client, timestamp: now });
   assert.equal(generations.copies.find(item => item.id === copy.copyId).current, false);
@@ -96,7 +106,7 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   const publicCopy=await rpc("/public-reserve",input);assert.deepEqual(await rpc("/public-reserve",input),publicCopy);
   await rpc("/public-commit",{client,copyId:publicCopy.copyId,publicUrl:"https://images.example/"+publicCopy.key,version:null});
   const publicFeed=await rpc("/feed",{client,timestamp:now});
-  await rpc("/checkpoint",{client,roundId:publicFeed.roundId,revision:publicFeed.revision,cursor:publicFeed.cursor,capability:1,complete:true,barrierPersisted:true,roots:[]});
+  await admit(publicCopy.copyId);
   const publicJob=await rpc("/begin",{client,copyId:publicCopy.copyId,roundId:publicFeed.roundId,timestamp:now+IMAGE_GC_WAIT_MS});
   const backup={client,jobId:publicJob.id,encoded:encoded.toString("base64")};
   await rpc("/public-backup",backup);await rpc("/public-backup",backup);
@@ -106,6 +116,7 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
   await rpc("/public-commit",{client,copyId:replacement.copyId,publicUrl:"https://images.example/"+replacement.key,version:null});
   await rpc("/public-restored",{client,jobId:publicJob.id,copyId:replacement.copyId});
   await rpc("/sql",[["UPDATE image_gc_jobs SET expires_at=0 WHERE id=?",publicJob.id]]);
+  await admit(publicCopy.copyId,"expireBackup",publicJob.id);
   assert.equal((await rpc("/public-expire",{client,jobId:publicJob.id})).expired,true);
 
   let revision = 0;
@@ -122,29 +133,19 @@ test("D1 and R2 execute checkpoint, verified retirement, generation restore and 
       const operation = { operationId: `publication-${size}-${repeat}`, mutations: [{ entityType: "entry", entityId: "published-cost-article",
         baseRevision: revision, operation: "upsert", payload: { kind: "article", title: "Published", status: "published",
           contentMd: `updated-${revision}`, assetIds: ["published-cost-0001", "published-cost-0001"], coverAssetId: "published-cost-0002" } }] };
-      const { result, queries } = await rpc("/apply-cost", { client, cursor: watermarks.head_cursor, operation });
+      operation.declarations={pins:[1,2].map(n=>({sha256:(n+10000).toString(16).padStart(64,'0'),reason:'published',owner:'published-cost-article'})),blobs:[]};
+      const f=await frame();const { result, queries } = await rpc("/apply-cost", { client, cursor: watermarks.head_cursor, operation,planning:{expectedHead:f.headCursor,gcRevision:f.revision} });
       assert.equal(result.status, "applied", JSON.stringify(result));
       revision++;
       const entityWrite = queries.find(query => query.sql.startsWith("INSERT INTO sync_entities"));
       assert.ok(entityWrite.rowsRead <= 64, `Publication entity write read ${entityWrite.rowsRead} rows for ${size} unrelated assets/pins`);
       const total = queries.reduce((sum, query) => sum + query.rowsRead, 0);
-      assert.ok(total <= size * 18 + 1000, `Published push exceeded the whole-operation linear budget: ${total} rows for ${size} assets/pins`);
+      assert.ok(total <= 150, `Published push exceeded the whole-operation linear budget: ${total} rows for ${size} assets/pins`);
       t.diagnostic(`Published push with ${size} unrelated assets/pins, repeat ${repeat}: ${entityWrite.rowsRead} entity-write rows; ${total} total rows`);
     }
   }
   const [pins] = await rpc("/sql", [["SELECT sha256 FROM image_gc_protections WHERE owner='published-cost-article' ORDER BY sha256"]]);
   assert.equal(pins.length, 2);
   const [triggers] = await rpc("/sql", [["SELECT sql FROM sqlite_schema WHERE name IN ('image_gc_publish_old','image_gc_publish_new','image_gc_publish_update')"]]);
-  assert.equal(triggers.length, 3);
-  for (const trigger of triggers) {
-    const sql = trigger.sql.replaceAll("\r\n", "\n");
-    const select = sql.slice(sql.indexOf("SELECT DISTINCT"), sql.indexOf(";\nEND"))
-      .replaceAll(/(?:OLD|NEW)\.payload_json/g, "?1").replaceAll(/(?:OLD|NEW)\.entity_id/g, "?2");
-    const [plan] = await rpc("/sql", [["EXPLAIN QUERY PLAN " + select,
-      JSON.stringify({ assetIds: ["published-cost-0001"], coverAssetId: "published-cost-0002" }), "published-cost-article"]]);
-    assert.ok(plan.some(row => /SEARCH a USING .*\(entity_type=\? AND entity_id=\?\)/.test(row.detail)), JSON.stringify(plan));
-    assert.ok(plan.some(row => /SEARCH p USING .*\(sha256=\? AND reason=\? AND owner=\?\)/.test(row.detail)), JSON.stringify(plan));
-    assert.ok(!plan.some(row => /SCAN [ap](?: |$)/.test(row.detail)), JSON.stringify(plan));
-  }
-
+  assert.equal(triggers.length,0,"Published image declarations are computed by the client");
 });

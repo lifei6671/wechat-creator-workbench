@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { operation } from "../dist/protocol.js";
+import { operation } from "./reference-client-payload.mjs";
 import { imageScene } from "./image-canvas-contract.mjs";
-import { canonicalImageScene, imageSceneHash } from "../dist/image-canvas.js";
+import { canonicalImageScene, imageSceneHash } from "./reference-image-canvas.mjs";
 
 const project = scene => ({ originEntryId: "article", baseAssetId: "image-canvas-input", scene,
   assetIds: ["image-canvas-input"], createdAt: 1, updatedAt: 1 });

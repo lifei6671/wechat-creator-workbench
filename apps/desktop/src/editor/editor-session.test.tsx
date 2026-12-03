@@ -1494,7 +1494,8 @@ it.each([
     } finally {
       clock.mockRestore();
     }
-    expect(editor.querySelector("a")?.getAttribute("href")).toBe(tail.trim());
+    expect(editor.querySelector("a")).toBeNull();
+    expect(paragraphText()).toContain(tail);
     expect(handle!.captureMarkdown().markdown).toContain(source.replace(changed, replacement));
     handle!.command("undo");
     expect(editor.querySelector("strong")).toBeNull();
@@ -1931,10 +1932,11 @@ it("opens the footnote editor after pasting syntax-highlighted Markdown without 
     handle!.clipboard("paste", clipboard);
     const reference = () => container.querySelector<HTMLElement>('sup[data-type="footnote_reference"][data-label="资料"]');
     await vi.waitFor(() => expect(reference()).not.toBeNull());
-    expect(container.querySelector('dl[data-label="资料"] a')?.getAttribute("href")).toBe(url);
+    expect(container.querySelector('dl[data-label="资料"] a')).toBeNull();
+    expect(container.querySelector('dl[data-label="资料"] dd')?.textContent).toBe(url);
     expect(onChange.mock.lastCall![2]).toContain("[^资料]:");
     flushSync(() => reference()!.click());
-    expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="脚注内容"]')?.value).toContain(url);
+    expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="脚注内容"]')?.value).toBe(String.raw`https\://example.com/source`);
     expect(clipboard.onError).not.toHaveBeenCalled();
   } finally {
     flushSync(() => root.unmount());
@@ -2043,37 +2045,38 @@ it("converts a clicked link permanently and presents current and pasted links re
     clipboard.read.mockResolvedValueOnce({ html: '<a href="https://example.com/rich">富文本链接</a>' });
     handle!.clipboard("paste", clipboard);
     await vi.waitFor(() => expect(projected()).toMatch(/富文本链接\[\^\d+\]/));
+    const citationCount = editor.querySelectorAll(".rich-link-citation").length;
+    const expectPlainUrl = (url: string) => {
+      expect(editor.textContent).toContain(url);
+      expect([...editor.querySelectorAll("a")].some(anchor => anchor.getAttribute("href") === url)).toBe(false);
+      expect([...editor.querySelectorAll(".rich-link-notes dd")].some(note => note.textContent?.endsWith(url))).toBe(false);
+      expect(editor.querySelectorAll(".rich-link-citation")).toHaveLength(citationCount);
+    };
     clipboard.read.mockResolvedValueOnce("https://example.com/bare");
     handle!.clipboard("paste", clipboard);
-    const expectPlainNote = (url: string) => {
-      expect(editor.querySelector(".rich-link-notes a")).toBeNull();
-      expect([...editor.querySelectorAll(".rich-link-notes dd")].some(note => note.textContent?.endsWith(url))).toBe(true);
-    };
-    await vi.waitFor(() => expectPlainNote("https://example.com/bare"));
-    expect(editor.querySelector(':scope > p a[href$="/bare"]')?.textContent).toContain("https://example.com/bare");
+    await vi.waitFor(() => expectPlainUrl("https://example.com/bare"));
     clipboard.read.mockResolvedValueOnce("https://example.com/plain");
     handle!.clipboard("paste", clipboard, undefined, true);
-    await vi.waitFor(() => expectPlainNote("https://example.com/plain"));
+    await vi.waitFor(() => expectPlainUrl("https://example.com/plain"));
     clipboard.read.mockResolvedValueOnce({ html: "<p><strong>来源 https://example.com/中文，下一句富文本。</strong> <code>https://example.com/code</code></p>" });
     handle!.clipboard("paste", clipboard);
-    await vi.waitFor(() => expectPlainNote("https://example.com/中文"));
-    expect(Array.from(editor.querySelectorAll(":scope > p")).some(node => /\[\^\d+\]，下一句富文本。/.test(node.textContent))).toBe(true);
+    await vi.waitFor(() => expectPlainUrl("https://example.com/中文，下一句富文本。"));
     expect(editor.querySelector('code')?.textContent).toBe("https://example.com/code");
     clipboard.read.mockResolvedValueOnce("参考 https://example.com/plain-paragraph，下一句普通文本。");
     handle!.clipboard("paste", clipboard);
-    await vi.waitFor(() => expectPlainNote("https://example.com/plain-paragraph"));
-    expect(projected()).toMatch(/\[\^\d+\]，下一句普通文本。/);
+    await vi.waitFor(() => expectPlainUrl("https://example.com/plain-paragraph，下一句普通文本。"));
+    expect(projected()).not.toMatch(/plain-paragraph\[\^\d+\]/);
     const standalone = "https://example.com/资料，甲。";
     clipboard.read.mockResolvedValueOnce(standalone);
     handle!.clipboard("paste", clipboard);
-    await vi.waitFor(() => expectPlainNote(standalone));
+    await vi.waitFor(() => expectPlainUrl(standalone));
     const listUrl = "https://example.com/列表，甲。";
     const quoteUrl = "https://example.com/引文，甲。";
     clipboard.read.mockResolvedValueOnce(`- ${listUrl}\n\n> ${quoteUrl}`);
     handle!.clipboard("paste", clipboard);
     await vi.waitFor(() => {
-      expectPlainNote(listUrl);
-      expectPlainNote(quoteUrl);
+      expectPlainUrl(listUrl);
+      expectPlainUrl(quoteUrl);
     });
     render(false);
     expect(editor.querySelector(".rich-link-notes")).toBeNull();
@@ -2206,7 +2209,9 @@ it("keeps exact destinations and URL-shaped link names across article conversion
     expect(titled.querySelector(":scope > p a")?.getAttribute("title")).toBe("原有标题");
     const rawDestination = "https://example.test/资料，甲";
     const original = await mount("implicit-link-target", rawDestination, false);
-    expect(original.querySelector("a")?.getAttribute("href")).toBe(rawDestination);
+    expect(original.querySelector("a")).toBeNull();
+    expect(original.textContent).toBe(rawDestination);
+    expect(handle!.linkFootnoteMarkdown(rawDestination)).toBe(rawDestination);
     const repeated = "<https://example.test/a>[^1]\n\n[^1]: <https://example.test/a>";
     const projected = handle!.linkFootnoteMarkdown(repeated);
     const { body } = parseWechat(projected, []);

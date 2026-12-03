@@ -164,6 +164,7 @@ settings:
 
 patchedDependencies:
   markdown-it-dollarmath@0.5.0: 7dd878d660e6a484d0d166decda4a0f00c5b5e6689d0d97ee24b352ce22a122c
+  playwright-core@1.61.1: db17e7c8edbf12dd25023ba9178611a0f6513c525bf7fa7d7a5535391de22bee
 
 importers:
 
@@ -6194,11 +6195,11 @@ snapshots:
 
   picomatch@4.0.7: {}
 
-  playwright-core@1.61.1: {}
+  playwright-core@1.61.1(patch_hash=db17e7c8edbf12dd25023ba9178611a0f6513c525bf7fa7d7a5535391de22bee): {}
 
   playwright@1.61.1:
     dependencies:
-      playwright-core: 1.61.1
+      playwright-core: 1.61.1(patch_hash=db17e7c8edbf12dd25023ba9178611a0f6513c525bf7fa7d7a5535391de22bee)
     optionalDependencies:
       fsevents: 2.3.2
 

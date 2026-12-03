@@ -1,3 +1,5 @@
+import {restoredPublic as legacyRestoredPublic} from "./legacy-public-restored.mjs";
+import {authenticate} from "../dist/auth.js";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -11,6 +13,7 @@ import { openSqlite } from "../dist/adapters/sqlite.js";
 import { localFiles } from "../dist/adapters/local-files.js";
 
 const cases = [
+  "rejected_public_registration_does_not_block_unrelated_article_sync",
   "r2_upload_ignores_sync_outage_and_registers_safely_after_reopen",
   "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds",
   "url_change_between_aliases_preserves_pending_sync",
@@ -43,14 +46,48 @@ for (const testName of selected) {
   const gcTrace = [];
   let failGcStatus = null, legacyGcFeed = false;
   const uploadStats = { syncRequests: 0, puts: 0, deletes: 0 };
-  let uploadSyncOffline = false, uploadLegacyServer = false;
+  const registrationAttempts = {};
+  let legacyRestoreMode=false, loseLegacyReceipt=false;
+  let uploadSyncOffline = 0, uploadLegacyServer = false;
   let pauseRegistrationHash = null, registrationWaiting = false, releaseRegistration;
   let staleCheckpoint = false;
   let pauseDelete=false,deleteWaiting=false,releaseDelete,failNextHead=false;
   const fetch = async request => {
     const path=new URL(request.url).pathname;
-    if (testName === "r2_upload_ignores_sync_outage_and_registers_safely_after_reopen") {
-      if (path === "/__test/upload-offline") { uploadSyncOffline = true; uploadStats.syncRequests = 0; return new Response(null, { status: 204 }); }
+    if(path==='/__test/legacy-public-restoration') {
+      legacyRestoreMode=true;loseLegacyReceipt=true;const {jobId}=await request.json();
+      await db.batch([["UPDATE image_gc_jobs SET state='retired' WHERE id=?",jobId]]);return new Response(null,{status:204});
+    }
+    if(path==='/__test/current-public-restoration'){legacyRestoreMode=false;return new Response(null,{status:204});}
+    if(legacyRestoreMode&&path.startsWith('/v1/')) {
+      if(path==='/v1/meta'){const response=await app.fetch(request);const body=await response.json();delete body.clientPlanning;return Response.json(body);}
+      if(path==='/v1/sync/image-gc/public/restored') {
+        try {
+          const auth=await authenticate(db,request.headers.get('Authorization'));
+          const input=await request.json();const client={deviceId:auth.id,tokenHash:auth.tokenHash,instanceId:request.headers.get('X-Sync-Instance'),epoch:request.headers.get('X-Sync-Epoch')};
+          const result=await legacyRestoredPublic(db,client,input);
+          if(loseLegacyReceipt){loseLegacyReceipt=false;return Response.json({error:'internal_error'},{status:503});}
+          return Response.json(result);
+        }catch(error){return Response.json({error:error.code??'internal_error'},{status:error.status??500});}
+      }
+      request=new Request(request);request.headers.set('X-Sync-Planning','1');
+    }
+    if (testName === "rejected_public_registration_does_not_block_unrelated_article_sync") {
+      if (path === "/__test/registration-state") {
+        const [articles] = await db.batch([["SELECT entity_id,payload_json FROM sync_entities WHERE entity_type='entry'"]]);
+        return Response.json({ attempts: registrationAttempts, articles });
+      }
+      if (path === "/v1/sync/image-gc/public/register") {
+        const input = await request.clone().json(), { copyId } = input;
+        registrationAttempts[copyId] = (registrationAttempts[copyId] ?? 0) + 1;
+        if (copyId === "00-rejected" && registrationAttempts[copyId] === 1) {
+          const seeded = await app.fetch(new Request(request.clone(), { body: JSON.stringify({ ...input, publicUrl: input.publicUrl + "?previous-location" }) }));
+          if (!seeded.ok) throw new Error("Could not seed the conflicting registration");
+        }
+      }
+    }
+    if (["r2_upload_ignores_sync_outage_and_registers_safely_after_reopen","managed_s3_remote_retirement_converges_before_another_device_exports"].includes(testName)) {
+      if (path === "/__test/upload-offline") { uploadSyncOffline = Number(new URL(request.url).searchParams.get("status")??500); uploadStats.syncRequests = 0; return new Response(null, { status: 204 }); }
       if (path === "/__test/upload-online") { uploadSyncOffline = false; return new Response(null, { status: 204 }); }
       if (path === "/__test/upload-legacy") { uploadLegacyServer = true; return new Response(null, { status: 204 }); }
       if (path === "/__test/upload-current") { uploadLegacyServer = false; return new Response(null, { status: 204 }); }
@@ -59,7 +96,7 @@ for (const testName of selected) {
       if (path === "/__test/upload-stats") return Response.json({ ...uploadStats, objects: objects.size, registrationWaiting });
       if (path.startsWith("/v1/")) {
         uploadStats.syncRequests++;
-        if (uploadSyncOffline) return Response.json({ error: "internal_error", detail: "D1 daily read limit" }, { status: 500 });
+        if (uploadSyncOffline) return Response.json({ error: "internal_error", detail: "D1 daily read limit" }, { status: uploadSyncOffline });
         if (pauseRegistrationHash && path === "/v1/sync/image-gc/public/register" && (await request.clone().json()).sha256 === pauseRegistrationHash) {
           pauseRegistrationHash = null; registrationWaiting = true;
           await new Promise(resolve => { releaseRegistration = resolve; });
@@ -76,7 +113,7 @@ for (const testName of selected) {
       if (path === "/__test/gc-trace") return Response.json(gcTrace.splice(0));
       if (path === "/__test/gc-fail") { failGcStatus = Number(new URL(request.url).searchParams.get("status")); return new Response(null, { status: 204 }); }
       if (path === "/__test/gc-legacy") { legacyGcFeed = true; return new Response(null, { status: 204 }); }
-      if (path === "/__test/gc-stale-next-checkpoint") { staleCheckpoint = true; return new Response(null, { status: 204 }); }
+      if (path === "/__test/gc-stale-next-checkpoint") { await db.batch([["UPDATE image_gc_state SET revision=revision+1"]]); staleCheckpoint = true; return new Response(null, { status: 204 }); }
       if (path.startsWith("/v1/sync/image-gc")) gcRequests.push(`${request.method} ${path}`);
       if (path === "/v1/sync/image-gc/checkpoint" && staleCheckpoint) {
         staleCheckpoint = false;
@@ -128,17 +165,45 @@ for (const testName of selected) {
     }
     if (testName === "sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds") {
       const known = request.headers.get("If-None-Match");
+      const knownData = request.headers.get("X-Image-Gc-Data-Tag");
       if (legacyGcFeed && path === "/v1/sync/image-gc") {
         request = new Request(request);
         request.headers.delete("If-None-Match");
+        request.headers.delete("X-Image-Gc-Data-Tag");
+        request.headers.delete("X-Image-Gc-Delta");
       }
       let response;
       if (failGcStatus && path === "/v1/sync/image-gc") {
         response = Response.json({ error: "internal_error" }, { status: failGcStatus });
         failGcStatus = null;
       } else response = await app.fetch(request);
+      let dataUnchanged = null;
+      let dataDelta = null, returnedCopies = null;
+      if (path === "/v1/sync/image-gc" && response.status === 200) {
+        const body = await response.clone().json();
+        dataUnchanged = body.dataUnchanged ?? false;
+        dataDelta = body.dataDelta ?? false;
+        returnedCopies = body.copies.length;
+        if (legacyGcFeed) {
+          delete body.dataTag;
+          delete body.expiryTag;
+          delete body.dataUnchanged;
+          delete body.dataDelta;
+          delete body.removedCopies;
+          delete body.removedJobs;
+          for (const job of body.jobs) delete job.expiryCheck;
+          response = Response.json(body, { headers: response.headers });
+        }
+      }
       if (legacyGcFeed) response.headers.delete("ETag");
-      gcTrace.push({ path, method: request.method, known, status: response.status });
+      gcTrace.push({ path, method: request.method, known, knownData, dataUnchanged, dataDelta, returnedCopies, status: response.status });
+      return response;
+    }
+    if (testName === "blob_group_receipt_survives_response_loss_and_device_reregistration" && path.startsWith("/v1/blobs/") && request.method === "PUT") {
+      if (request.headers.get("X-Image-Version-Gc") === "1") throw new Error("Native body upload incorrectly requested managed image storage");
+      const response = await app.fetch(request);
+      const [[copies]] = await db.batch([["SELECT count(*) AS n FROM image_gc_copies WHERE source_sha256=?", path.split("/").at(-1)]]);
+      if (copies.n !== 0) throw new Error("Native body upload created an image copy");
       return response;
     }
     return app.fetch(request);

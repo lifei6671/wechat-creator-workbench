@@ -127,6 +127,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0038_image_canvas.sql"),
     include_str!("../migrations/0039_image_version_cleanup.sql"),
     include_str!("../migrations/0040_image_public_registration.sql"),
+    include_str!("../migrations/0041_public_protection_upsert.sql"),
+    include_str!("../migrations/0042_client_sync_planning.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -506,6 +508,27 @@ pub(crate) fn legacy_database(path:&Path,version:i64)->Result<Connection> {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "requires an isolated migration-probe.db copy of an existing workspace"]
+    fn upgrades_existing_workspace_probe() {
+        let path = std::path::PathBuf::from(std::env::var("WCB_MIGRATION_PROBE").unwrap());
+        assert_eq!(path.file_name().unwrap(), "migration-probe.db");
+        let before = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            before
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            41
+        );
+        drop(before);
+        let db = super::Workspace::open(&path).unwrap();
+        assert_eq!(
+            db.read(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?))
+                .unwrap(),
+            42
+        );
+    }
+
+    #[test]
     fn category_icon_color_migration_preserves_existing_folders() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         super::migrate(&mut conn, 0, 27).unwrap();
@@ -791,6 +814,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(old_message, "old-message");
+    }
+
+    #[test]
+    fn public_protection_upgrade_allows_upload_upserts_without_changing_existing_protection() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, 0, 40).unwrap();
+        let workspace = workspace_id(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO storage_profiles VALUES ('images','images','https://s3.example.test','auto','images','','https://cdn.example.test','unused');
+             INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at)
+             VALUES('legacy','images','old-key','https://cdn.example.test/old-key',17);
+             UPDATE asset_public_protection SET created_at=7 WHERE sha256='legacy';
+             INSERT INTO asset_public_protection VALUES('preprotected',19);
+             INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,state,remote)
+             VALUES('managed-copy','managed','images','scope','managed-key','generation','content',1,'https://cdn.example.test/managed-key','live',0);
+             INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url)
+             VALUES('managed','images','managed-key','https://cdn.example.test/managed-key');
+             UPDATE sync_progress SET cursor=41;",
+        )
+        .unwrap();
+
+        migrate(&mut conn, 40, SCHEMA_VERSION).unwrap();
+        assert_eq!(workspace_id(&conn).unwrap(), workspace);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM asset_locations", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        conn.execute_batch(
+            "INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url) VALUES
+             ('legacy','images','retry-key','https://cdn.example.test/retry-key'),
+             ('preprotected','images','new-key','https://cdn.example.test/new-key'),
+             ('managed','images','managed-key','https://cdn.example.test/managed-key')
+             ON CONFLICT(sha256,storage_profile_id) DO UPDATE
+             SET object_key=excluded.object_key,public_url=excluded.public_url;",
+        )
+        .unwrap();
+        let state: (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT created_at FROM asset_public_protection WHERE sha256='legacy'),
+                 (SELECT created_at FROM asset_public_protection WHERE sha256='preprotected'),
+                 (SELECT count(*) FROM asset_public_protection WHERE sha256='managed'),
+                 (SELECT uploaded_at FROM asset_locations WHERE sha256='legacy'),cursor FROM sync_progress",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (7, 19, 0, 17, 41));
+        assert_eq!(validate_backup_schema(&conn).unwrap(), SCHEMA_VERSION);
     }
 
     #[test]

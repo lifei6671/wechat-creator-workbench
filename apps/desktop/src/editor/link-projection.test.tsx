@@ -8,6 +8,66 @@ import { renderWechat } from "../../../../packages/wechat-renderer";
 beforeAll(() => { vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} }); });
 afterAll(() => { vi.unstubAllGlobals(); });
 
+it.each(["\n", "\r\n"])("keeps implicit URLs and emails plain through link projection and export (%j)", async newline => {
+  const plain = [
+    "https://example.test/bare",
+    "参考 https://example.test/中文，下一句。",
+    "www.example.test 和 writer@example.test 以及 mailto:writer@example.test",
+    String.raw`\<https://example.test/escaped>`,
+    "[未完成](https://example.test/incomplete",
+    "- https://example.test/list",
+    "> https://example.test/quote",
+    "| 地址 |\n| --- |\n| https://example.test/cell |",
+    "`https://example.test/code`",
+  ].join(newline + newline);
+  const explicit = "<https://example.test/angle> 和 [来源](https://example.test/inline)";
+  const source = plain + newline + newline + explicit;
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const changed = vi.fn();
+  let handle: MarkdownEditorHandle | null = null;
+  const render = (enabled: boolean) => flushSync(() => root.render(<MarkdownEditor entryId="explicit-links" value={source}
+    convertLinks={enabled} readOnly={false} ref={value => { handle = value; }} onDocumentChanged={changed} onBlur={() => {}} />));
+  try {
+    render(false);
+    await vi.waitFor(() => expect(handle).not.toBeNull());
+    expect([...container.querySelectorAll(".ProseMirror a")].map(node => node.getAttribute("href")))
+      .toEqual(["https://example.test/angle", "https://example.test/inline"]);
+    render(true);
+    expect(container.querySelectorAll(".rich-link-citation")).toHaveLength(2);
+    const projected = handle!.linkFootnoteMarkdown(source);
+    expect(projected.match(/^\[\^\d+\]:/gm)).toHaveLength(2);
+    expect(handle!.linkFootnoteMarkdown(projected)).toBe(projected);
+    expect(handle!.linkFootnoteMarkdown(plain)).toBe(plain);
+    for (const output of ["preview", "clipboard", "html"] as const) {
+      const result = await renderWechat({ markdown: projected, output, revision: 1 }, {
+        sources: vi.fn(), derive: vi.fn(), image: vi.fn(),
+      });
+      try {
+        const template = document.createElement("template");
+        template.innerHTML = result.html;
+        expect(template.content.querySelectorAll(".footnote-item, li[id^=fn]")).toHaveLength(2);
+        expect(template.content.querySelectorAll('a[href^="https:"], a[href^="mailto:"]')).toHaveLength(0);
+        for (const path of ["bare", "中文", "escaped", "incomplete", "list", "quote", "cell", "code"]) {
+          expect(template.content.textContent).toContain(`https://example.test/${path}`);
+        }
+        expect(template.content.textContent).toContain("writer@example.test");
+      } finally { result.dispose(); }
+    }
+    expect(handle!.captureMarkdown().markdown).toBe(source);
+    expect(changed).not.toHaveBeenCalled();
+    handle = null;
+    flushSync(() => root.render(<MarkdownEditor key="reopened" entryId="reopened-links" value={projected} convertLinks readOnly={false}
+      ref={value => { handle = value; }} onDocumentChanged={changed} onBlur={() => {}} />));
+    await vi.waitFor(() => expect(handle).not.toBeNull());
+    expect(container.querySelectorAll(".ProseMirror a")).toHaveLength(0);
+    expect(container.querySelectorAll('sup[data-type="footnote_reference"]')).toHaveLength(2);
+    expect(container.querySelectorAll("dl dd")).toHaveLength(2);
+    expect(handle!.captureMarkdown().markdown).toBe(projected);
+    expect(changed).not.toHaveBeenCalled();
+  } finally { flushSync(() => root.unmount()); container.remove(); }
+});
+
 it.each(["\n", "\r\n"])("projects every external source through one toggle and plan (%j)", async newline => {
   const source = [
     "正文 [来源](https://example.test/body) 和 [公众号](https://mp.weixin.qq.com/s/example)。",
