@@ -169,9 +169,9 @@ async fn baseline_recovery_rebuilds_planning_before_later_changes() {
     cloud(&db, "draft", "baseline revision two", 2);
     let entities = db.read(|conn| {
         let mut query = conn.prepare("SELECT payload_json FROM sync_bootstrap")?;
-        Ok(query.query_map([], |r| r.get::<_, String>(0))?
+        query.query_map([], |r| r.get::<_, String>(0))?
             .map(|row| serde_json::from_str::<Value>(&row?).map_err(invalid_response))
-            .collect::<Result<Vec<_>>>()?)
+            .collect::<Result<Vec<_>>>()
     }).unwrap();
     apply_snapshot(&db).unwrap();
     assert!(!db.read(|conn| Ok(conn.query_row("SELECT ready FROM sync_plan_meta", [], |r| r.get::<_, bool>(0))?)).unwrap());
