@@ -66,7 +66,7 @@ pub(super) fn purge_entry(conn: &Connection, id: &str, timestamp: i64) -> Result
     // Keep only the deletion marker so canvas references and cloud synchronization cannot resurrect the body.
     let entry = get_entry(conn, id)?;
     let status = Kind::from_key(&entry.row.kind).statuses()[0];
-    conn.execute("UPDATE entries SET title='',content_md='',summary='',category_id=NULL,source_id=NULL,
+    conn.execute("UPDATE entries SET title='',content_md='',summary='',author='',category_id=NULL,source_id=NULL,
         cover_asset_id=NULL,theme_id=NULL,published_at=NULL,published_url='',custom_properties='[]',source_details=NULL,publication_platforms='[]',wechat_publication='null',
         pinned_order=NULL,status=?2,purged_at=?3,deleted_at=COALESCE(deleted_at,?3),updated_at=?3,version=version+1
         WHERE id=?1", params![id, status, timestamp])?;
@@ -237,6 +237,7 @@ mod tests {
         let id = entry.row.id;
         db.set_deleted(&id, 1, true).unwrap();
         db.write(|tx| {
+            tx.execute("UPDATE entries SET author='公众号甲' WHERE id=?1", [&id])?;
             tx.execute(
                 "UPDATE entries SET deleted_at=?2 WHERE id=?1",
                 params![id, timestamp],
@@ -325,6 +326,7 @@ mod tests {
         let entry = db.get_entry(&id).unwrap();
         assert!(entry.row.purged_at.is_some());
         assert!(entry.fields.content_md.is_empty() && entry.fields.tags.is_empty());
+        assert_eq!(entry.fields.author.as_deref(), Some(""));
         assert!(db.revisions(&id).unwrap().is_empty());
         assert!(db.set_deleted(&id, entry.version, false).is_err());
         assert_eq!(db.get_entry(&live.row.id).unwrap().row.title, "保留");
@@ -334,6 +336,7 @@ mod tests {
             .unwrap();
         assert!(snapshot["purgedAt"].is_i64());
         assert_eq!(snapshot["contentMd"], "");
+        assert_eq!(snapshot["author"], "");
         assert!(db.read(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_dirty WHERE entity_type='entry' AND entity_id=?1)",[&id],|row|row.get::<_,bool>(0))?)).unwrap());
     }
 }

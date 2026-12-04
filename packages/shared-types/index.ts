@@ -72,6 +72,7 @@ export interface EntryFields {
   themeId?: string | null;
   tags: string[];
   summary: string;
+  author?: string;
   source: Source | null;
   publishedAt: number | null;
   publishedUrl: string;

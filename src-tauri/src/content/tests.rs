@@ -48,6 +48,7 @@ fn article(title: &str, text: &str) -> Fields {
         theme_id: None,
         tags: vec![],
         summary: String::new(),
+        author: None,
         source: None,
         published_at: None,
         published_url: String::new(),
@@ -108,6 +109,69 @@ fn search(query: &str) -> Filter {
         query: Some(query.into()),
         ..Filter::default()
     }
+}
+
+#[test]
+fn original_author_persists_without_source_and_roundtrips_through_sync() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("content.db");
+    let db = Workspace::open(&path).unwrap();
+    let mut fields = article("原创文章", "正文");
+    fields.author = Some("公众号甲".into());
+    let entry = db.create_entry(Kind::Article, Some(fields), None).unwrap();
+    let id = entry.row.id;
+    drop(db);
+    let db = Workspace::open(&path).unwrap();
+    let entry = db.get_entry(&id).unwrap();
+    assert_eq!(entry.fields.author.as_deref(), Some("公众号甲"));
+    assert!(entry.fields.source.is_none());
+    let matches = db.entries(Filter { workspace_search: Some(search::WorkspaceSearch {
+        text: "[来源:公众号甲]".into(), case_sensitive: false, match_page: None,
+    }), ..Filter::default() }).unwrap();
+    assert_eq!(matches.items.len(), 1);
+    assert_eq!(matches.items[0].id, id);
+    let payload = db.read(|conn| sync::snapshot(conn, &id)).unwrap().unwrap();
+    let remote = memory();
+    remote.write(|tx| sync::apply(tx, &id, &payload, None)).unwrap();
+    let mut entry = remote.get_entry(&id).unwrap();
+    assert_eq!(entry.fields.author.as_deref(), Some("公众号甲"));
+    assert!(entry.fields.source.is_none());
+    entry.fields.author = Some("公众号乙".into());
+    remote.save_entry(&id, entry.version, entry.fields, SaveMode::Auto).unwrap();
+    let payload = remote.read(|conn| sync::snapshot(conn, &id)).unwrap().unwrap();
+    db.write(|tx| sync::apply(tx, &id, &payload, None)).unwrap();
+    assert_eq!(db.get_entry(&id).unwrap().fields.author.as_deref(), Some("公众号乙"));
+    let mut legacy = payload;
+    legacy.as_object_mut().unwrap().remove("author");
+    db.write(|tx| sync::apply(tx, &id, &legacy, None)).unwrap();
+    assert_eq!(db.get_entry(&id).unwrap().fields.author.as_deref(), Some("公众号乙"));
+    let mut entry = db.get_entry(&id).unwrap();
+    entry.fields.author = Some(String::new());
+    db.save_entry(&id, entry.version, entry.fields, SaveMode::Auto).unwrap();
+    assert_eq!(db.get_entry(&id).unwrap().fields.author.as_deref(), Some(""));
+}
+
+#[test]
+fn entry_author_survives_removing_source_and_legacy_source_authors_remain_readable() {
+    let db = memory();
+    let mut fields = article("有来源的文章", "正文");
+    fields.source = Some(Source { url: "https://example.com/original".into(), author: "原作者".into(),
+        account_name: String::new(), original_published_at: None, imported_at: None });
+    let entry = db.create_entry(Kind::Article, Some(fields), None).unwrap();
+    assert_eq!(entry.fields.author.as_deref(), Some("原作者"));
+    let mut fields = entry.fields;
+    fields.author = Some("公众号甲".into());
+    db.save_entry(&entry.row.id, entry.version, fields, SaveMode::Auto).unwrap();
+    let mut entry = db.get_entry(&entry.row.id).unwrap();
+    assert_eq!(entry.fields.source.as_ref().unwrap().author, "原作者");
+    entry.fields.author = Some(String::new());
+    db.save_entry(&entry.row.id, entry.version, entry.fields, SaveMode::Auto).unwrap();
+    let mut entry = db.get_entry(&entry.row.id).unwrap();
+    assert_eq!(entry.fields.author.as_deref(), Some(""));
+    entry.fields.author = Some("公众号甲".into());
+    entry.fields.source = None;
+    db.save_entry(&entry.row.id, entry.version, entry.fields, SaveMode::Auto).unwrap();
+    assert_eq!(db.get_entry(&entry.row.id).unwrap().fields.author.as_deref(), Some("公众号甲"));
 }
 
 #[test]

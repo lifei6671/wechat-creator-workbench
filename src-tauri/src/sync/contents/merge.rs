@@ -97,6 +97,11 @@ pub(super) fn same_content(kind: Kind, mut local: Value, remote: &Value) -> bool
                 object.entry("iconColor").or_insert(Value::Null);
             }
             if kind == Kind::Entry {
+                if !object.contains_key("author") {
+                    let author = object.get("source").and_then(|source| source.get("author"))
+                        .and_then(Value::as_str).unwrap_or("").to_owned();
+                    object.insert("author".into(), Value::String(author));
+                }
                 object.entry("publicationPlatforms").or_insert_with(|| serde_json::json!([]));
                 object.entry("wechatPublication").or_insert(Value::Null);
             }

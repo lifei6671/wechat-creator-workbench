@@ -8,7 +8,7 @@
 
 收集公众号文章、网页和 GitHub 项目，把资料放进选题画布，接着写作、调用 AI、预览排版。微信创作工作台把这些步骤放进一个本地桌面应用，让你围绕文章持续创作。
 
-[开始使用](#开始使用) / [安装与配置](docs/getting-started.md) / [版本发布](https://github.com/lifei6671/wechat-creator-workbench/releases) / [反馈问题](https://github.com/lifei6671/wechat-creator-workbench/issues)
+[开始使用](#开始使用) / [安装与配置](docs/2026-11-29-getting-started.md) / [版本发布](https://github.com/lifei6671/wechat-creator-workbench/releases) / [反馈问题](https://github.com/lifei6671/wechat-creator-workbench/issues)
 
 ![微信创作工作台：文章编辑与标题大纲](docs/assets/img1.png)
 
@@ -76,20 +76,20 @@
 3. **写成文章**：对照资料写正文，需要时让 AI 帮忙梳理和润色。
 4. **完成排版**：选主题、看预览，复制到公众号后台检查并发布。
 
-工作台也提供本机 MCP 服务，可以让 Codex CLI、Claude Code 等客户端按你设置的权限查阅或编辑内容。[查看配置方法](docs/getting-started.md#本机-mcp)
+工作台也提供本机 MCP 服务，可以让 Codex CLI、Claude Code 等客户端按你设置的权限查阅或编辑内容。[查看配置方法](docs/2026-11-29-getting-started.md#本机-mcp)
 
 ## 开始使用
 
-项目仍在开发中，可从 [Releases](https://github.com/lifei6671/wechat-creator-workbench/releases) 下载预览版安装包，也可以按照[安装与配置指南](docs/getting-started.md)从源码运行。
+项目仍在开发中，可从 [Releases](https://github.com/lifei6671/wechat-creator-workbench/releases) 下载预览版安装包，也可以按照[安装与配置指南](docs/2026-11-29-getting-started.md)从源码运行。
 
 桌面客户端面向 Windows 和 macOS。自托管同步、图床、AI 和数据库备份均可按需配置；本地写作可以先独立使用。
 
 | 我想做什么 | 去哪里 |
 | --- | --- |
-| 在本机运行、构建或配置 AI / MCP | [安装与配置](docs/getting-started.md) |
+| 在本机运行、构建或配置 AI / MCP | [安装与配置](docs/2026-11-29-getting-started.md) |
 | 搭建多设备同步服务 | [同步服务部署](apps/sync-server/README.md) |
-| 了解更新签名和发行流程 | [发行指南](docs/release-guide.md) |
-| 查看技术方案、设计规范与研发文档 | [文档目录](docs/README.md) |
+| 了解更新签名和发行流程 | [发行指南](docs/2026-11-25-release-guide.md) |
+| 查看技术方案、设计规范与研发文档 | [文档目录](docs/2026-11-29-README.md) |
 | 报告问题或提出需求 | [GitHub Issues](https://github.com/lifei6671/wechat-creator-workbench/issues) |
 
 ## 开源与致谢

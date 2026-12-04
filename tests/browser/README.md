@@ -14,7 +14,7 @@ pnpm test:browser
 
 使用 [Playwright Test](https://github.com/microsoft/playwright) 的 Chromium、WebKit 项目，固定工具版本并复用两个引擎的同一份断言。测试自动启动 1421 端口的 Vite，退出时关闭服务；测试结果及失败 trace 写入忽略目录 `output/playwright/test-results`。现有 Windows、macOS CI 桌面矩阵运行相同命令。
 
-`morandi-theme.spec.ts` 挂载真实公众号预览和发布侧栏，验证莫兰迪的注册/选择、390px/1200px 明暗预览、正文及代码对比度、局部溢出、Mermaid、应用外观切换不重绘/不跳滚动位置，以及预览颜色不进入导出 HTML。另以 400 个附加段落对照既有技术主题，记录热渲染样本。样稿为 `fixtures/morandi-theme.md`，公众号真机人工检查见 `docs/morandi-theme-validation.md`。
+`morandi-theme.spec.ts` 挂载真实公众号预览和发布侧栏，验证莫兰迪的注册/选择、390px/1200px 明暗预览、正文及代码对比度、局部溢出、Mermaid、应用外观切换不重绘/不跳滚动位置，以及预览颜色不进入导出 HTML。另以 400 个附加段落对照既有技术主题，记录热渲染样本。样稿为 `fixtures/morandi-theme.md`，公众号真机人工检查见 `docs/2026-11-29-morandi-theme-validation.md`。
 
 `theme-quotes.spec.ts` 覆盖 9 套发布主题、LF/CRLF 原文、单段及三段引用、13 类三段提示块，分别断言 `DocumentEditor` 编辑／阅读的共享段距，以及预览、公众号复制、HTML 导出各主题的原有段距，验证两套样式隔离且切换模式后原文不变。夹具位于 `apps/desktop/tests`，不参与生产入口。
 
