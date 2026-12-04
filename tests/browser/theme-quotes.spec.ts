@@ -35,6 +35,68 @@ const themes = [
   { id: "gzh-olive-journal", top: 0, bottom: 24, end: 0 },
 ];
 
+for (const { id } of [...themes, { id: "morandi" }]) test(`${id}: exported code wraps continuously inside a justified publisher`, async ({ page }, testInfo) => {
+  await page.goto(`/tests/theme-quotes.html?theme=${id}&code=1`);
+  await expect(page.locator("body")).toHaveAttribute("data-ready", "true");
+  for (const width of [300, 677, 980]) {
+    const metrics = await page.locator("[data-output]").evaluateAll((hosts, width) => hosts.map(host => {
+      const shadow = host.shadowRoot!;
+      shadow.querySelector("style:not([data-publisher])")?.remove();
+      if (!shadow.querySelector("style[data-publisher]")) {
+        const stylesheet = document.createElement("style");
+        stylesheet.dataset.publisher = "";
+        stylesheet.textContent = ":host{display:block;text-align:justify;word-spacing:8px;letter-spacing:2px;text-indent:2em;}pre,code{white-space:pre-wrap;overflow-wrap:break-word;}";
+        shadow.append(stylesheet);
+      }
+      (host as HTMLElement).style.width = `${width}px`;
+      const pre = shadow.querySelector("pre")!;
+      const code = pre.querySelector("code")!;
+      pre.scrollLeft = 0;
+      const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      const characters: { x: number; y: number; right: number }[] = [];
+      let text = "";
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        text += node.textContent;
+        for (let i = 0; i < node.textContent!.length; i++) {
+          const range = document.createRange(); range.setStart(node, i); range.setEnd(node, i + 1);
+          const rect = range.getBoundingClientRect();
+          characters.push({ x: rect.left, y: rect.top, right: rect.right });
+        }
+      }
+      const lineEnd = text.indexOf("\n");
+      const firstLine = characters.slice(0, lineEnd);
+      const deltas = firstLine.slice(1).flatMap((position, i) => position.y === firstLine[i].y ? [position.x - firstLine[i].x] : []);
+      const lines = [...new Set(firstLine.map(position => Math.round(position.y)))];
+      const codeRight = code.getBoundingClientRect().right;
+      const endGaps = lines.slice(0, -1).map(y => codeRight - Math.max(...firstLine.filter(position => Math.round(position.y) === y).map(position => position.right)));
+      return { output: (host as HTMLElement).dataset.output, text,
+        visualLines: lines.length, endGaps,
+        smallestStep: Math.min(...deltas), largestStep: Math.max(...deltas),
+        indent: characters[lineEnd + 3].x - firstLine[0].x,
+        explicitNewline: characters[lineEnd + 3].y - firstLine.at(-1)!.y,
+        overflow: pre.scrollWidth - pre.clientWidth };
+    }), width);
+    for (const metric of metrics) {
+      const context = `${id} ${metric.output} width=${width}`;
+      expect(metric.text, context).toBe('sh -c "$(curl -fsSL https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh || wget -qO- https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh)"\n  printf "a  b\\n"\n\tprintf "<tag> & text"\n');
+      expect(metric.visualLines, context).toBeGreaterThan(1);
+      expect(metric.smallestStep, context).toBeGreaterThan(0);
+      expect(metric.largestStep - metric.smallestStep, context).toBeLessThanOrEqual(1);
+      // Closing punctuation can keep two characters together at a line end.
+      for (const gap of metric.endGaps) expect(gap, context).toBeLessThanOrEqual(metric.largestStep * 2 + 1);
+      expect(metric.indent, context).toBeGreaterThanOrEqual(metric.smallestStep * 2 - 1);
+      expect(metric.indent, context).toBeLessThanOrEqual(metric.largestStep * 2 + 1);
+      expect(metric.explicitNewline, context).toBeGreaterThan(0);
+      expect(metric.overflow, context).toBeLessThanOrEqual(1);
+    }
+  }
+  if (id === "plainly-tech" && testInfo.project.name === "chromium") {
+    await page.locator('[data-output="clipboard"]').evaluate(host => { (host as HTMLElement).style.width = "677px"; });
+    await page.locator('[data-output="clipboard"] pre').screenshot({ path: testInfo.outputPath("wechat-code-natural-wrap.png") });
+  }
+});
+
 for (const { id } of [...themes, { id: "morandi" }]) test(`${id}: exported inline styles fill the client width without extra side gutters`, async ({ page }) => {
   await page.goto(`/tests/theme-quotes.html?theme=${id}&urls=1`);
   await expect(page.locator("body")).toHaveAttribute("data-ready", "true");
