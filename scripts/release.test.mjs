@@ -49,13 +49,15 @@ test("injects only application versions and rejects drift", t => {
   writeFileSync(join(root, "package.json"), '{"version":"2.3.5"}');
   assert.throws(() => verifyVersions(root, "2.3.4"), /版本不一致/);
 });
-test("missing and placeholder release notes stop publication", t => {
-  const root = workspace(t), file = join(root, "docs/releases/v2.0.0.md");
+test("missing, duplicate and placeholder dated release notes stop publication", t => {
+  const root = workspace(t), file = join(root, "docs/releases/2026-12-04-v2.0.0.md");
   assert.throws(() => releaseNotes(root, "v2.0.0"));
   writeFileSync(file, "# 更新\nTODO " + "详细中文变化".repeat(50));
   assert.throws(() => releaseNotes(root, "v2.0.0"), /占位/);
   writeFileSync(file, "# 更新\n" + "新增独立关于页，展示实际版本与本机架构。".repeat(12));
   assert.match(releaseNotes(root, "v2.0.0"), /独立关于页/);
+  writeFileSync(join(root, "docs/releases/2026-12-05-v2.0.0.md"), readFileSync(file));
+  assert.throws(() => releaseNotes(root, "v2.0.0"), /只能有一份/);
 });
 test("manifest requires all desktop and server artifacts and matches their final names", t => {
   const root = workspace(t), tag = "v2.3.4";

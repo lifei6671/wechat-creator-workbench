@@ -30,6 +30,8 @@ function wechatThemeCss(theme: typeof wechatThemes[number]) {
   const rules = (styles: Record<string, string>) => Object.entries(styles).map(([selector, declarations]) =>
     `${selector.split(",").map(part => `[class="plainly-article"]${part.trim() === "container" ? "" : ` ${part.trim()}`}`).join(",")}{${declarations}}`).join("\n");
   const css = rules(theme.styles)
+    + ".plainly-article pre,.plainly-article pre code{text-align:left;white-space:pre-wrap;word-spacing:normal;letter-spacing:normal;word-break:break-all;overflow-wrap:anywhere;text-indent:0;}"
+    + ".plainly-article pre code{display:block;padding:0;}"
     + ".plainly-article mark{background-color:#fff7c2;color:inherit;}"
     + `.plainly-article blockquote.workbench-callout{padding:${calloutPadding};border:0;border-left:0.5px solid;font-style:normal;text-align:start;}`
     + ".plainly-article .workbench-callout .workbench-callout-title{padding:0;background:transparent !important;border-radius:0;font-weight:600;}.plainly-article .workbench-callout .workbench-callout-title strong{color:inherit !important;padding:0;background:transparent !important;}"

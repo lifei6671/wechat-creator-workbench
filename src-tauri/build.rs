@@ -20,6 +20,7 @@ fn main() {
             "get_entry",
             "create_entry",
             "import_markdown",
+            "import_document",
             "list_collections",
             "save_collection",
             "delete_collection",

@@ -1,5 +1,63 @@
 import { expect, test } from "@playwright/test";
 
+for (const width of [360, 1200]) {
+  test(`code language stays fixed while long code scrolls, width=${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/tests/article-typography.html");
+    const editor = page.locator(".ProseMirror");
+    const block = editor.locator(".rich-code-block").first();
+    const pre = block.locator("pre");
+    const header = block.locator(".rich-code-header");
+    await expect(header).toBeVisible();
+    const original = await page.evaluate(() => window.articleTest.markdown());
+    for (const theme of ["plainly-tech", "gzh-zen-whitespace"]) for (const appearance of ["light", "dark"] as const) {
+      await page.evaluate(({ theme, appearance }) => {
+        window.articleTest.theme(theme); window.setArticleAppearance(appearance);
+      }, { theme, appearance });
+      for (const reading of [false, true]) {
+        await page.evaluate(reading => window.setArticleReading(reading), reading);
+        await expect(header).toBeVisible();
+        await block.scrollIntoViewIfNeeded();
+        await pre.evaluate(element => { element.scrollLeft = 0; });
+        const before = (await header.boundingBox())!;
+        const code = (await pre.locator("code").boundingBox())!;
+        const label = (await header.locator(reading ? ".rich-code-language-passive" : "button.rich-code-language").boundingBox())!;
+        const frame = (await block.boundingBox())!;
+        expect(before.y + before.height).toBeLessThanOrEqual(code.y);
+        expect(code.y - before.y - before.height).toBeLessThanOrEqual(6);
+        const scrollArea = (await pre.boundingBox())!;
+        expect(scrollArea.y + scrollArea.height - code.y - code.height).toBeLessThanOrEqual(26);
+        expect(label.y - frame.y).toBeLessThanOrEqual(12);
+        expect(frame.x + frame.width - label.x - label.width).toBeLessThanOrEqual(20);
+        const scrollLeft = await pre.evaluate(element => {
+          element.scrollLeft = element.scrollWidth - element.clientWidth;
+          return element.scrollLeft;
+        });
+        expect(scrollLeft).toBeGreaterThan(100);
+        const after = (await header.boundingBox())!;
+        expect(Math.abs(after.x - before.x)).toBeLessThanOrEqual(1);
+        expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(1);
+        if (appearance === "light" && !reading) {
+          await block.screenshot({ path: test.info().outputPath(`${theme}-scrolled.png`) });
+        }
+      }
+    }
+    expect(await page.evaluate(() => window.articleTest.markdown())).toEqual(original);
+    await page.evaluate(() => { window.setArticleReading(false); window.articleTest.theme("plainly-tech"); });
+    await block.getByRole("button", { name: "修改代码块语言（typescript）", exact: true }).click();
+    const language = block.getByRole("textbox", { name: "代码块语言", exact: true });
+    await expect(language).toBeFocused();
+    await language.fill("shell");
+    await language.press("Enter");
+    await editor.locator(":scope > p").first().click();
+    await expect(block.getByRole("button", { name: "修改代码块语言（shell）", exact: true })).toBeVisible();
+    await expect(page.locator(".rich-mermaid img").first()).toBeVisible({ timeout: 30_000 });
+    const mermaidHeader = editor.locator('.rich-code-block[data-language="mermaid"] > .rich-code-header');
+    await expect(mermaidHeader).toHaveCount(1);
+    await expect(mermaidHeader).toBeHidden();
+  });
+}
+
 for (const appearance of ["light", "dark"]) for (const width of [360, 1200]) {
   test(`technology article: ${appearance}, width=${width}`, async ({ page }) => {
     const errors: string[] = [];

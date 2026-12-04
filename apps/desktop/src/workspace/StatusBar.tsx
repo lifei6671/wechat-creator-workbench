@@ -10,7 +10,8 @@ import { getSyncStatus, SyncStatus } from "./SyncStatus";
 import { ActionError } from "../button-feedback";
 
 export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunning, mcpError, backupProgress, migrationProgress,
-  imageStorageEnabled, assetRevision, imageUpload, syncBinding, syncActivity, syncError, syncWaitingReason, onSync, onError, onMcp, onPalette, onTrash, onSettings }: {
+  imageStorageEnabled, assetRevision, imageUpload, fileImportProgress, syncBinding, syncActivity, syncError, syncWaitingReason, onSync, onError, onMcp, onPalette, onTrash, onSettings }: {
+  fileImportProgress?: UploadProgress | null;
   queue?: SaveQueue;
   actions: Pick<DocumentActions, "mode" | "setMode" | "focusMode" | "onFocusMode" | "reading" | "publishing" | "onCopyWechat" | "feedback" | "shortcutLabels">;
   trashActive: boolean;
@@ -70,6 +71,9 @@ export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunnin
       <span className="background-status-label">{backup}</span>
     </span></Tooltip>}
 
+    {fileImportProgress && <span className="background-status" role="status" aria-live="polite">
+      <Spinner size="1" />正在导入 {fileImportProgress.completed}/{fileImportProgress.total}
+    </span>}
     <ActionError className="status-action-feedback" error={actions.feedback?.error()} />
     <div className="status-bar-right">
       {queue && <DocumentStatus key={queue.sessionId} queue={queue} reading={actions.reading} imageStorageEnabled={imageStorageEnabled}

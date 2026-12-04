@@ -47,9 +47,9 @@ export class SaveQueue {
     private readonly onCommit: () => void,
     private readonly persistRecovery?: (draft: RecoveryDraft) => Promise<void>,
   ) {
-    const { title, contentMd, status, categoryId, coverAssetId, themeId, tags, summary, source, publishedAt, publishedUrl, publicationPlatforms, customProperties, wechatPublication } = entry;
+    const { title, contentMd, status, categoryId, coverAssetId, themeId, tags, summary, author, source, publishedAt, publishedUrl, publicationPlatforms, customProperties, wechatPublication } = entry;
     this.state = {
-      fields: { title, contentMd, status, categoryId, coverAssetId, themeId, tags, summary, source, publishedAt, publishedUrl, publicationPlatforms, customProperties, wechatPublication },
+      fields: { title, contentMd, status, categoryId, coverAssetId, themeId, tags, summary, author, source, publishedAt, publishedUrl, publicationPlatforms, customProperties, wechatPublication },
       version: entry.version, revision: 0, savedRevision: 0, saving: false, processingImages: false, error: null, recoveryError: null,
     };
   }

@@ -16,6 +16,7 @@ import { AddToCollectionMenu } from "./CollectionMenu";
 import { FolderInline } from "./FolderInline";
 import { InlineEntryTitle } from "./InlineEntryTitle";
 import { useExplorerDrag } from "./explorer-drag";
+import { FileImportError } from "./file-drop-import";
 import type { DocumentOpenMode } from "./preferences";
 import type { useButtonFeedback } from "../button-feedback";
 import { SearchHitRow, WorkspaceSearch, searchDisplayDefaults, searchDisplayKey } from "./WorkspaceSearch";
@@ -97,6 +98,7 @@ export interface ExplorerHandle {
 }
 
 interface ExplorerProps {
+  fileImportError?: string;
   feedback?: ReturnType<typeof useButtonFeedback>;
   ref?: Ref<ExplorerHandle>;
   section: Exclude<Section, "assets" | "collections">;
@@ -175,7 +177,7 @@ function FolderBranch({ open, id, label, keepMounted, children }: {
     onTransitionEnd={event => {
       if (event.target === event.currentTarget && event.propertyName === "grid-template-rows" && !open && !keepMounted) setRetained(false);
     }}>
-    <ul className="folder-children" id={`folder-${id}`} data-tree-container={id} aria-label={label} inert={!open}>
+    <ul className="folder-children" id={`folder-${id}`} data-tree-container={id} data-file-import-folder={id} aria-label={label} inert={!open}>
       {(keepMounted || open || retained) && children}
     </ul>
   </div>;
@@ -186,7 +188,8 @@ export function TreeSection({ id, title, collapsed, onToggle, onExpanded, pinned
   pinned?: boolean; icon?: ReactNode; children: ReactNode;
 }) {
   const chevron = <ChevronDown size={14} className="tree-section-chevron" aria-hidden="true" />;
-  return <li className={pinned ? "tree-section tree-pinned" : "tree-section"} data-tree-pinned-area={pinned ? "" : undefined}>
+  return <li className={pinned ? "tree-section tree-pinned" : "tree-section"} data-tree-pinned-area={pinned ? "" : undefined}
+    data-file-import-blocked={id === "timeline-tags" ? "" : undefined}>
     <button type="button" className="plain-button tree-section-title" aria-expanded={!collapsed} aria-controls={id} onClick={onToggle}>
       {icon ? <>{chevron}{icon}{title}</> : <>{title}{chevron}</>}
     </button>
@@ -340,7 +343,7 @@ export function Explorer(props: ExplorerProps) {
         </FolderBranch> : null;
       return <li key={category.id} className="tree-folder" data-placement={drop}>
         {editing?.target?.id === category.id ? folderEditor(editing) : <div className="folder-row"
-          data-tree-kind="folder" data-tree-id={category.id} data-tree-title={category.name}
+          data-tree-kind="folder" data-tree-id={category.id} data-tree-title={category.name} data-file-import-folder={category.id}
           data-menu-target={contextFolder === category.id || undefined}
           data-dragging={drag.ghost?.id === category.id || undefined} data-tree-draggable={!props.treeLocked || undefined}>
           {isTimeline && (hasChildren
@@ -451,7 +454,7 @@ export function Explorer(props: ExplorerProps) {
         disabled={props.treeLocked || !page?.items.length} onClick={props.onEmptyTrash}><Trash2 size={16} /></Tool>}
     </div>}
 
-    <div className="explorer-scroll explorer-list-scroll" data-root-drop={drag.hint?.id === null || undefined}>
+    <div className="explorer-scroll explorer-list-scroll" data-file-import-root={isTree ? "" : undefined} data-root-drop={drag.hint?.id === null || undefined}>
       {isTree ? <ul className={`explorer-content folder-tree${isTimeline ? " timeline-folders" : ""}`} data-tree-container=""
         aria-label={isTimeline ? "目录" : "目录和内容"}>
         {!isTimeline && hasPinSection && <TreeSection id="tree-pinned-list" title="置顶" collapsed={pinsCollapsed} pinned
@@ -468,7 +471,7 @@ export function Explorer(props: ExplorerProps) {
           onExpanded={() => scrollAfterSectionExpands(false)} onToggle={() => collapseDirectory(!directoryCollapsed)}>
           {isTimeline && <li><div className="folder-row">
             <span className="timeline-folder-toggle" aria-hidden="true" />
-            <button type="button" id="timeline-root-folder" className="plain-button folder-select"
+            <button type="button" id="timeline-root-folder" className="plain-button folder-select" data-file-import-folder=""
               aria-current={selection?.kind === "root" ? "true" : undefined}
               onClick={() => props.onTimelineSelect?.({ kind: "root" })}>
               <span className="folder-icon folder-icon-badge" aria-hidden="true"><FolderOpen size={14} /></span>
@@ -517,6 +520,7 @@ export function Explorer(props: ExplorerProps) {
         {page?.nextOffset != null && !props.listError && <li><Button size="1" variant="ghost" className="load-more" onClick={props.onMore}>加载更多</Button></li>}
       </ul>}
     </div>
+    {isTree && <FileImportError error={props.fileImportError} />}
     {isTree && drag.ghost && <div className="tree-drag-ghost" aria-hidden="true" ref={drag.ghostElement}
       style={{ translate: `${drag.ghost.x}px ${drag.ghost.y}px` }}>{drag.ghost.kind === "folder"
         ? <span className="folder-icon-badge" style={{ backgroundColor: colorValue(draggedFolder?.iconColor) }}><DragIcon size={14} /></span>

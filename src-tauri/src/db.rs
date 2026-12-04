@@ -129,6 +129,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0040_image_public_registration.sql"),
     include_str!("../migrations/0041_public_protection_upsert.sql"),
     include_str!("../migrations/0042_client_sync_planning.sql"),
+    include_str!("../migrations/0043_entry_author.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -524,7 +525,7 @@ mod tests {
         assert_eq!(
             db.read(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?))
                 .unwrap(),
-            42
+            super::SCHEMA_VERSION
         );
     }
 

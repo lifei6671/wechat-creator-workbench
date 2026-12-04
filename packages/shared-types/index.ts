@@ -72,6 +72,7 @@ export interface EntryFields {
   themeId?: string | null;
   tags: string[];
   summary: string;
+  author?: string;
   source: Source | null;
   publishedAt: number | null;
   publishedUrl: string;
@@ -102,6 +103,7 @@ export const entrySortOrders = ["name", "nameDesc", "updated", "updatedAsc", "cr
 export type EntrySortOrder = typeof entrySortOrders[number];
 export type TimelineSelection = { kind: "folder" | "tag"; id: string } | { kind: "root" | "untagged" };
 export interface EntryFilter {
+  status?: EntryStatus;
   sort?: EntrySortOrder | "relevance";
   pinned?: boolean;
   timelineScope?: TimelineSelection;

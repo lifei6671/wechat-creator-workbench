@@ -1208,6 +1208,16 @@ async fn imported_markdown_queues_remote_and_local_images_and_preserves_unavaila
 }
 
 #[tokio::test]
+async fn dropped_markdown_keeps_unavailable_local_images_and_does_not_require_remote_services() {
+    let (_folder, db, assets) = setup();
+    let markdown = "![本地](images/a.png)\n![重复](images/a.png)\n![外链](https://example.com/a.png)\n![已有](asset://existing)";
+    let (body, unavailable) = assets.import_dropped_markdown_images(&db, markdown).await.unwrap();
+    assert_eq!(body, markdown);
+    assert_eq!(unavailable, 1);
+    assert!(assets.library(&db, 0).unwrap().items.is_empty());
+}
+
+#[tokio::test]
 async fn automatic_link_import_returns_local_images_without_waiting_for_upload() {
     let (_folder, db, mut assets) = setup();
     image_profile(&db);

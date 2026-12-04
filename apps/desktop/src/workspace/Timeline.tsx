@@ -1,14 +1,15 @@
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
-import { Button } from "@radix-ui/themes";
-import { ChevronDown, FolderOpen, Layers, Tag as TagIcon, type LucideIcon } from "lucide-react";
-import type { Category, EntryFilter, EntryPage, EntryRow, Tag, TimelineSelection } from "../../../../packages/shared-types";
+import { Button, DropdownMenu } from "@radix-ui/themes";
+import { ChevronDown, Filter, FolderOpen, Layers, Tag as TagIcon, type LucideIcon } from "lucide-react";
+import { statuses, type Category, type EntryFilter, type EntryPage, type EntryRow, type EntryStatus, type Tag, type TimelineSelection } from "../../../../packages/shared-types";
 import { desktop, errorMessage } from "../desktop";
 import { rootFolderLabel, statusLabels, untitled } from "../labels";
-import { Tool } from "../ui";
+import { Tool, Tooltip } from "../ui";
 import { CoverThumbnail } from "./Assets";
 import { allEntries, BlankAreaMenu, ContentRow, type RowActions } from "./Explorer";
 import { folderIcons } from "./folder-icons";
 import { WindowDragRegion } from "./WindowTitle";
+import { FileImportError } from "./file-drop-import";
 
 const pageSize = 60;
 const dayLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric" });
@@ -51,7 +52,10 @@ function groupEntries(items: EntryRow[]) {
   return groups;
 }
 
-export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSelectTag, includeChildren, onIncludeChildren, onPin, revision, actions, sidebarToggle, navigation, directoryToggle, blankMenu }: {
+export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSelectTag, includeChildren, onIncludeChildren, status, onStatusChange, onPin, revision, actions, sidebarToggle, navigation, directoryToggle, blankMenu, fileImportError }: {
+  status?: EntryStatus;
+  onStatusChange(status: EntryStatus | undefined): void;
+  fileImportError?: string;
   workspaceId: string | undefined;
   root: boolean;
   folder: Category | null;
@@ -90,10 +94,10 @@ export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSel
   const exactCategory = root || Boolean(folder && !includeChildren);
   const filter = useMemo<TimelineFilter>(() => ({
     categoryId, exactCategory, tagIds: tagId ? [tagId] : undefined,
-    untagged, deleted: false, pinned: false,
+    untagged, status, deleted: false, pinned: false,
     timelineScope: categoryId ? { kind: "folder", id: categoryId } : tagId ? { kind: "tag", id: tagId } : { kind: untagged ? "untagged" : "root" },
     sort: "created", kind: "article", includePreview: true, offset: 0,
-  }), [categoryId, exactCategory, tagId, untagged]);
+  }), [categoryId, exactCategory, tagId, untagged, status]);
 
   const switching = results !== null && results.filter !== filter;
   const shownHeading = hasSelection ? (switching ? results.heading : heading) : null;
@@ -190,6 +194,7 @@ export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSel
   const groupScope = JSON.stringify([workspaceId, committedFilter?.categoryId, committedFilter?.exactCategory,
     committedFilter?.tagIds?.[0], committedFilter?.untagged]);
   const Icon = shownHeading?.icon;
+  const statusLabel = `发布状态：${status ? statusLabels[status] : "全部状态"}`;
   return <aside className="timeline-pane" aria-label="文章时间流">
     <div className={navigation ? "chrome-band timeline-chrome sidebar-chrome timeline-only-chrome" : "chrome-band timeline-chrome"}
       role={navigation ? "navigation" : undefined} aria-label={navigation ? "工作区导航" : undefined}>
@@ -201,11 +206,26 @@ export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSel
           {directoryToggle}
           {shownHeading && Icon && <><Icon size={16} aria-hidden="true" /><h1>{shownHeading.label}</h1></>}
         </div>
-        {shownHeading?.hasFolder && <Tool label="包含子目录" className="chrome-icon" aria-pressed={shownHeading.includeChildren} disabled={switching}
-          onClick={() => onIncludeChildren(!includeChildren)}><Layers size={16} /></Tool>}
+        <div className="button-strip">
+          {shownHeading?.hasFolder && <Tool label="包含子目录" className="chrome-icon" aria-pressed={shownHeading.includeChildren} disabled={switching}
+            onClick={() => onIncludeChildren(!includeChildren)}><Layers size={16} /></Tool>}
+          <DropdownMenu.Root>
+            <Tooltip content={statusLabel}><DropdownMenu.Trigger>
+              <button type="button" className="plain-button chrome-icon timeline-status-filter" aria-label={statusLabel}
+                aria-pressed={status !== undefined} disabled={!hasSelection}><Filter size={16} /></button>
+            </DropdownMenu.Trigger></Tooltip>
+            <DropdownMenu.Content size="1" align="end" aria-label="发布状态">
+              <DropdownMenu.RadioGroup value={status ?? "all"} onValueChange={value => onStatusChange(value === "all" ? undefined : value as EntryStatus)}>
+                <DropdownMenu.RadioItem value="all">全部状态</DropdownMenu.RadioItem>
+                <DropdownMenu.Separator />
+                {statuses.article.map(value => <DropdownMenu.RadioItem key={value} value={value}>{statusLabels[value]}</DropdownMenu.RadioItem>)}
+              </DropdownMenu.RadioGroup>
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
+        </div>
       </div>}
     <BlankAreaMenu label="文章区操作" actions={switching ? null : blankMenu}>
-      <div className="timeline-content" inert={switching} onContextMenu={event => {
+      <div className="timeline-content" data-file-import-folder={hasSelection && !tag && !untagged ? folder?.id ?? "" : undefined} inert={switching} onContextMenu={event => {
         if (event.target instanceof Element && event.target.closest("button, input")) event.preventDefault();
       }}>
         {hasSelection && <div ref={list} className="timeline-entries explorer-list-scroll" aria-busy={switching || pending} onPointerDown={event => {
@@ -225,6 +245,7 @@ export function Timeline({ workspaceId, root, folder, tag, untagged, tags, onSel
         </div>}
       </div>
     </BlankAreaMenu>
+    <FileImportError error={fileImportError} />
   </aside>;
 }
 

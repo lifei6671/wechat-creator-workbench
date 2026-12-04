@@ -9,6 +9,7 @@ mod clipboard;
 mod commands;
 mod content;
 mod db;
+mod file_import;
 mod github_import;
 mod graphics;
 mod image_canvas;
@@ -43,6 +44,7 @@ use commands::*;
 use content::recovery::{editor_recovery_put, editor_recovery_list, editor_recovery_get, editor_recovery_discard, editor_recovery_restore};
 use content::trash::{empty_trash, trash_retention};
 use db::Workspace;
+use file_import::import_document;
 use graphics::gpu_acceleration;
 use image_canvas::{image_canvas_import,image_canvas_info,image_canvas_read,image_project_open,image_project_save,image_render_prepare,image_render_commit};
 use link_import::{import_clipping, import_link};
@@ -228,6 +230,7 @@ fn main() {
             resolve_wechat_recommendations,
             create_entry,
             import_markdown,
+            import_document,
             list_collections,
             save_collection,
             delete_collection,

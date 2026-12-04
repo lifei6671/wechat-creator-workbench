@@ -47,7 +47,7 @@ const builtinFields = {
 } satisfies Record<string, { label: string; kind: CustomProperty["kind"]; icon?: typeof Text }>;
 type Builtin = keyof typeof builtinFields;
 const builtinNames = Object.keys(builtinFields) as Builtin[];
-const sourceFields: Builtin[] = ["author", "accountName", "originalDate"];
+const sourceFields: Builtin[] = ["accountName", "originalDate"];
 const propertyDate = new Intl.DateTimeFormat("sv-SE", { year: "numeric", month: "2-digit", day: "2-digit" });
 const formatPropertyDate = (value?: number | null) => value == null ? "" : propertyDate.format(value);
 const readPropertyDate = (value: string, previous?: number | null) =>
@@ -115,7 +115,7 @@ export function PropertiesDialog({ id, queue, onClose, flushRef, ...form }: Prop
 
 function propertyValues(entry: Entry, fields: EntryFields): Record<Builtin, string> {
   return {
-    title: fields.title, sourceUrl: fields.source?.url ?? "", author: fields.source?.author ?? "",
+    title: fields.title, sourceUrl: fields.source?.url ?? "", author: fields.author ?? fields.source?.author ?? "",
     accountName: fields.source?.accountName ?? "", originalDate: formatPropertyDate(fields.source?.originalPublishedAt),
     createdDate: formatPropertyDate(entry.createdAt), summary: fields.summary, tags: "",
     publishedDate: formatPropertyDate(fields.publishedAt), publishedUrl: fields.publishedUrl,
@@ -239,9 +239,9 @@ function PropertiesForm({ entry, fields, categories, tagSuggestions, locked, onS
       change = {};
     } else if (scope === "source") {
       const url = values.sourceUrl.trim();
-      if (!url && (values.author.trim() || values.accountName.trim() || values.originalDate)) return invalid("请先填写原文链接，再保存来源信息");
+      if (!url && (values.accountName.trim() || values.originalDate)) return invalid("请先填写原文链接，再保存来源信息");
       if (!validUrl(url)) return invalid("请输入完整的 HTTP 或 HTTPS 链接");
-      change = { source: url ? { url, author: values.author.trim(), accountName: values.accountName.trim(),
+      change = { source: url ? { url, author: saved.current.source?.author ?? "", accountName: values.accountName.trim(),
         originalPublishedAt: readPropertyDate(values.originalDate, saved.current.source?.originalPublishedAt),
         importedAt: saved.current.source?.importedAt ?? null } : null };
     } else if (scope === "custom") {

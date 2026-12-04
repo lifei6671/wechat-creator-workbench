@@ -1,5 +1,26 @@
 import { expect, test } from "@playwright/test";
 
+test("saves an original author without a source link and keeps it after reopening", async ({ page }) => {
+  await page.goto("/tests/content-properties.html");
+  await page.getByRole("button", { name: "添加属性", exact: true }).click();
+  await page.getByRole("menuitem", { name: "作者", exact: true }).click();
+  const author = page.getByLabel("作者", { exact: true });
+  await expect(author).toBeFocused();
+  await expect(page.getByLabel("原文链接", { exact: true })).toHaveCount(0);
+  await author.fill("公众号甲");
+  await author.press("Tab");
+  const saved = page.getByTestId("saved");
+  await expect.poll(async () => JSON.parse(await saved.textContent() || "{}").fields).toMatchObject({ author: "公众号甲", source: null });
+  await page.getByRole("button", { name: "关闭内容属性", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "内容属性", exact: true }).click();
+  await expect(author).toHaveValue("公众号甲");
+  await author.fill("公众号乙");
+  await page.getByRole("button", { name: "关闭内容属性", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect.poll(async () => JSON.parse(await saved.textContent() || "{}").fields).toMatchObject({ author: "公众号乙", source: null });
+});
+
 test("adds independent platform properties, rejects duplicates and persists links on blur", async ({ page }) => {
   await page.goto("/tests/content-properties.html");
   const saved = page.getByTestId("saved");

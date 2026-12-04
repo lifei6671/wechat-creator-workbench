@@ -66,7 +66,6 @@
   font: 14px/1.65 var(--article-mono); letter-spacing: normal; overflow-wrap: normal;
 }
 .document-editor .rich-editor .rich-code-block code { font: inherit; }
-.document-editor .rich-editor .rich-code-header { margin-block-start: -6px; }
 .document-editor .rich-editor .rich-code-language { font-family: var(--article-mono); }
 .document-editor .rich-editor blockquote {
   margin: 20px 0; padding: 0 0 0 16px; border: 0; border-inline-start: 3px solid var(--article-border);
@@ -236,10 +235,9 @@
   background: var(--article-code-frame-background);
 }
 .document-editor[data-wechat-theme] .rich-editor .rich-code-block pre { padding: var(--article-code-padding); background: transparent; border-radius: inherit; }
+.document-editor .rich-editor .rich-code-block:not(.rich-code-active, .rich-code-language-editing) > pre { padding-block: 4px 8px; }
 .document-editor[data-wechat-theme^="gzh-"] .rich-editor .rich-code-block[data-language]:not([data-language=""]) .rich-code-header {
-  float: none; max-width: none; padding: var(--article-code-label-padding); border-bottom: var(--article-code-label-border);
-  margin-block: calc(-1 * var(--article-code-padding-top)) var(--article-code-padding-top);
-  margin-inline: calc(-1 * var(--article-code-padding-left)) calc(-1 * var(--article-code-padding-right));
+  padding: var(--article-code-label-padding); border-bottom: var(--article-code-label-border);
   white-space: normal; font: 12px/var(--article-code-label-line-height) ui-monospace, Consolas, Monaco, monospace;
 }
 .document-editor[data-wechat-theme^="gzh-"] .rich-editor .rich-code-header .rich-code-language { padding: 0; font: inherit; vertical-align: top; }
