@@ -513,7 +513,9 @@ test("uses the timeline's directory, inline input and article presentation", asy
     .filter(([command]: [string]) => command === "analytics_create_account"))).toHaveLength(0);
 });
 
-test("uses a three-column account and article workflow", async ({ page }, info) => {
+for (const platform of ["Win32", "MacIntel"]) test(`uses a three-column account and article workflow on ${platform}`, async ({ page }, info) => {
+  await page.addInitScript(platform => Object.defineProperty(navigator, "platform", { value: platform }), platform);
+  await page.reload();
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.getByRole("button", { name: "运营分析", exact: true }).click();
   const column = page.getByRole("region", { name: "已发布文章" });
@@ -541,8 +543,11 @@ test("uses a three-column account and article workflow", async ({ page }, info) 
   await expect(report.getByRole("img", { name: "累计关注" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(960);
   if (info.project.name === "chromium") await page.screenshot({ path: info.outputPath("account-report-dark.png") });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator("#analytics-accounts")).toBeVisible();
   const another = page.getByRole("button", { name: "另一个公众号" });
   await another.focus();
+  await expect(another).toBeFocused();
   await page.keyboard.press("Shift+F10");
   await expect(page.getByRole("menuitem", { name: "总体运营数据" })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -568,13 +573,14 @@ test("aligns article actions and keeps them stable when import fails", async ({ 
   await expect(load).toHaveAccessibleName("导入报表");
   for (const width of [1440, 960]) {
     await page.setViewportSize({ width, height: 740 });
-    const before = await load.boundingBox();
-    const original = await open.boundingBox();
-    expect(before).not.toBeNull();
-    expect(original).not.toBeNull();
-    expect(Math.abs(before!.y - original!.y)).toBeLessThan(1);
-    expect(before!.height).toBe(original!.height);
+    const actions = report.locator(".analytics-report-head button");
+    await expect(actions).toHaveCount(2);
+    await expect.poll(() => actions.evaluateAll(([open, load]) => {
+      const original = open.getBoundingClientRect(), before = load.getBoundingClientRect();
+      return { aligned: Math.abs(before.y - original.y) < 1, equalHeight: before.height === original.height };
+    })).toEqual({ aligned: true, equalHeight: true });
   }
+  await load.click({ trial: true });
   const before = await load.boundingBox();
   await load.click();
   await expect(report.getByRole("alert").filter({ hasText: "报表已关联其他文章" })).toBeVisible();

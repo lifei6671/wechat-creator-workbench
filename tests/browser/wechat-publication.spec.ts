@@ -267,7 +267,7 @@ test("spaces sidebar icons and keeps the shared toggle clear of Windows window c
   expect(header.x + header.width - bounds.x - bounds.width).toBeGreaterThanOrEqual(8);
   await toggle.hover();
   await expect(page.getByRole("tooltip")).toHaveText("隐藏右侧栏");
-  await page.locator(".right-sidebar").evaluate(element => { element.style.width = "300px"; });
+  await page.locator(".right-sidebar").evaluate(element => { element.style.width = "378px"; });
   const sidebarBounds = (await page.locator(".right-sidebar").boundingBox())!;
   const narrowLast = (await tools.last().boundingBox())!;
   expect(narrowLast.x + narrowLast.width).toBeLessThanOrEqual(sidebarBounds.x + sidebarBounds.width - 132);

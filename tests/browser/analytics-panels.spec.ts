@@ -50,9 +50,27 @@ async function enterAnalyticsWithoutJump(page: Page) {
     requestAnimationFrame(sample);
   });
   await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await expect(page.locator("#analytics-navigation")).toBeVisible();
+  await expect(page.locator(".analytics-panels")).not.toHaveAttribute("data-sidebar-moving", "true");
   await expect.poll(() => page.evaluate(() => Reflect.get(window, "navigationFrames").length)).toBeGreaterThan(20);
   const frames: number[] = await page.evaluate(() => Reflect.get(window, "navigationFrames"));
   expect(Math.max(...frames) - Math.min(...frames)).toBeLessThan(2);
+}
+
+async function holdAnalyticsExpansion(page: Page) {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const root = page.locator(".analytics-panels");
+  await root.evaluate(element => (element as HTMLElement).style.setProperty("--motion-layout", "60s"));
+  await page.locator("#show-sidebar").evaluate((button: HTMLButtonElement) => button.click());
+  await expect.poll(() => root.evaluate(element => [...element.querySelectorAll(":scope > [data-panel], #analytics-accounts")]
+    .some(panel => panel.getAnimations().length > 0))).toBe(true);
+  await root.evaluate(async element => {
+    const animations = [...element.querySelectorAll(":scope > [data-panel], #analytics-accounts")]
+      .flatMap(panel => panel.getAnimations());
+    for (const animation of animations) animation.pause();
+    await Promise.all(animations.map(animation => animation.ready));
+  });
 }
 
 async function sampleNavigationMotion(page: Page, button: string) {
@@ -268,17 +286,19 @@ for (const platform of ["Win32", "MacIntel"]) {
         const samples: { account?: number; article?: number; total?: number; chromeAccount: number; chromeArticle: number; chromeX: number }[] = [];
         Reflect.set(window, "entryLayoutFrames", samples);
         let remaining = 40;
+        let observedNavigation = false;
         const sample = () => {
           const account = document.querySelector("#analytics-accounts");
           const article = document.querySelector("#analytics-articles");
           const navigation = document.querySelector("#analytics-navigation");
+          if (navigation) observedNavigation = true;
           const accountChrome = document.querySelector(".analytics-account-chrome-clip");
           const articleChrome = document.querySelector(".analytics-article-chrome-clip");
           if (accountChrome && articleChrome) samples.push({ account: account?.getBoundingClientRect().width,
             article: article?.getBoundingClientRect().width, total: navigation?.getBoundingClientRect().width,
             chromeAccount: accountChrome.getBoundingClientRect().width, chromeArticle: articleChrome.getBoundingClientRect().width,
             chromeX: accountChrome.parentElement!.getBoundingClientRect().x });
-          if (--remaining) requestAnimationFrame(sample);
+          if (!observedNavigation || --remaining) requestAnimationFrame(sample);
           else Reflect.set(window, "entryLayoutFinished", true);
         };
         Reflect.set(window, "entryLayoutFinished", false);
@@ -743,30 +763,32 @@ for (const platform of ["Win32", "MacIntel"]) {
     await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics");
     await enterAnalyticsWithoutJump(page);
     await sampleNavigationMotion(page, "hide-sidebar");
+    await holdAnalyticsExpansion(page);
     const drag = await page.evaluate(async () => {
-      document.getElementById("show-sidebar")!.click();
       const account = document.getElementById("analytics-accounts")!;
       const article = document.getElementById("analytics-articles")!;
-      for (let frame = 0; frame < 30; frame++) {
-        await new Promise(requestAnimationFrame);
+      const animations = [...document.querySelectorAll(".analytics-panels > [data-panel], #analytics-accounts")]
+        .flatMap(panel => panel.getAnimations());
+      for (let step = 1; step < 100; step++) {
+        for (const animation of animations) animation.currentTime = Number(animation.effect!.getTiming().duration) * step / 100;
         const before = [account.getBoundingClientRect().width, article.getBoundingClientRect().width];
         if (before[0] < 310 || before[1] > 540) continue;
-        document.querySelectorAll(".analytics-panels > [data-panel]").forEach(panel => panel.getAnimations().forEach(animation => animation.pause()));
         const handle = document.querySelector<HTMLElement>('[aria-label="调整文章栏宽度"]')!;
         const bounds = handle.getBoundingClientRect();
         const point = { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: bounds.x + bounds.width / 2, clientY: bounds.y + 200 };
         handle.dispatchEvent(new PointerEvent("pointerdown", point));
-        await new Promise(requestAnimationFrame);
-        document.dispatchEvent(new PointerEvent("pointermove", { ...point, clientX: point.clientX + 10 }));
-        await new Promise(requestAnimationFrame);
-        const after = [account.getBoundingClientRect().width, article.getBoundingClientRect().width];
-        document.dispatchEvent(new PointerEvent("pointerup", { ...point, buttons: 0 }));
-        return { before, after };
+        return { before, point };
       }
       throw new Error("未观察到可拖动的动画中间位置");
     });
-    expect(drag.after[0]).toBeCloseTo(drag.before[0], 0);
-    expect(drag.after[1]).toBeCloseTo(drag.before[1] + 10, 0);
+    await page.clock.runFor(16);
+    await page.evaluate(point => document.dispatchEvent(new PointerEvent("pointermove", { ...point, clientX: point.clientX + 10 })), drag.point);
+    await page.clock.runFor(16);
+    const after = await page.locator("#analytics-accounts, #analytics-articles")
+      .evaluateAll(panels => panels.map(panel => panel.getBoundingClientRect().width));
+    await page.evaluate(point => document.dispatchEvent(new PointerEvent("pointerup", { ...point, buttons: 0 })), drag.point);
+    expect(after[0]).toBeCloseTo(drag.before[0], 0);
+    expect(after[1]).toBeCloseTo(drag.before[1] + 10, 0);
     await expect(page.locator(".analytics-panels")).not.toHaveAttribute("data-sidebar-moving", "true");
     expect(errors).toEqual([]);
   });
@@ -780,13 +802,16 @@ for (const platform of ["Win32", "MacIntel"]) {
     await enterAnalyticsWithoutJump(page);
     const widths = await page.locator("#analytics-accounts, #analytics-articles")
       .evaluateAll(panels => panels.map(panel => panel.getBoundingClientRect().width));
+    expect(widths).toHaveLength(2);
     await sampleNavigationMotion(page, "hide-sidebar");
+    await holdAnalyticsExpansion(page);
     const early = await page.evaluate(async minimum => {
-      document.getElementById("show-sidebar")!.click();
       const account = document.getElementById("analytics-accounts")!;
       const article = document.getElementById("analytics-articles")!;
-      for (let frame = 0; frame < 30; frame++) {
-        await new Promise(requestAnimationFrame);
+      const animations = [...document.querySelectorAll(".analytics-panels > [data-panel], #analytics-accounts")]
+        .flatMap(panel => panel.getAnimations());
+      for (let step = 1; step < 100; step++) {
+        for (const animation of animations) animation.currentTime = Number(animation.effect!.getTiming().duration) * step / 100;
         const width = account.getBoundingClientRect().width;
         if (width < 50 || width >= minimum - 10) continue;
         const handle = document.querySelector<HTMLElement>('[aria-label="调整公众号栏宽度"]')!;
@@ -803,6 +828,12 @@ for (const platform of ["Win32", "MacIntel"]) {
       throw new Error("未观察到小于拖动下限的展开位置");
     }, platform === "MacIntel" ? 300 : 192);
     expect(early).toEqual({ prevented: true, unchanged: true, animating: true });
+    await page.locator(".analytics-panels").evaluate(element => {
+      for (const panel of element.querySelectorAll(":scope > [data-panel], #analytics-accounts")) {
+        for (const animation of panel.getAnimations()) animation.finish();
+      }
+    });
+    await page.clock.runFor(350);
     await expect(page.locator(".analytics-panels")).not.toHaveAttribute("data-sidebar-moving", "true");
     expect(await page.locator("#analytics-accounts, #analytics-articles")
       .evaluateAll(panels => panels.map(panel => panel.getBoundingClientRect().width))).toEqual(widths);
