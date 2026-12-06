@@ -63,10 +63,15 @@ test("imports into the current timeline folder and the root blank area in direct
 });
 
 test("keeps the error area stable, continues after failures and blocks a second drop while busy", async ({ page }) => {
+  await page.goto("/tests/workspace-resize.html?edit=1&folder=1&holdImports=1");
+  await expect(page.locator("#timeline-row-resize")).toBeVisible();
   const timeline = page.locator(".timeline-content"), error = page.locator(".timeline-pane .file-import-error");
   const height = (await error.boundingBox())!.height;
   await drag(page, timeline, "drop", ["fail.md", "成功.txt", "无效.pdf"]);
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "fileImports").length)).toBe(1);
   await drag(page, timeline, "drop", ["重复.md"]);
+  expect(await page.evaluate(() => Reflect.get(window, "fileImports"))).toEqual([{ name: "fail.md", categoryId: null }]);
+  await page.evaluate(() => Reflect.get(window, "releaseFileImports")());
   await expect(error).toContainText("fail.md：文件读取失败");
   await expect(error).toContainText("无效.pdf：仅支持 Markdown 和 TXT 文件");
   await expect(page.locator(".tabs")).toContainText("成功");

@@ -50,7 +50,7 @@ async function enterAnalyticsWithoutJump(page: Page) {
     requestAnimationFrame(sample);
   });
   await page.getByRole("button", { name: "运营分析", exact: true }).click();
-  await expect(page.locator("#analytics-navigation")).toBeVisible();
+  await expect(page.locator("#analytics-navigation")).toBeVisible({ timeout: 15000 });
   await expect(page.locator(".analytics-panels")).not.toHaveAttribute("data-sidebar-moving", "true");
   await expect.poll(() => page.evaluate(() => Reflect.get(window, "navigationFrames").length)).toBeGreaterThan(20);
   const frames: number[] = await page.evaluate(() => Reflect.get(window, "navigationFrames"));
@@ -109,6 +109,20 @@ async function sampleNavigationMotion(page: Page, button: string) {
     return [...samples.values()];
   }, button);
 }
+
+test("opens analytics after a slow module load without moving navigation", async ({ page }) => {
+  await mockAnalytics(page, "Win32");
+  await page.route(/\/AnalyticsWorkspace\.tsx(?:$|\?)/, async route => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    await route.continue();
+  });
+  await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics");
+  const navigation = page.getByRole("button", { name: "内容目录", exact: true });
+  const before = (await navigation.boundingBox())!.x;
+  await enterAnalyticsWithoutJump(page);
+  await expect(page.getByRole("region", { name: "已发布文章", exact: true })).toBeVisible();
+  expect((await navigation.boundingBox())!.x).toBeCloseTo(before, 0);
+});
 
 for (const outcome of ["success", "error"] as const) test(`restores import feedback after completing while analytics is hidden with ${outcome}`, async ({ page }) => {
   await mockAnalytics(page, "Win32");
@@ -224,6 +238,7 @@ for (const platform of ["Win32", "MacIntel"]) {
         await expect(page.locator("#hide-analytics-accounts")).toBeVisible();
       }
       await expect.poll(async () => (await column.boundingBox())!.width).toBeGreaterThanOrEqual(416);
+      await page.getByRole("separator", { name: "调整文章栏宽度", exact: true }).click({ trial: true });
       const widths = await expectedWidths();
       const scroll = column.locator(".timeline-entries");
       await scroll.evaluate(element => { element.scrollTop = 180; });
