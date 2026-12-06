@@ -257,6 +257,13 @@ pub fn urls(markdown: &str) -> Result<BTreeSet<String>> {
     Ok(urls)
 }
 
+pub fn markdown_destination(url: &str) -> String {
+    html_escape::encode_text(url)
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
 pub fn image_edits(
     markdown: &str,
     mut resolve: impl FnMut(&str) -> Result<Option<String>>,
@@ -281,7 +288,7 @@ pub fn image_edits(
                 } else {
                     format!(" \"{}\"", title.replace('\\', "\\\\").replace('"', "\\\""))
                 };
-                edits.push((range, format!("![{alt}]({name}{title})")));
+                edits.push((range, format!("![{alt}]({}{title})", markdown_destination(&name))));
             }
             Image::Html(parts) => {
                 for image in html_images(markdown, &parts)? {
@@ -291,7 +298,7 @@ pub fn image_edits(
                     for spans in image.attributes {
                         let mut parts = spans.into_iter();
                         if let Some(first) = parts.next() {
-                            edits.push((first, name.clone()));
+                            edits.push((first, html_escape::encode_quoted_attribute(&name).into_owned()));
                             edits.extend(parts.map(|rest| (rest, String::new())));
                         }
                     }

@@ -529,13 +529,12 @@ async fn hosted_webp_fallback_uses_its_own_digest_and_extension() {
                 .export_markdown_file(&db, &format!("![图片](asset://{id})"), &path)
                 .await
                 .unwrap();
-            server.await.unwrap();
-            let name = format!("assets/{}.webp", file.hash.as_deref().unwrap());
+            server.abort();
             assert_eq!(
                 std::fs::read_to_string(path).unwrap(),
-                format!("![图片]({name})")
+                format!("![图片]({url})")
             );
-            assert_eq!(std::fs::read(folder.path().join(name)).unwrap(), hosted);
+            assert!(!folder.path().join(format!("assets/{}.webp", file.hash.as_deref().unwrap())).exists());
             continue;
         }
         let downloaded = media.read_file(&db, &file).await;
@@ -1590,6 +1589,92 @@ fn shared_markdown_samples_count_only_actual_images() {
             sample.markdown
         );
     }
+}
+
+#[tokio::test]
+async fn markdown_export_preserves_remote_links_including_cached_images() {
+    let (folder, db, assets) = setup();
+    image_profile(&db);
+    let cached = assets.import(&db, "缓存.png", &png()).unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at) SELECT sha256,'test-images','cached.png',?1,1 FROM assets WHERE id=?2",
+            params!["https://images.example.test/cached.png?size=large", cached],
+        )?;
+        tx.execute("INSERT INTO asset_urls SELECT public_url,sha256,storage_profile_id FROM asset_locations", [])?;
+        Ok(())
+    }).unwrap();
+    let markdown = "![缓存](https://images.example.test/cached.png?size=large#detail \"说明\")\n\n![外链][remote]\n\n[remote]: https://other.example.test/image.png \"远程图片\"\n\n<img src=\"https://other.example.test/inline.png\">";
+    let directory = folder.path().join("export");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("article.md");
+    assets.export_markdown_file(&db, markdown, &path).await.unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), markdown);
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn markdown_export_uses_hosted_urls_and_copies_only_local_images() {
+    let (folder, db, assets) = setup();
+    image_profile(&db);
+    let hosted = assets.import(&db, "图床.png", &png()).unwrap();
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(3, 2).write_to(&mut bytes, ImageFormat::Png).unwrap();
+    let local_bytes = bytes.into_inner();
+    let local = assets.import(&db, "本地.png", &local_bytes).unwrap();
+    let public = "https://cdn.example.test/hosted.png";
+    let (hosted_file, local_name) = db.write(|conn| {
+        let hosted_file = by_id(conn, &hosted)?;
+        conn.execute(
+            "INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at) VALUES (?1,'test-images','hosted.png',?2,1)",
+            params![hosted_file.hash, public],
+        )?;
+        Ok((hosted_file, assets.export_name(conn, &by_id(conn, &local)?)?))
+    }).unwrap();
+    std::fs::remove_file(assets.root.join(hosted_file.path.unwrap())).unwrap();
+    let markdown = format!("![图床][hosted]\n\n[hosted]: asset://{hosted} \"图床说明\"\n\n<img src='asset://{hosted}'>\n\n![本地](asset://{local})");
+    let directory = folder.path().join("export");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("article.md");
+    assets.export_markdown_file(&db, &markdown, &path).await.unwrap();
+    let exported = std::fs::read_to_string(path).unwrap();
+    assert!(exported.contains(&format!("![图床]({public} \"图床说明\")")));
+    assert!(exported.contains(&format!("[hosted]: {public} \"图床说明\"")));
+    assert!(exported.contains(&format!("<img src='{public}'>")));
+    assert!(exported.contains(&format!("![本地](assets/{local_name})")));
+    assert_eq!(std::fs::read(directory.join("assets").join(local_name)).unwrap(), local_bytes);
+    assert_eq!(std::fs::read_dir(directory.join("assets")).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn markdown_export_escapes_hosted_urls_for_markdown_and_html() {
+    let (folder, db, assets) = setup();
+    image_profile(&db);
+    let hosted = assets.import(&db, "图床.png", &png()).unwrap();
+    let public = db.read(|conn| {
+        Ok(Profile::active(conn)?.unwrap().target.public_url("owner's)/image&copy;.png"))
+    }).unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at) SELECT sha256,'test-images',?1,?2,1 FROM assets WHERE id=?3",
+            params!["owner's)/image&copy;.png", public, hosted],
+        )?;
+        Ok(())
+    }).unwrap();
+    let markdown = format!("![图床](asset://{hosted})\n\n![引用][hosted]\n\n[hosted]: asset://{hosted}\n\n<img src='asset://{hosted}'>\n\n<img src=\"asset://{hosted}\">");
+    let path = folder.path().join("article.md");
+    assets.export_markdown_file(&db, &markdown, &path).await.unwrap();
+    let exported = std::fs::read_to_string(path).unwrap();
+    let images = references::images(&exported);
+    assert_eq!(images.len(), 4);
+    assert!(images.iter().all(|image| match image {
+        references::Image::Markdown { url, .. } => url == &public,
+        references::Image::Html(parts) => {
+            let images = references::html_images(&exported, parts).unwrap();
+            images.len() == 1 && images[0].url == public
+        }
+    }));
+    assert!(exported.contains("[hosted]: https://cdn.example.test/owner's\\)/image&amp;copy;.png"));
 }
 
 #[tokio::test]
