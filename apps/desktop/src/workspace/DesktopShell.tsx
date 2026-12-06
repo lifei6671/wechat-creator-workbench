@@ -65,8 +65,9 @@ const ArticleAnalyticsSidebar = lazy(() => import("../features/analytics/Article
 const minimumDirectoryWidth = macTitleBar ? 300 : 192;
 const minimumTimelineWidth = 416;
 const minimumWritingWidth = 360;
-const minimumNavigationWidth = 337;
-const minimumAiWidth = 300;
+const minimumNavigationWidth = macTitleBar ? 362 : 337;
+// Windows: 12px inset + six 28px tools + five 12px gaps + 132px controls + 6px clearance.
+const minimumAiWidth = windowsTitleBar ? 378 : 300;
 const dividerWidth = 1;
 const dividerHitTarget = { fine: 16, coarse: 24 };
 const directoryTransitionMs = 250;

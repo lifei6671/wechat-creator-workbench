@@ -83,6 +83,10 @@
   height: var(--sidebar-button-size, 30px); min-height: var(--sidebar-button-size, 30px);
 }
 .sidebar-chrome .window-drag { flex-basis: 14px; min-width: 14px; }
+@container sidebar-chrome (width < 235px) {
+  .sidebar-chrome > .button-strip { gap: 2px; }
+  .sidebar-chrome > .button-strip .chrome-icon { --sidebar-button-size: 22px; }
+}
 .chrome-icon {
   --ghost-padding-x: 0;
   display: inline-grid; place-items: center; flex: 0 0 auto; min-width: 30px; width: 30px; height: 30px;
