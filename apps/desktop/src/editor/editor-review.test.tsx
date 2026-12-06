@@ -47,6 +47,85 @@ function click(container: HTMLElement, label: string) {
   flushSync(() => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
 }
 
+it("recognizes an existing incomplete image when its opening bracket is typed", async () => {
+  const url = "https://static.disign.me/wechat/8866f92c-a2ef-401d-b010-020c1028f3aa/20261205-672d2d8b248576cec59ec235dd0b703d55a0d8cd3508bbe8621a6c1e61548db7.webp";
+  const m = await mount(`!GPUI 原生界面]\\(https\\:${url.slice(6)})`);
+  try {
+    expect(m.view.state.doc.firstChild!.textContent).toBe(`!GPUI 原生界面](${url})`);
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, 2)));
+    const handled = m.view.someProp("handleTextInput", handler => handler(m.view, 2, 2, "[",
+      () => m.view.state.tr.insertText("[")));
+    if (!handled) m.view.dispatch(m.view.state.tr.insertText("["));
+    expect(m.view.state.doc.firstChild!.firstChild!.type.name).toBe("image");
+    expect(m.view.state.doc.firstChild!.firstChild!.attrs).toMatchObject({ src: url, alt: "GPUI 原生界面" });
+    expect(m.handle.captureMarkdown().markdown).toBe(`![GPUI 原生界面](${url})`);
+    m.handle.command("undo");
+    expect(m.view.state.doc.textContent).toBe(`!GPUI 原生界面](${url})`);
+    m.handle.command("redo");
+    expect(m.view.state.doc.firstChild!.firstChild!.type.name).toBe("image");
+  } finally { m.dispose(); }
+});
+
+it("recognizes an incomplete image after a DOM edit without replacing surrounding text", async () => {
+  const url = "https://images.example.test/a_(b).png?size=large&v=2";
+  const m = await mount(`前文 !图片说明](${url} \"图片标题\") 后文`);
+  try {
+    const text = m.view.dom.querySelector("p")!.firstChild as Text;
+    const offset = text.data.indexOf("!") + 1;
+    text.insertData(offset, "[");
+    document.getSelection()!.collapse(text, offset + 1);
+    document.dispatchEvent(new Event("selectionchange"));
+    await vi.waitFor(() => expect(m.view.state.doc.firstChild!.childCount).toBe(3));
+    const paragraph = m.view.state.doc.firstChild!;
+    expect(paragraph.child(0).text).toBe("前文 ");
+    expect(paragraph.child(1).type.name).toBe("image");
+    expect(paragraph.child(1).attrs).toMatchObject({ src: url, alt: "图片说明", title: "图片标题" });
+    expect(paragraph.child(2).text).toBe(" 后文");
+    expect(m.view.state.selection.empty).toBe(true);
+    expect(m.view.state.selection.from).toBe(5);
+  } finally { m.dispose(); }
+});
+
+it.each([
+  "`!图片](https://images.example.test/a.png)`",
+  "```\n!图片](https://images.example.test/a.png)\n```",
+  "!图片](https://images.example.test/a.png",
+])("keeps code and still-incomplete image syntax as text ($source)", async source => {
+  const m = await mount(source);
+  try {
+    let position = 0;
+    m.view.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text!.includes("!")) position = pos + node.text!.indexOf("!") + 1;
+    });
+    m.view.dispatch(m.view.state.tr.insertText("[", position));
+    const types: string[] = [];
+    m.view.state.doc.descendants(node => { types.push(node.type.name); });
+    expect(types).not.toContain("image");
+    expect(m.view.state.doc.textContent).toContain("![图片](https://images.example.test/a.png");
+  } finally { m.dispose(); }
+});
+
+it("keeps escaped image examples literal when another part of the paragraph is edited", async () => {
+  const m = await mount("\\!\\[图片\\]\\(https://images.example.test/a.png) 后文");
+  try {
+    m.view.dispatch(m.view.state.tr.insertText("补充", m.view.state.doc.content.size - 1));
+    expect(m.view.state.doc.firstChild!.firstChild!.type.name).toBe("text");
+    expect(m.view.state.doc.textContent).toBe("![图片](https://images.example.test/a.png) 后文补充");
+  } finally { m.dispose(); }
+});
+
+it.each(["inlineCode", "link"])("keeps an opening bracket inserted with an explicit %s mark as text", async mark => {
+  const m = await mount("!图片](https://images.example.test/a.png)");
+  try {
+    const stored = m.view.state.schema.marks[mark].create(mark === "link" ? { href: "https://example.test" } : undefined);
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, 2)).setStoredMarks([stored]));
+    m.view.dispatch(m.view.state.tr.insertText("["));
+    expect(m.view.state.doc.textContent).toBe("![图片](https://images.example.test/a.png)");
+    expect(m.view.state.doc.firstChild!.child(1).text).toBe("[");
+    expect(m.view.state.doc.firstChild!.child(1).marks.some(value => value.type.name === mark)).toBe(true);
+  } finally { m.dispose(); }
+});
+
 it.each(["**", "__"])("recognizes %s bold when a separator is added after its closing delimiter", async delimiter => {
   const source = `${delimiter}标题：${delimiter}不到两个月斩获 2.3K Star！`;
   const m = await mount(source);

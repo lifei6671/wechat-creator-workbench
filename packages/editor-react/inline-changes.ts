@@ -6,6 +6,37 @@ import type { EditorView } from "@milkdown/kit/prose/view";
 
 const classified = new WeakMap<Transaction, number[] | null>();
 
+type ImageSyntax = {
+  type: string;
+  url?: string;
+  alt?: string | null;
+  title?: string | null;
+  children?: ImageSyntax[];
+  position?: { start: { offset?: number }; end: { offset?: number } };
+};
+
+export function repairImageOpeningBracket(transaction: Transaction, state: EditorState, parse: (source: string) => ImageSyntax) {
+  const [step] = transaction.steps;
+  if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep) || step.from !== step.to
+    || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
+    || step.slice.content.firstChild?.text !== "[" || transaction.getMeta("uiEvent")
+    || transaction.getMeta("composition") != null || isHistoryTransaction(transaction)) return null;
+  if (step.slice.content.firstChild!.marks.some(mark => mark.type.spec.code || mark.type.name === "link")) return null;
+  const point = transaction.before.resolve(step.from);
+  if (!point.textOffset || point.parent.type.spec.code) return null;
+  const node = point.parent.child(point.index());
+  if (!node.isText || node.marks.some(mark => mark.type.spec.code || mark.type.name === "link")) return null;
+  const start = point.textOffset - 1;
+  if (node.text![start] !== "!") return null;
+  const source = "![" + node.text!.slice(point.textOffset);
+  const image = parse(source).children?.[0]?.children?.[0];
+  if (image?.type !== "image" || image.position?.start.offset !== 0) return null;
+  const from = step.from - 1;
+  return state.tr.replaceWith(from, from + image.position.end.offset!, state.schema.nodes.image.create({
+    src: image.url!, alt: image.alt ?? "", title: image.title ?? "",
+  }));
+}
+
 export function insertCodeFence(view: EditorView, from: number, to: number, text: string) {
   if (from !== to || !/^`+$/.test(text) || view.composing) return false;
   const { state } = view;

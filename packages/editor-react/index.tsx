@@ -28,7 +28,7 @@ import "@milkdown/kit/prose/view/style/prosemirror.css";
 import "@milkdown/kit/prose/tables/style/tables.css";
 import "@milkdown/kit/prose/gapcursor/style/gapcursor.css";
 import "./editor.css";
-import { inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairInlineStrong } from "./inline-changes";
+import { inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairImageOpeningBracket, repairInlineStrong } from "./inline-changes";
 import type { WorkspaceSearchHit } from "../shared-types";
 import { locateSearchHit } from "./search-location";
 import { projectReviewText, reviewRanges, type ReviewSnapshot, type ReviewMark, type ReviewRange } from "./review-projection";
@@ -976,7 +976,8 @@ export function MarkdownEditor(props: Props) {
               if (fence) return fence;
             }
           }
-          return repairInlineStrong(transaction, state, source => ctx.get(parserCtx)(source));
+          return repairImageOpeningBracket(transaction, state, source => ctx.get(remarkCtx).parse(source))
+            ?? repairInlineStrong(transaction, state, source => ctx.get(parserCtx)(source));
         },
       })))
       .use($prose(() => new Plugin<DecorationSet>({
