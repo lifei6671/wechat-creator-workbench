@@ -1,4 +1,5 @@
 export type * from "./image-canvas";
+export type * from "./analytics";
 export type EntryKind = "idea" | "reference" | "article";
 export type EntryStatus = "inbox" | "planned" | "used" | "archived" | "unread" | "reviewed" | "draft" | "ready" | "published";
 export const statuses: Record<EntryKind, readonly EntryStatus[]> = {

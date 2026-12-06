@@ -63,7 +63,7 @@ export function clientRequests(raw) {
  const seedEntities=new Map(),frozen=new Map();
  const request=async(path,method='GET',headers={},data,attempt=0)=>{
    headers={'X-Sync-Planning':'1',...headers};
-   if(path!=='sync/push'||method!=='POST'||!Array.isArray(data?.operations)||data.protocolVersion!==3)return raw(path,method,headers,data);
+   if(path!=='sync/push'||method!=='POST'||!Array.isArray(data?.operations)||data.protocolVersion!==4)return raw(path,method,headers,data);
    const who=headers.Authorization??'';
    const state=await raw('sync/state','GET',headers);
    if(state.status!==200)return raw(path,method,headers,{...data,planning:{expectedHead:0,gcRevision:0}});

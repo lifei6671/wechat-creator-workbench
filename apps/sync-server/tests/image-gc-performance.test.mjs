@@ -129,7 +129,7 @@ for (const size of dailyIdleReplay ? [1508] : [754, 1508]) test(`D1 real image g
     if (number % 12 >= 7 || number % 12 >= blockSize - 5 || number < aliasCount || number === 0) retained.add(assets[originalCount + number].hash);
   }
   const roots = [...retained].sort();
-  const headers = client => ({ Authorization: `Bearer ${client.token}`, "X-Sync-Protocol": "3", "X-Sync-Planning":"1", "X-Sync-Instance": state.instance_id, "X-Sync-Epoch": state.epoch });
+  const headers = client => ({ Authorization: `Bearer ${client.token}`, "X-Sync-Protocol": "4", "X-Sync-Planning":"1", "X-Sync-Instance": state.instance_id, "X-Sync-Epoch": state.epoch });
   const latencies = [], resources = { requests: 0, responseBytes: 0, requestBytes: 0, sqlQueries: 0, sqlMs: 0, r2Calls: 0, expiryRequests: 0, measurementHeaderBytes: 0,
     bodyBlobGets: 0, bodyBlobPuts: 0, bodyValidationGets: 0, bodyBlobReadBytes: 0, bodyBlobWrittenBytes: 0, bodyTransferNetworkBytes: 0 };
   async function http(client, path, method = "GET", input, extra = {}) {
@@ -270,7 +270,7 @@ for (const size of dailyIdleReplay ? [1508] : [754, 1508]) test(`D1 real image g
     const planned=planOperation(c.local,op);assert.equal(planned.reason,null,planned.reason);op.declarations=planned.declarations;
     const clock=await http(c,'/v1/sync/state');const state=JSON.parse(clock.body);
     assert.equal(c.cursor,state.headCursor,'plan must use the mirror head, not a freshly observed CAS number');assert.equal(c.feed.revision,state.gcRevision,'plan must use the imported GC snapshot');
-    const r=await http(c,'/v1/sync/push','POST',{protocolVersion:3,cursor:c.cursor,planning:{expectedHead:c.cursor,gcRevision:c.feed.revision},operations:[op]});
+    const r=await http(c,'/v1/sync/push','POST',{protocolVersion:4,cursor:c.cursor,planning:{expectedHead:c.cursor,gcRevision:c.feed.revision},operations:[op]});
     assert.equal(r.status,200,r.body);assert.equal(JSON.parse(r.body).results[0].status,'applied');revision++;
     assert.ok(reads(r)<150,`opaque push scanned unrelated records: ${reads(r)}`);return [clock,r];
   }
@@ -287,6 +287,55 @@ for (const size of dailyIdleReplay ? [1508] : [754, 1508]) test(`D1 real image g
     max.bodyTransferBytes=body.length*9;measureMax(max.body,total);
   }
   assert.equal(resources.bodyValidationGets,0);assert.equal(resources.bodyBlobGets,64);assert.equal(resources.bodyBlobPuts,8);
+  await phase('analytics');
+  const analyst=clients[0];
+  const analyticsCost={reads:0,writes:0,requests:0,bytes:0};
+  const accountPayload={accountId:"performance-account",publicationId:null,partition:null,
+    identity:{name:"压测账户",externalKey:null,createdAt:now},chunks:null,bindings:[],evidence:[],facts:[]};
+  async function analyticsPush(operationId,mutations) {
+    const operation={operationId,mutations};
+    const planned=planOperation(analyst.local,operation);
+    assert.equal(planned.reason,null,planned.reason);
+    operation.declarations=planned.declarations;
+    const stateResponse=await http(analyst,'/v1/sync/state');
+    const clock=JSON.parse(stateResponse.body);
+    assert.equal(analyst.cursor,clock.headCursor);
+    assert.equal(analyst.feed.revision,clock.gcRevision);
+    const response=await http(analyst,'/v1/sync/push','POST',{
+      protocolVersion:4,cursor:analyst.cursor,planning:{expectedHead:analyst.cursor,gcRevision:analyst.feed.revision},
+      operations:[operation],
+    });
+    assert.equal(response.status,200,response.body);
+    assert.equal(JSON.parse(response.body).results[0].status,"applied",response.body);
+    assert.ok(reads(response)<150,JSON.stringify(response.queries));
+    add(analyticsCost,totals([stateResponse,response]));
+    for(const peer of clients){
+      const result=await cycle(peer);
+      assert.ok(mutations.every(mutation=>result.received.some(entity=>entity.entityId===mutation.entityId)));
+      add(analyticsCost,result);
+    }
+  }
+  await analyticsPush("analytics-account",[{entityType:"analytics_account",entityId:accountPayload.accountId,
+    baseRevision:0,operation:"upsert",payload:accountPayload}]);
+  const windows=[1,7,29];
+  for(let articleIndex=0;articleIndex<3;articleIndex++){
+    const publicationId=`analytics-article-${articleIndex}`;
+    for(const [revision,window] of windows.entries()){
+      const evidence=[{fileSha256:digest(Buffer.from(`${publicationId}-${window}`)),parserVersion:1,coverageEnd:`2026-10-${String(window+1).padStart(2,"0")}`}];
+      const facts=Array.from({length:(window+1)*10},(_,index)=>{
+        const date=`2026-10-${String(Math.floor(index/10)+1).padStart(2,"0")}`;
+        return {key:{kind:"daily",start:date,end:date,dimension:index%10===0?"":`渠道${index%10}`,bucket:""},
+          values:{read_users:[108,0],read_count:[128,0],share_users:[12,0],share_count:[14,0]}};
+      });
+      const payload={...accountPayload,publicationId,identity:{entryId:"performance-article",title:"样本文章",
+        url:`https://mp.weixin.qq.com/s/${publicationId}`,urlKey:`https://mp.weixin.qq.com/s/${publicationId}`,
+        externalKey:null,publishedOn:"2026-10-01",identityRevision:1},evidence,facts};
+      assert.ok(Buffer.byteLength(JSON.stringify(payload))<128*1024);
+      await analyticsPush(`${publicationId}-${window}`,[{entityType:"analytics_publication",entityId:publicationId,
+        baseRevision:revision,operation:"upsert",payload}]);
+    }
+  }
+  report.analyticsActivity={...analyticsCost,publications:3,pushes:10,devices:8,basis:"one account setup and three publications with D1/D7/D29"};
   for(let i=0;i<3;i++){const a=assets.at(-1),generation='delayed-'+i;const response=await http(clients[0],'/v1/sync/image-gc/public/register','POST',{copyId:'delayed-copy-'+i,generation,sha256:a.hash,contentSha256:a.hash,bytes:a.bytes.length,scope:'c'.repeat(64),key:`images/wcbgc-s3-${state.instance_id}-${state.epoch}-${generation}.png`,publicUrl:`https://images.example/${generation}.png`,version:null,protected:false});assert.equal(response.status,200,response.body);
     const total=totals([response]);for(let round=0;round<2;round++)for(const c of clients)add(total,await cycle(c));measureMax(max.registration,total);
   }
@@ -463,6 +512,8 @@ for (const size of dailyIdleReplay ? [1508] : [754, 1508]) test(`D1 real image g
       estimatedImageR2:{basis:"One MiB per managed generation; byte estimates, not a 24-hour replay",puts:renderCount+imageUploadsPerDay,gets:renderCount*3+imageUploadsPerDay*9,removes:renderCount*2,readBytes:(renderCount*3+imageUploadsPerDay*9)*1024*1024,writtenBytes:(renderCount+imageUploadsPerDay)*1024*1024},
       estimatedS3:{basis:"Private-independent S3 calls per public retirement: initial GET, identity HEAD, verified GET, conditional DELETE, absence HEAD; one MiB per object",publicRetirements:renderCount/2,gets:renderCount,heads:renderCount,removes:renderCount/2,readBytes:renderCount*1024*1024},
       unamortizedUpperBound:{dailyReads:dailyReads+imageReads+(perJob.reads-gc.reads)*renderCount,dailyWrites:dailyWrites+imageWrites+(perJob.writes-gc.writes)*renderCount,dailyRequests:dailyRequests+imageRequests+(perJob.requests-gc.requests)*renderCount,dailyMetadataNetworkBytes:dailyMetadataNetworkBytes+(perJob.bytes-gc.bytes)*renderCount},perJob};
+    estimate.dailyReads+=analyticsCost.reads;estimate.dailyWrites+=analyticsCost.writes;
+    estimate.dailyRequests+=analyticsCost.requests;estimate.dailyMetadataNetworkBytes+=analyticsCost.bytes;
     assert.ok(estimate.dailyReads<4000000,JSON.stringify(estimate));assert.ok(estimate.dailyWrites<80000,JSON.stringify(estimate));assert.ok(estimate.dailyRequests<80000,JSON.stringify(estimate));
     assert.ok(estimate.dailyMetadataNetworkBytes<512*1024*1024);assert.ok(dailyBodyTransferBytes<256*1024*1024);t.diagnostic(JSON.stringify({assets:size,...estimate}));
   }

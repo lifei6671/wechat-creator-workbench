@@ -2,7 +2,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { declarations } from "./client-planning.js";
 
 export const KiB = 1024;
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 export const MiB = 1024 * KiB;
 export const MAX_PUSH_BYTES = MiB;
 export const MAX_BLOB_BYTES = 25 * MiB;
@@ -51,7 +51,9 @@ export function queryInteger(value: string | undefined, fallback: number): numbe
 export function entityType(value: unknown) {
   if (value !== "asset" && value !== "category" && value !== "entry" && value !== "collection"
       && value !== "collection_node" && value !== "collection_edge" && value !== "wechat_publication_defaults"
-      && value !== "image_project" && value !== "image_render") invalid("unsupported_entity");
+      && value !== "image_project" && value !== "image_render"
+      && value !== "analytics_account" && value !== "analytics_publication"
+      && value !== "analytics_publication_month" && value !== "analytics_account_month") invalid("unsupported_entity");
   return value;
 }
 

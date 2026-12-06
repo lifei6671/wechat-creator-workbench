@@ -252,7 +252,7 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
         }
     }
     let response = request
-        .header("X-Sync-Protocol", "3")
+        .header("X-Sync-Protocol", "4")
         .send()
         .await
         .map_err(super::super::network_error)?;

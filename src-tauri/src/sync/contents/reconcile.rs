@@ -230,6 +230,10 @@ fn dependencies_available(
         Kind::Category => &[(Kind::Category, "parentId")],
         Kind::ImageProject => &[(Kind::Asset,"baseAssetId")],
         Kind::ImageRender => &[(Kind::ImageProject,"projectId"),(Kind::Asset,"outputAssetId")],
+        Kind::AnalyticsPublication | Kind::AnalyticsAccountMonth => {
+            &[(Kind::AnalyticsAccount, "accountId")]
+        }
+        Kind::AnalyticsPublicationMonth => &[(Kind::AnalyticsPublication, "publicationId")],
         Kind::Entry => &[
             (Kind::Category, "categoryId"),
             (Kind::Asset, "coverAssetId"),
@@ -261,6 +265,22 @@ fn dependencies_available(
     for (kind, id) in references {
         if let Some(target) = pending.get(&(kind.key(), id)) {
             if target.deleted_at.is_some() && !matches!(kind, Kind::Entry|Kind::ImageProject) {
+                return Ok(false);
+            }
+        } else if matches!(kind, Kind::AnalyticsAccount | Kind::AnalyticsPublication) {
+            let table = if kind == Kind::AnalyticsAccount {
+                "analytics_accounts"
+            } else {
+                "analytics_publications"
+            };
+            if !conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1) OR EXISTS(
+                SELECT 1 FROM analytics_sync_quarantine WHERE entity_type=?2 AND entity_id=?1)"
+                ),
+                params![id, kind.key()],
+                |row| row.get::<_, bool>(0),
+            )? {
                 return Ok(false);
             }
         } else if kind == Kind::ImageProject {

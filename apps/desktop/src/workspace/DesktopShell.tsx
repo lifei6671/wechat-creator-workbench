@@ -1,6 +1,6 @@
-import { Activity, lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent } from "react";
 import { Button, Theme } from "@radix-ui/themes";
-import { FilePenLine, Folder, Globe, Image, List, Search, Workflow } from "lucide-react";
+import { ChartNoAxesColumnIncreasing, FilePenLine, Folder, Globe, Image, List, Search, Workflow } from "lucide-react";
 import { Group, Panel, Separator, useGroupRef, usePanelRef } from "react-resizable-panels";
 import type { CanvasCardColor, Category, CategoryIcon, CategoryPlacement, Collection, Entry, EntryFields, EntryFilter, EntryPage, EntryRow, Library, SaveMode, SaveResult, TimelineSelection, WorkspaceSearchHit } from "../../../../packages/shared-types";
 import type { ClipboardAction, ClipboardIO, ImageContext, MarkdownEditorHandle } from "../../../../packages/editor-react";
@@ -55,9 +55,13 @@ import { useFileDropImport, type FileImportTarget } from "./file-drop-import";
 import "../styles/right-sidebar.css";
 import "../styles/wechat-publication.css";
 import "./collection-canvas.css";
+import type { AnalyticsRoute } from "../features/analytics/AnalyticsWorkspace";
+import { fitAnalyticsNavigation, readAnalyticsNavigation, readAnalyticsWidths } from "../features/analytics/analytics-layout";
 
 const AiPanel = lazy(() => import("./AiPanel").then(module => ({ default: module.AiPanel })));
 const CollectionCanvas = lazy(() => import("./CollectionCanvas").then(module => ({ default: module.CollectionCanvas })));
+const AnalyticsWorkspace = lazy(() => import("../features/analytics/AnalyticsWorkspace").then(module => ({ default: module.AnalyticsWorkspace })));
+const ArticleAnalyticsSidebar = lazy(() => import("../features/analytics/ArticleAnalytics").then(module => ({ default: module.ArticleAnalyticsSidebar })));
 const minimumDirectoryWidth = macTitleBar ? 300 : 192;
 const minimumTimelineWidth = 416;
 const minimumWritingWidth = 360;
@@ -85,7 +89,20 @@ type Modal =
 const destinations = [
   ["folders", Folder, "内容目录"], ["timeline", List, "文章时间流"], ["search", Search, "全文搜索"], ["assets", Image, "素材库"],
   ["imports", Globe, "导入的外部文章"], ["collections", Workflow, "专题"],
+  ["analytics", ChartNoAxesColumnIncreasing, "运营分析"],
 ] as const;
+
+function hasPublishedWechat(entry: Entry | undefined) {
+  if (entry?.kind !== "article" || entry.status !== "published" || entry.deletedAt !== null) return false;
+  const value = entry.publicationPlatforms?.find(platform => platform.platform.trim() === "微信公众号")?.url ?? entry.publishedUrl;
+  try {
+    const url = new URL(value);
+    if (url.host !== "mp.weixin.qq.com" || url.username || url.password || !["http:", "https:"].includes(url.protocol)) return false;
+    const identity = new Map(url.searchParams);
+    return /^\/s\/[^/]+$/u.test(url.pathname) || url.pathname === "/s" &&
+      ["__biz", "mid", "idx"].every(key => Boolean(identity.get(key)));
+  } catch { return false; }
+}
 
 function useMedia(query: string) {
   const [matches, setMatches] = useState(() => matchMedia(query).matches);
@@ -107,6 +124,17 @@ export function DesktopShell() {
   const [library, setLibrary] = useState<Library | null>(null);
   const workspaceId = library?.workspaceId;
   const collectionMode = section === "collections";
+  const analyticsMode = section === "analytics";
+  const [initialAnalyticsWidths] = useState(readAnalyticsWidths);
+  const [analyticsAccountShown, setAnalyticsAccountShown] = useState(() => useStoredInitial<string>("analytics-account-mode", "shown") !== "manual");
+  const analyticsAccountWidth = useRef(analyticsAccountShown ? initialAnalyticsWidths.account : 0);
+  const analyticsArticleWidth = useRef(initialAnalyticsWidths.article + 1);
+  const [analyticsLocation, setAnalyticsLocation] = useState<{ workspaceId?: string; route: AnalyticsRoute }>();
+  const [retainedAnalyticsWorkspace, setRetainedAnalyticsWorkspace] = useState<string>();
+  const [analyticsLayoutReady, setAnalyticsLayoutReady] = useState(false);
+  const analyticsRoute = analyticsLocation?.workspaceId === workspaceId && analyticsLocation
+    ? analyticsLocation.route : { tab: "articles" } as const;
+  function setAnalyticsRoute(route: AnalyticsRoute) { setAnalyticsLocation({ workspaceId, route }); }
   const [collections, setCollections] = useState<Collection[] | null>(null);
   const [collectionTabs, setCollectionTabs] = useState<CollectionTabsPreference | null>(null);
   const activeCollectionId = collectionTabs?.activeId;
@@ -285,7 +313,7 @@ export function DesktopShell() {
   }
   const lastRightPanel = useRef<RightSidebarMode>("ai");
   const showWechatPanel = rightPanel === "wechat" && activeId !== null && sessions.some(session => session.entry.id === activeId && session.entry.kind === "article" && session.entry.deletedAt === null) && !collectionMode && !focusMode && !reading;
-  const showAiPanel = aiOpen && !showWechatPanel && !collectionMode && !focusMode && !reading && (rightPanelOverride !== undefined || tabsRestored || tabSessions !== null);
+  const showAiPanel = aiOpen && !showWechatPanel && !collectionMode && !analyticsMode && !focusMode && !reading && (rightPanelOverride !== undefined || tabsRestored || tabSessions !== null);
   const loadAgentModels = showAiPanel && aiSettings?.preferences.enabled === true && aiSettings.agents.some(agent => agent.installed);
   useEffect(() => {
     if (!loadAgentModels) return;
@@ -302,7 +330,9 @@ export function DesktopShell() {
   const showOutlinePanel = rightPanel === "outline" && activeId !== null && !collectionMode && !focusMode;
   const showReviewPanel = rightPanel === "review" && activeId !== null && !collectionMode && !focusMode && !reading
     && sessions.some(session => session.entry.id === activeId && session.entry.kind === "article" && session.entry.deletedAt === null);
-  const showRightPanel = showAiPanel || showWechatPanel || showPropertiesPanel || showOutlinePanel || showReviewPanel;
+  const canShowAnalytics = hasPublishedWechat(sessions.find(session => session.entry.id === activeId)?.entry);
+  const showAnalyticsPanel = rightPanel === "analytics" && canShowAnalytics && !collectionMode && !analyticsMode && !focusMode && !reading;
+  const showRightPanel = !analyticsMode && (showAiPanel || showWechatPanel || showPropertiesPanel || showOutlinePanel || showReviewPanel || showAnalyticsPanel);
   useEffect(() => () => wechatPublishing.dispose(), [wechatPublishing]);
   const propertiesFlush = useRef<((closing?: boolean) => Promise<boolean>) | null>(null);
   const propertiesQueue = useRef<SaveQueue | null>(null);
@@ -339,6 +369,18 @@ export function DesktopShell() {
   const timelineWidth = useRef(initialTimelineWidth);
   const sidebarGroup = useRef<HTMLDivElement>(null);
   const writingChrome = useRef<HTMLElement>(null);
+  const analyticsAccountState = useRef<{ workspaceId: string | undefined; hasAccounts: boolean } | null>(null);
+  const updateAnalyticsAccounts = useCallback((hasAccounts: boolean) => {
+    analyticsAccountState.current = { workspaceId, hasAccounts };
+  }, [workspaceId]);
+  const updateAnalyticsAccountWidth = useCallback((width: number) => {
+    analyticsAccountWidth.current = width;
+    writingChrome.current?.style.setProperty("--analytics-account-width", `${width}px`);
+  }, []);
+  const updateAnalyticsArticleWidth = useCallback((width: number) => {
+    analyticsArticleWidth.current = width > 0 ? width + 1 : 0;
+    writingChrome.current?.style.setProperty("--analytics-article-width", `${analyticsArticleWidth.current}px`);
+  }, []);
   const navigationElement = useRef<HTMLDivElement>(null);
   const layoutSuspended = useRef(false);
   const layoutWidth = useRef(0);
@@ -823,7 +865,7 @@ export function DesktopShell() {
     return queue;
   }
 
-  async function open(id: string, mode = documentOpenMode) {
+  async function open(id: string, mode = documentOpenMode, showData = false) {
     const ticket = ++selecting.current;
     const view = ++viewIntent.current;
     const superseded = () => ticket !== selecting.current || view !== viewIntent.current || exit.current;
@@ -863,10 +905,11 @@ export function DesktopShell() {
         if (superseded()) return;
       }
     }
-    if (collectionMode) switchSection("folders");
+    if (collectionMode || analyticsMode) switchSection("folders");
     revealFolder(queues.current.get(id)!.snapshot().fields.categoryId);
     if (active.current === id) document.getElementById(`tab-${id}`)?.closest(".tab")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     select(id);
+    if (showData && active.current === id && hasPublishedWechat(queues.current.get(id)?.entry)) await showSidebar("analytics", id);
   }
 
   function switchTab(id: string, onSwitched?: () => void) {
@@ -874,7 +917,7 @@ export function DesktopShell() {
     afterCanvasSaved(() => {
       if (view !== viewIntent.current) return;
       ++selecting.current;
-      if (collectionMode) switchSection("folders");
+      if (collectionMode || analyticsMode) switchSection("folders");
       select(id);
       onSwitched?.();
     });
@@ -969,7 +1012,7 @@ export function DesktopShell() {
   }
 
   function switchSection(next: Section) {
-    if (next === "collections" && !collectionMode) {
+    if ((next === "collections" || next === "analytics") && next !== section) {
       commitBreadcrumb();
       if (active.current) void queues.current.get(active.current)?.flush();
     }
@@ -1822,7 +1865,8 @@ export function DesktopShell() {
 
   function toggleRightPanel() {
     const mode = lastRightPanel.current;
-    run(() => showSidebar(showRightPanel ? null : mode === "wechat" && !canShowWechat ? "ai" : mode));
+    const supported = mode === "wechat" ? canShowWechat : mode !== "analytics" || canShowAnalytics;
+    run(() => showSidebar(showRightPanel ? null : supported ? mode : "ai"));
   }
 
   function toggleFocusMode() {
@@ -1965,13 +2009,13 @@ export function DesktopShell() {
     { name: "MCP 服务设置", run: () => openSettings("mcp") },
     { name: "AI 代理设置", run: showModel },
     { name: "数据库备份", run: openBackups },
-    ...(!reading && !collectionMode ? [{ name: "切换 AI 助手", run: toggleAi }] : []),
+    ...(!reading && !collectionMode && !analyticsMode ? [{ name: "切换 AI 助手", run: toggleAi }] : []),
     { name: "全文搜索", keys: workspaceShortcutLabel(workspaceShortcuts, "searchAll"), run: openSearch },
     { name: "打开内容目录", run: () => navigate("folders") },
     { name: "打开专题", run: () => navigate("collections") },
     { name: "打开回收站", run: () => navigate("trash") },
   ];
-  if (selected && !collectionMode) commands.push(
+  if (selected && !collectionMode && !analyticsMode) commands.push(
     { name: reading ? "退出阅读模式" : "进入阅读模式", run: toggleReading },
     { name: "切换编辑视图", run: cycleView },
     { name: "查找与替换", keys: workspaceShortcutLabel(workspaceShortcuts, "search"), run: actions.onSearch },
@@ -1983,14 +2027,14 @@ export function DesktopShell() {
   const workspaceShortcutEvent = useEffectEvent((event: KeyboardEvent) => {
     if (event.target instanceof Element && event.target.closest(".image-canvas-dialog, .image-canvas-small-dialog")) return;
     if (event.isComposing || event.keyCode === 229 || event.getModifierState("AltGraph") || exit.current || modal || globalLock || event.defaultPrevented) return;
-    if (selected && !collectionMode && matchesViewShortcut(shortcut, event)) {
+    if (selected && !collectionMode && !analyticsMode && matchesViewShortcut(shortcut, event)) {
       event.preventDefault(); event.stopPropagation();
       if (!event.repeat) cycleView();
       return;
     }
     const id = workspaceShortcutForEvent(workspaceShortcuts, event);
     if (!id) return;
-    if (["save", "search", "reading", "copyMarkdown", "copyWechat"].includes(id) && (!selected || collectionMode)) return;
+    if (["save", "search", "reading", "copyMarkdown", "copyWechat"].includes(id) && (!selected || collectionMode || analyticsMode)) return;
     if (["copyMarkdown", "copyWechat", "reading"].includes(id) && selected?.entry.deletedAt !== null) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2176,11 +2220,35 @@ export function DesktopShell() {
   }, []);
 
   const queue = selected;
-  const showExplorer = explorer && !focusMode;
+  const showExplorer = explorer && !focusMode && !analyticsMode;
+  const showAnalyticsNavigation = analyticsMode && explorer && !focusMode;
+  useLayoutEffect(() => {
+    if (analyticsMode && workspaceId) setRetainedAnalyticsWorkspace(workspaceId);
+    if (!analyticsMode) setAnalyticsLayoutReady(false);
+  }, [analyticsMode, workspaceId]);
+  useLayoutEffect(() => {
+    if (!analyticsMode) return;
+    const group = sidebarGroup.current!;
+    const saved = readAnalyticsNavigation();
+    const project = () => {
+      // Once mounted, the analytics panels report their rendered widths throughout drags and folds.
+      if (!hasWorkspaceSize(group) || writingChrome.current!.parentElement!.querySelector<HTMLElement>(".analytics-panels")?.clientWidth) return;
+      const knownEmpty = analyticsAccountState.current?.workspaceId === workspaceId && analyticsAccountState.current?.hasAccounts === false;
+      const fitted = knownEmpty ? { account: Math.min(saved.account, group.clientWidth - 1), article: 0 }
+        : fitAnalyticsNavigation(group.clientWidth, saved.account, saved.requestedWidth, saved.mode === "manual");
+      updateAnalyticsAccountWidth(showAnalyticsNavigation ? fitted.account : 0);
+      updateAnalyticsArticleWidth(showAnalyticsNavigation ? fitted.article : 0);
+      setAnalyticsAccountShown(fitted.account > 0);
+    };
+    project();
+    const observer = new ResizeObserver(project);
+    observer.observe(group);
+    return () => observer.disconnect();
+  }, [analyticsMode, showAnalyticsNavigation, workspaceId, updateAnalyticsAccountWidth, updateAnalyticsArticleWidth]);
   const navigationLayoutSection = useRef(section);
   const rightLayoutSection = useRef(section);
   const showTimelineDirectory = showExplorer && timelineMode && timelineDirectory === "shown";
-  const restorePanelSizes = useEffectEvent((group: HTMLDivElement) => {
+  const restorePanelSizes = useEffectEvent((group: HTMLDivElement, revealAnalytics = false) => {
     layoutWidth.current = group.clientWidth;
     const available = group.clientWidth - dividerWidth * (Number(showExplorer) + Number(showRightPanel));
     const navigationLimit = available - (showRightPanel ? minimumAiWidth : 0);
@@ -2192,6 +2260,7 @@ export function DesktopShell() {
       writing: (available - navigation - ai) / available * 100,
       "ai-sidebar": ai / available * 100,
     });
+    if (revealAnalytics && analyticsMode) setAnalyticsLayoutReady(true);
   });
   useLayoutEffect(() => {
     const group = sidebarGroup.current!;
@@ -2203,7 +2272,7 @@ export function DesktopShell() {
       } else if (layoutSuspended.current && !frame) frame = requestAnimationFrame(() => {
         frame = 0;
         if (!hasWorkspaceSize(group)) return;
-        restorePanelSizes(group);
+        flushSync(() => restorePanelSizes(group, true));
         layoutSuspended.current = false;
       });
     });
@@ -2245,6 +2314,19 @@ export function DesktopShell() {
     navigationLayoutSection.current = section;
     timelineLayoutReady.current = false;
     if (!hasWorkspaceSize(group)) return;
+    if (analyticsMode) {
+      delete group.dataset.sidebarMoving;
+      delete group.dataset.aiSidebarMoving;
+      stopDirectoryTransition();
+      navigationInitialized.current = true;
+      let cancelled = false;
+      // Allocate the outer writing panel before reconnecting the retained inner panel group.
+      queueMicrotask(() => {
+        if (cancelled) return;
+        flushSync(() => restorePanelSizes(group, true));
+      });
+      return () => { cancelled = true; };
+    }
     if (switchingSection) {
       delete group.dataset.sidebarMoving;
       delete group.dataset.aiSidebarMoving;
@@ -2383,13 +2465,14 @@ export function DesktopShell() {
   const activeSection = section;
   function renderSidebar(section: Section) {
     const timelineMode = section === "timeline";
+    const analyticsMode = section === "analytics";
     const isActive = section === activeSection;
     const retained = section === "folders" || section === "search";
     return (
     <div className="sidebar-workspace" style={retained ? { height: "calc(100% - var(--chrome-height))" } : undefined}
       inert={!showExplorer || (timelineMode && !showTimelineDirectory)}>
       {!retained && <div className="sidebar-chrome chrome-band" role={timelineMode ? undefined : "navigation"} aria-label={timelineMode ? undefined : "工作区导航"}>
-        {isActive && <>
+        {isActive && !analyticsMode && <>
           {!timelineMode && <div className="button-strip">{navigationButtons}</div>}
           <WindowDragRegion onError={showError} />
           {!timelineMode && hideSidebarButton}
@@ -2402,6 +2485,7 @@ export function DesktopShell() {
         onSave={(collection, title) => saveCollection(collection, title, collection?.description ?? "")}
         onCloseEditor={() => setCollectionDraft(current => current === collectionDraft ? undefined : current)} onError={showError}
         onRetry={() => setCollectionsRetry(value => value + 1)} />
+      : analyticsMode ? null
       : section === "assets" ? <AssetPanel onImport={files => importImages(files, "library")} onConfigure={() => openSettings("images")}
       canInsert={!reading && queue?.entry.deletedAt === null && !globalLock && !locked.includes(queue.entry.id)}
       canCover={!reading && Boolean(queue && queue.entry.deletedAt === null && !globalLock && !locked.includes(queue.entry.id))}
@@ -2623,21 +2707,32 @@ export function DesktopShell() {
             disableDoubleClick aria-label={timelineMode ? "调整文章时间流宽度" : "调整资源导航宽度"}
             onPointerDown={timelineMode ? stopDirectoryTransition : undefined} />}
         <Panel id="writing" minSize="0px" style={{ overflow: "hidden" }}>
-          <main className="main-workspace" aria-label="写作工作区">
-            <header className="workbench-chrome chrome-band" ref={writingChrome}>
-              {!showExplorer && <Tool id="show-sidebar" className="chrome-icon sidebar-toggle restore-sidebar" label={focusMode ? "退出专注写作" : "显示左侧栏"}
+          <main className="main-workspace" aria-label={analyticsMode ? "运营分析工作区" : "写作工作区"}>
+            <header className={analyticsMode ? "workbench-chrome chrome-band analytics-workbench-chrome" : "workbench-chrome chrome-band"} ref={writingChrome}
+              data-navigation-visible={analyticsMode ? showAnalyticsNavigation : undefined}
+              style={analyticsMode ? { "--analytics-account-width": `${analyticsAccountWidth.current}px`, "--analytics-article-width": `${analyticsArticleWidth.current}px` } as CSSProperties : undefined}>
+              {analyticsMode && <><nav className="sidebar-chrome chrome-band analytics-fixed-navigation" aria-label="工作区导航"
+                inert={!showAnalyticsNavigation}>
+                <div className="button-strip">{navigationButtons}</div>
+              </nav><div className="analytics-chrome-clip analytics-account-chrome-clip" inert={!showAnalyticsNavigation || !analyticsAccountShown}>
+              <div className="chrome-band analytics-navigation-chrome"><WindowDragRegion onError={showError} /></div>
+              </div><div className="analytics-chrome-clip analytics-article-chrome-clip" inert={!showAnalyticsNavigation}>
+              <div className="chrome-band timeline-chrome analytics-article-chrome">
+                <WindowDragRegion onError={showError} />{hideSidebarButton}
+              </div></div></>}
+              {!(analyticsMode ? showAnalyticsNavigation : showExplorer) && <Tool id="show-sidebar" className="chrome-icon sidebar-toggle restore-sidebar" label={focusMode ? "退出专注写作" : "显示左侧栏"}
                 onClick={focusMode ? actions.onFocusMode : toggleExplorer}><SidebarToggleIcon /></Tool>}
-              {(sessions.length > 0 || openCollections.length > 0) && <DocumentTabs sessions={sessions} replacement={tabReplacement} feedback={documentButtons} activeId={collectionMode ? null : activeId}
+              {!analyticsMode && (sessions.length > 0 || openCollections.length > 0) && <DocumentTabs sessions={sessions} replacement={tabReplacement} feedback={documentButtons} activeId={collectionMode ? null : activeId}
                 collections={openCollections} activeCollectionId={collectionMode ? activeCollectionId : undefined}
                 onSwitchCollection={openCollection} onCloseCollection={closeCollectionTab} collectionOptions={collections ?? []}
                 onAddToCollection={addToCollection} readingIds={readingIds} lockedIds={locked}
                 categories={library?.categories ?? []} onMove={moveTreeEntry} onSwitch={switchTab} onClose={closeTab} onAction={tabAction}
                 onReorder={reorderTab} onRename={renameEntry} onError={showError} />}
-              {!focusMode && <CreateMenu onCreate={() => create()} onImportLink={() => showLinkImport()}
+              {!analyticsMode && !focusMode && <CreateMenu onCreate={() => create()} onImportLink={() => showLinkImport()}
                 onImportMarkdown={() => importMarkdown()}
                 onCreateCollection={createCollection} disabled={globalLock} />}
               <WindowDragRegion onError={showError} />
-              {!focusMode && (showRightPanel || !reading && !collectionMode) && <Tool id="ai-panel-trigger" className="chrome-icon sidebar-toggle ai-panel-trigger"
+              {!analyticsMode && !focusMode && (showRightPanel || !reading && !collectionMode) && <Tool id="ai-panel-trigger" className="chrome-icon sidebar-toggle ai-panel-trigger"
                 label={showRightPanel ? "隐藏右侧栏" : "显示右侧栏"} aria-expanded={showRightPanel}
                 aria-controls="ai-sidebar" onClick={toggleRightPanel}><SidebarToggleIcon side="right" expanded={showRightPanel} /></Tool>}
             </header>
@@ -2662,7 +2757,18 @@ export function DesktopShell() {
               </div>}
               {workspaceNotice}
             </>}
-            <div className="workbench-document" hidden={collectionMode}>
+            {workspaceId && (analyticsMode || retainedAnalyticsWorkspace === workspaceId) && <Activity key={workspaceId} mode={analyticsMode && analyticsLayoutReady ? "visible" : "hidden"}>
+            <Suspense fallback={<div className="analytics-query-state" role="status">正在打开运营分析…</div>}>
+              <AnalyticsWorkspace key={workspaceId} route={analyticsRoute} onRoute={setAnalyticsRoute}
+                onAccountsLoaded={updateAnalyticsAccounts}
+                onAccountWidth={updateAnalyticsAccountWidth}
+                onAccountVisibility={setAnalyticsAccountShown} onWarning={text => setNotice({ type: "warning", text })}
+                onArticleWidth={updateAnalyticsArticleWidth} navigationVisible={showAnalyticsNavigation}
+                contentRevision={refreshCount}
+                categories={library?.categories ?? []} tags={library?.tags ?? []}
+                onOpenEntry={id => run(() => open(id, documentOpenMode, true))} />
+            </Suspense></Activity>}
+            <div className="workbench-document" hidden={collectionMode || analyticsMode}>
             {queue ? <>
               <DocumentToolbar queue={queue} categories={library?.categories ?? []} actions={actions}
                 locked={globalLock || locked.includes(queue.entry.id)}
@@ -2672,7 +2778,7 @@ export function DesktopShell() {
                 id="document-body" role="tabpanel" aria-labelledby={`tab-${activeId}`}>
                 <div className="editor-stack" hidden={viewMode === "preview"}>
                   {sessions.map(session => <DocumentEditor key={session.sessionId}
-                    queue={session} active={!collectionMode && activeId === session.entry.id} reading={readingIds.includes(session.entry.id)}
+                    queue={session} active={!collectionMode && !analyticsMode && activeId === session.entry.id} reading={readingIds.includes(session.entry.id)}
                     display={displayFor(session.entry.id)} onDisplayChange={(option, checked) => updateEditorDisplay(session.entry.id, option, checked)}
                     locked={Boolean(exitMessage) || globalLock || locked.includes(session.entry.id)} clipboard={editorClipboard}
                     handle={handle => registerEditor(session.entry.id, handle)}
@@ -2709,14 +2815,24 @@ export function DesktopShell() {
         <Panel id="ai-sidebar" defaultSize="0px" minSize={minimumAiWidth} maxSize="50%" collapsible collapsedSize="0px"
           groupResizeBehavior="preserve-pixel-size" style={{ overflow: "hidden" }}>
           <aside className="right-sidebar" aria-label="右侧栏">
-            {showRightPanel && <RightSidebarToolbar value={rightPanel!} working={sidebarWorking} onError={showError} disabled={{
+            {showRightPanel && <RightSidebarToolbar value={rightPanel!} working={sidebarWorking} analyticsAvailable={canShowAnalytics} onError={showError} disabled={{
               wechat: globalLock || !canShowWechat || reading || collectionMode,
               ai: globalLock || reading || collectionMode,
               properties: globalLock || !(activeId || propertiesId),
               outline: globalLock || !queue || collectionMode,
               review: globalLock || !canShowWechat || reading || collectionMode,
+              analytics: globalLock || reading || collectionMode,
             }} onChange={mode => run(() => showSidebar(mode))} />}
             <div className="right-sidebar-content">
+              <div role="region" id="right-sidebar-analytics-panel" aria-labelledby="right-sidebar-analytics-button" hidden={!showAnalyticsPanel}>
+                {showAnalyticsPanel && activeId && workspaceId && <Suspense fallback={null}>
+                  <ArticleAnalyticsSidebar key={`${workspaceId}:${activeId}`} entryId={activeId}
+                    onFull={publication => navigate("analytics", () => setAnalyticsRoute({
+                      tab: "articles", detailId: publication.id, entryId: publication.entryId ?? undefined, accountId: publication.accountId,
+                    }))}
+ />
+                </Suspense>}
+              </div>
               <div role="region" id="right-sidebar-review-panel" aria-labelledby="right-sidebar-review-button" hidden={!showReviewPanel}>
                 {showReviewPanel && queue && workspaceId && <ReviewPanel key={`${workspaceId}:${queue.sessionId}`}
                   articleId={queue.entry.id} articleTitle={queue.entry.title || untitled}
@@ -2766,7 +2882,7 @@ export function DesktopShell() {
         </Panel>
       </Group>
       {windowsTitleBar && <WindowControls onError={showError} />}
-      <StatusBar queue={collectionMode ? undefined : queue} actions={actions} trashActive={showExplorer && section === "trash"} settingsOpen={modal?.type === "settings"}
+      <StatusBar queue={collectionMode || analyticsMode ? undefined : queue} actions={actions} trashActive={showExplorer && section === "trash"} settingsOpen={modal?.type === "settings"}
         syncBinding={syncState?.binding} syncActivity={syncState?.activity} syncError={automaticSyncError} syncWaitingReason={syncWaitingReason} syncSuspended={storageMigrating}
         onSync={trigger => openSettings("sync", trigger)}
         mcpRunning={mcpStatus?.running} mcpError={mcpLoadError || mcpStatus?.error || undefined} onMcp={trigger => openSettings("mcp", trigger)} backupProgress={backupWorking}

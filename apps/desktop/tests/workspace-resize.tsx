@@ -15,6 +15,11 @@ const article: Entry = { id: "resize", title: "窗口缩放中的文章", kind: 
   ...Array.from({ length: new URLSearchParams(location.search).has("long") ? 1000 : 24 }, (_, index) => `段落 ${index + 1}：用于滚动定位并检查当前章节跟随。`), "## 第二节", "第二节正文。"].join("\n\n"), status: "draft", categoryId: null,
   createdAt: Date.now(), updatedAt: Date.now(), deletedAt: null, tags: [], summary: "文章摘要", source: null, publishedAt: null, publishedUrl: "", version: 1, links: [] };
 const second = { ...article, id: "second", title: "另一篇用于检查标签布局的文章" };
+if (new URLSearchParams(location.search).has("analytics")) {
+  article.status = "published";
+  article.publishedAt = Date.parse("2026-11-14T12:00:00+08:00");
+  article.publicationPlatforms = [{ platform: "微信公众号", url: "https://mp.weixin.qq.com/s/analytics-fixture" }];
+}
 const thread = { id: "resize-thread", title: "当前对话", archived: false, updatedAt: 1 };
 const publicationTyping = { saves: 0, recommendations: 0 };
 Object.assign(window, { publicationTyping });
@@ -38,7 +43,9 @@ desktop.importDocument = async (file, categoryId) => {
 };
 desktop.entries = async filter => ({ items: filter.pinned ? [] : [...createdEntries, article,
   ...(new URLSearchParams(location.search).has("statuses") ? [{ ...second, status: "ready" as const }, { ...article, id: "published", title: "已经发布的文章", status: "published" as const }] : [second])]
-  .filter(row => !filter.status || row.status === filter.status), nextOffset: null });
+  .filter(row => !filter.status || row.status === filter.status)
+  .map(row => filter.includePreview && new URLSearchParams(location.search).has("analytics")
+    ? { ...row, preview: { summary: row.summary ?? "", image: null, tags: row.tags } } : row), nextOffset: null });
 let streamedEntries: Entry[] = [];
 if (new URLSearchParams(location.search).has("infinite")) {
   const requests: number[] = [];

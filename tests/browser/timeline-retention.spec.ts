@@ -28,7 +28,7 @@ for (const platform of ["Win32", "MacIntel"]) {
     await expect(column.locator("#timeline-row-stream-70")).toHaveAttribute("aria-current", "true");
     await expect(list).toHaveAttribute("aria-busy", "false");
     await column.evaluate(element => Reflect.set(window, "retainedTimeline", element));
-    for (const destination of ["内容目录", "全文搜索", "导入的外部文章"]) {
+    for (const destination of ["运营分析", "内容目录", "全文搜索", "导入的外部文章"]) {
       const top = await list.evaluate(element => element.scrollTop);
       expect(top).toBeGreaterThan(0);
       await page.getByRole("button", { name: destination, exact: true }).click();

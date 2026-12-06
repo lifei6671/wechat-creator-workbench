@@ -26,6 +26,7 @@ const cases = [
   "claim_join_and_reconnect_using_real_service",
   "articles_and_private_images_between_workspaces",
   "canvases_between_workspaces",
+  "analytics_between_workspaces_after_sync_outage",
   "first_join_merges_two_populated_workspaces",
   "blob_group_receipt_survives_response_loss_and_device_reregistration",
   "recover_only_device_into_fresh_workspace",
@@ -51,9 +52,19 @@ for (const testName of selected) {
   let uploadSyncOffline = 0, uploadLegacyServer = false;
   let pauseRegistrationHash = null, registrationWaiting = false, releaseRegistration;
   let staleCheckpoint = false;
+  let analyticsFailure = 0;
   let pauseDelete=false,deleteWaiting=false,releaseDelete,failNextHead=false;
   const fetch = async request => {
     const path=new URL(request.url).pathname;
+    if (testName === "analytics_between_workspaces_after_sync_outage") {
+      if (path === "/__test/analytics-outage") {
+        analyticsFailure = Number(new URL(request.url).searchParams.get("status"));
+        return new Response(null, { status: 204 });
+      }
+      if (analyticsFailure && path.startsWith("/v1/")) {
+        return Response.json({ error: "test_outage" }, { status: analyticsFailure });
+      }
+    }
     if(path==='/__test/legacy-public-restoration') {
       legacyRestoreMode=true;loseLegacyReceipt=true;const {jobId}=await request.json();
       await db.batch([["UPDATE image_gc_jobs SET state='retired' WHERE id=?",jobId]]);return new Response(null,{status:204});

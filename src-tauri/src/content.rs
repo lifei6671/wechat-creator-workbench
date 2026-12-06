@@ -36,7 +36,7 @@ pub(crate) fn validate_color(color: Option<&str>) -> Result<()> {
 }
 const HEAD: &str = "e.id, e.kind, e.title, e.status, e.updated_at, e.deleted_at, e.created_at, e.category_id, e.purged_at";
 const DIRECTORY_PIN: &str = "e.pinned_order";
-const ENTRY_TAG_NAMES: &str = "SELECT t.name FROM tags t JOIN entry_tags r ON r.tag_id=t.id WHERE r.entry_id=?1 ORDER BY t.normalized";
+pub(crate) const ENTRY_TAG_NAMES: &str = "SELECT t.name FROM tags t JOIN entry_tags r ON r.tag_id=t.id WHERE r.entry_id=?1 ORDER BY t.normalized";
 
 #[derive(Clone, Copy, Deserialize, PartialEq, rmcp::schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -151,8 +151,8 @@ pub struct EntryRow {
     search_matches: Option<search::Matches>,
 }
 
-#[derive(Serialize)]
-struct EntryPreview {
+#[derive(Debug, Serialize)]
+pub(crate) struct EntryPreview {
     summary: String,
     image: Option<String>,
     tags: Vec<String>,
@@ -817,7 +817,7 @@ fn entry_row(row: &Row<'_>) -> rusqlite::Result<EntryRow> {
     })
 }
 
-fn entry_preview(
+pub(crate) fn entry_preview(
     summary: &str,
     cover: Option<String>,
     markdown: &str,

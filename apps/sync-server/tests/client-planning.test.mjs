@@ -57,8 +57,8 @@ test("a mixed receipt replay and new write never moves the request snapshot back
   const write=async value=>{const s=await coordination(db,client);return apply(db,client,s.head_cursor,value,{expectedHead:s.head_cursor,gcRevision:s.revision});};
   await write(input('one'));await write(input('two'));const s=await coordination(db,client);
   const app=createApp(db,{head:async()=>null,get:async()=>null,put:async()=>{}},undefined);
-  const response=await app.request('/v1/sync/push',{method:'POST',headers:{Authorization:`Bearer ${token}`,'X-Sync-Protocol':'3','X-Sync-Planning':'1',
-    'X-Sync-Instance':client.instanceId,'X-Sync-Epoch':client.epoch,'Content-Type':'application/json'},body:JSON.stringify({protocolVersion:3,cursor:s.head_cursor,
+  const response=await app.request('/v1/sync/push',{method:'POST',headers:{Authorization:`Bearer ${token}`,'X-Sync-Protocol':'4','X-Sync-Planning':'1',
+    'X-Sync-Instance':client.instanceId,'X-Sync-Epoch':client.epoch,'Content-Type':'application/json'},body:JSON.stringify({protocolVersion:4,cursor:s.head_cursor,
       planning:{expectedHead:s.head_cursor,gcRevision:s.revision},operations:[input('one'),input('three')]})});
   assert.equal(response.status,200);assert.deepEqual((await response.json()).results.map(x=>x.status),['already_applied','applied']);
 });
@@ -77,7 +77,7 @@ test("the reference client replans when another device changes the snapshot afte
     return {status:r.status,headers:r.headers,body:result};
   };
   const value=input('stale-planned');delete value.declarations;value.mutations[0].payload.name='Topics';
-  const result=await clientRequests(raw)('sync/push','POST',{Authorization:`Bearer ${token}`,'X-Sync-Protocol':'3','X-Sync-Instance':client.instanceId,'X-Sync-Epoch':client.epoch},{protocolVersion:3,cursor:0,operations:[value]});
+  const result=await clientRequests(raw)('sync/push','POST',{Authorization:`Bearer ${token}`,'X-Sync-Protocol':'4','X-Sync-Instance':client.instanceId,'X-Sync-Epoch':client.epoch},{protocolVersion:4,cursor:0,operations:[value]});
   assert.equal(result.status,200);assert.equal(result.body.results[0].reason,'category_name_conflict');assert.equal(staleRequests,1);
   const [[rows],[receipts]]=await db.batch([["SELECT count(*) AS n FROM sync_entities WHERE entity_type='category'"],["SELECT count(*) AS n FROM sync_operations WHERE operation_id='stale-planned'"]]);
   assert.equal(rows.n,1);assert.equal(receipts.n,0);
@@ -90,7 +90,7 @@ test("shared routes keep database and authentication services local to each requ
     const responses=await Promise.all(apps.map(app=>app.request('/v1/meta')));
     const states=await Promise.all(responses.map(r=>r.json()));
     assert.equal(states[0].serverInstanceId,a.client.instanceId);assert.equal(states[1].serverInstanceId,b.client.instanceId);
-    const checks=await Promise.all([apps[0].request('/v1/devices',{headers:{Authorization:`Bearer ${b.token}`,'X-Sync-Protocol':'3'}}),apps[1].request('/v1/devices',{headers:{Authorization:`Bearer ${b.token}`,'X-Sync-Protocol':'3'}})]);
+    const checks=await Promise.all([apps[0].request('/v1/devices',{headers:{Authorization:`Bearer ${b.token}`,'X-Sync-Protocol':'4'}}),apps[1].request('/v1/devices',{headers:{Authorization:`Bearer ${b.token}`,'X-Sync-Protocol':'4'}})]);
     assert.deepEqual(checks.map(r=>r.status),[401,200]);
   }
 });
@@ -99,7 +99,7 @@ test('authenticated read snapshots use one indexed round trip and are never cach
   const {db,client,token}=await fixture(t),batches=[],expected=await coordination(db,client);
   const measured={batch:async statements=>{batches.push(statements);return db.batch(statements);}};
   const app=createApp(measured,{head:async()=>null,get:async()=>null,put:async()=>{}},undefined);
-  const headers={Authorization:`Bearer ${token}`,'X-Sync-Protocol':'3','X-Sync-Instance':client.instanceId,'X-Sync-Epoch':client.epoch};
+  const headers={Authorization:`Bearer ${token}`,'X-Sync-Protocol':'4','X-Sync-Instance':client.instanceId,'X-Sync-Epoch':client.epoch};
   let response=await app.request('/v1/sync/state',{headers});assert.equal(response.status,200);
   assert.deepEqual(await response.json(),{headCursor:expected.head_cursor,gcRevision:expected.revision,seedStatus:'ready'});
   assert.equal(batches.length,1,'authentication and coordination state must share one database snapshot');

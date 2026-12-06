@@ -85,9 +85,9 @@ test("upgrading existing publication pins preserves data and fixes the real push
   for (let index = 0; index < 2; index++) {
     const [[clock]]=await db.batch([["SELECT revision FROM image_gc_state"]]);
     const response = await app.fetch(new Request("http://local/v1/sync/push", {
-      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Sync-Protocol": "3", "X-Sync-Planning":"1",
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Sync-Protocol": "4", "X-Sync-Planning":"1",
         "X-Sync-Instance": state.instance_id, "X-Sync-Epoch": state.epoch },
-      body: JSON.stringify({ protocolVersion: 3, cursor: index, planning:{expectedHead:index,gcRevision:clock.revision}, operations: [{ operationId: `edit-${index}`, declarations:{pins:[{sha256:hash,reason:"published",owner:"article"}],blobs:[]}, mutations: [{
+      body: JSON.stringify({ protocolVersion: 4, cursor: index, planning:{expectedHead:index,gcRevision:clock.revision}, operations: [{ operationId: `edit-${index}`, declarations:{pins:[{sha256:hash,reason:"published",owner:"article"}],blobs:[]}, mutations: [{
         entityType: "entry", entityId: "article", baseRevision: index + 1, operation: "upsert",
         payload: { kind: "article", title: "Article", status: "published", contentMd: `edited-${index}`, assetIds: ["old"], coverAssetId: "old" },
       }] }] }),

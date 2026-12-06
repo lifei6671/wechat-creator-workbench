@@ -21,7 +21,7 @@ import type { DocumentOpenMode } from "./preferences";
 import type { useButtonFeedback } from "../button-feedback";
 import { SearchHitRow, WorkspaceSearch, searchDisplayDefaults, searchDisplayKey } from "./WorkspaceSearch";
 
-export type Section = "folders" | "timeline" | "search" | "assets" | "trash" | "imports" | "collections";
+export type Section = "folders" | "timeline" | "search" | "assets" | "trash" | "imports" | "collections" | "analytics";
 export type CategoryAction = "delete" | "up" | "down";
 export type EntryRowAction = "delete" | "restore" | "duplicate" | "pin" | "unpin" | "copyTitle" | "copyPath" | "history" | "export" | "properties";
 

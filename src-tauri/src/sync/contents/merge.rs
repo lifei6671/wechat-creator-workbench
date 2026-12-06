@@ -83,6 +83,7 @@ pub(super) fn baseline(conn: &Connection, backups: &Backups) -> Result<Applied> 
             changed.changed_entries.push(key.entity_id.clone());
         }
     }
+    crate::analytics::transport::materialize(conn, &mut changed.analytics_affected)?;
     for (id, links) in imported_links {
         entries::apply_links(conn, &id, &links)?;
     }

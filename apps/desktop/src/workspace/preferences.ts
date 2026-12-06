@@ -72,7 +72,7 @@ export function saveCollectionTabs(workspaceId: string, tabs: CollectionTabsPref
   persist(collectionTabsKey(workspaceId), tabs);
 }
 
-const sections: readonly Section[] = ["folders", "timeline", "search", "assets", "trash", "imports", "collections"];
+const sections: readonly Section[] = ["folders", "timeline", "search", "assets", "trash", "imports", "collections", "analytics"];
 const layoutKey = "workspace-layout";
 
 type WorkspaceLayout = {

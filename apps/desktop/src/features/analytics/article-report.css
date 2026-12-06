@@ -1,0 +1,77 @@
+.analytics-report-column:has(.wechat-article-report) { background: var(--gray-2); padding: 24px; }
+.article-report-sheet { max-width: 1320px; }
+.wechat-article-report { color: var(--text-main); font-size: var(--workspace-font); }
+.article-overview { display: grid; grid-template-columns: minmax(0, 1fr) 168px; gap: 16px; }
+.article-overview-single { grid-template-columns: minmax(0, 1fr); }
+.article-panel {
+  min-width: 0; background: var(--panel-bg); border: 0.5px solid var(--gray-a3); border-radius: 6px;
+  padding: 24px; margin: 0;
+}
+.article-report-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding-bottom: 20px; border-bottom: var(--hairline); }
+.article-report-heading > div { min-width: 0; }
+.analytics-report-column .article-report-heading h1 { font-size: 16px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; margin: 0; }
+.article-report-heading > button { flex: none; margin-top: 0; }
+.article-report-heading .analytics-muted { margin: 4px 0 0; }
+.article-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); gap: 20px 16px; margin: 24px 0 8px; }
+.article-kpis dt { color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+.article-kpis dd { margin: 12px 0 0; font-size: 24px; line-height: 1.3; font-weight: 500; font-variant-numeric: tabular-nums; }
+.article-kpis small { margin-left: 5px; font-size: 12px; font-weight: 400; color: var(--text-muted); }
+.analytics-report-column .wechat-article-report h2 { font-size: 13px; font-weight: 600; margin: 0 0 16px; }
+.analytics-report-column .wechat-article-report h3 { font-size: 13px; font-weight: 500; margin: 0 0 20px; }
+.article-interactions dl { margin: 0; display: grid; gap: 12px; font-size: 12px; }
+.article-interactions dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.article-interactions dt { color: var(--text-muted); }
+.article-interactions dd { margin: 0; font-variant-numeric: tabular-nums; }
+.article-report-section { margin-top: 28px; }
+.article-section-heading, .article-panel-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
+.article-panel-heading { margin-bottom: 16px; }
+.article-panel-heading h3, .article-section-heading h2 { margin-bottom: 0 !important; }
+.article-section-heading { margin-bottom: 16px; }
+.article-filter-row { display: flex; align-items: center; gap: 16px; margin: 14px 0; min-width: 0; }
+.article-filter-row > span:first-child { flex: 0 0 52px; color: var(--text-muted); font-size: 12px; }
+.article-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
+.article-pills > .rt-Button { margin: 0; border-radius: 16px; }
+.wechat-article-report .analytics-chart { height: 280px; margin-top: 24px; }
+.article-chart-caption { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 12px; color: var(--text-muted); margin-top: 12px; }
+.article-chart-caption i { width: 6px; height: 6px; border-radius: 50%; background: var(--indigo-9); }
+.article-channel-section { margin-top: 32px; }
+.article-channel-chart { height: 240px; margin: 0; min-width: 0; }
+.article-two-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.article-two-columns > .article-panel { min-width: 0; }
+.article-two-columns:not(:has(> :nth-child(2))) { grid-template-columns: minmax(0, 1fr); }
+.article-report-section > .article-panel + .article-panel, .article-report-section > .article-two-columns + .article-panel { margin-top: 16px; }
+.article-conversion-chart { height: 190px; min-width: 0; margin: 0; }
+.article-conversion-values { display: flex; flex-wrap: wrap; gap: 16px 24px; margin: 16px 0 0; font-size: 12px; }
+.article-conversion-values > div { display: grid; gap: 6px; }
+.article-conversion-values dt { color: var(--text-muted); }
+.article-conversion-values dd { margin: 0; font-variant-numeric: tabular-nums; }
+.article-gender-chart { height: 240px; width: 100%; min-width: 0; margin: 0; }
+.article-gender-legend { list-style: none; padding: 0; margin: 16px 0 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 12px 20px; font-size: 12px; }
+.article-gender-legend li { display: flex; align-items: center; gap: 6px; }
+.article-gender-legend strong { font-weight: 500; font-variant-numeric: tabular-nums; }
+.article-legend-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--cyan-9); flex: none; }
+.article-legend-dot[data-gender="男"] { background: var(--indigo-9); }
+.article-legend-dot[data-gender="女"] { background: var(--green-9); }
+.article-region-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(150px, 1fr); gap: 24px; align-items: center; }
+.article-map-state { min-height: 320px; display: grid; place-items: center; color: var(--text-muted); font-size: 12px; }
+.article-region-layout .analytics-table-scroll { max-height: 320px; }
+.analytics-table.article-data-table { margin-top: 16px; }
+.wechat-article-report .article-data-table th { background: transparent; color: var(--text-muted); font-weight: 400; }
+.wechat-article-report .article-data-table :is(th, td) { padding: 10px 6px; border-bottom: 0.5px solid var(--gray-a3); }
+.article-data-table :is(th, td):not(:first-child) { text-align: end; font-variant-numeric: tabular-nums; }
+.article-data-table tbody tr:hover { background: var(--gray-a2); }
+.article-report-sheet > .analytics-report-card { margin-top: 28px; border-color: var(--gray-a3); }
+@container (max-width: 620px) {
+  .article-overview, .article-two-columns, .article-region-layout { grid-template-columns: minmax(0, 1fr); }
+  .article-interactions dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .article-panel { padding: 20px; }
+}
+@container (max-width: 360px) {
+  .article-filter-row { align-items: flex-start; gap: 10px; }
+  .article-filter-row > span:first-child { flex-basis: 48px; padding-top: 5px; }
+  .article-report-heading { flex-wrap: wrap; }
+  .article-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 420px) {
+  .article-channel-chart .recharts-label-list { display: none; }
+}

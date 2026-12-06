@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod ai;
+mod analytics;
 mod assets;
 mod backup;
 mod canvas_preview_cache;
@@ -29,6 +30,7 @@ use ai::{
     AiService, ai_agent_models, ai_cancel, ai_chat_stream, ai_generate, ai_jobs, ai_test_target,
     settings::*,
 };
+use analytics::*;
 use assets::{Assets, commands::*, publishing::*};
 use assets::integrity::{asset_integrity,asset_recover_original};
 use assets::version_cleanup::{image_version_status,image_version_keep,image_version_restore};
@@ -191,6 +193,7 @@ fn main() {
                 app.path().app_cache_dir()?.join("article-review"),
             )?);
             app.manage(db);
+            app.manage(AnalyticsJobs::default());
             app.manage(McpServer::default());
             app.manage(AppUpdater::default());
             app.manage(sync::SyncConnection::new()?);
@@ -235,6 +238,37 @@ fn main() {
             app_update_check,
             app_update_download,
             app_update_install,
+            analytics_accounts,
+            analytics_create_account,
+            analytics_pick_files,
+            analytics_import_files,
+            analytics_import_article_report,
+            analytics_import_drop,
+            analytics_list_imports,
+            analytics_preview_import,
+            analytics_entry_candidates,
+            analytics_publications_for_entry,
+            analytics_register_publication,
+            analytics_match_publication,
+            analytics_confirm_account_report,
+            analytics_revoke_import,
+            analytics_reparse_import,
+            analytics_reaggregate_import,
+            analytics_confirm_period,
+            analytics_list_conflicts,
+            analytics_resolve_conflict,
+            analytics_article_detail,
+            analytics_overview,
+            analytics_list_articles,
+            analytics_published_articles,
+            analytics_compare_articles,
+            analytics_topic_performance,
+            analytics_collection_tasks,
+            analytics_preview_collection_report,
+            analytics_confirm_collection_report,
+            analytics_account_trends,
+            analytics_record_followers,
+            analytics_import_status,
             library,
             entries,
             get_entry,

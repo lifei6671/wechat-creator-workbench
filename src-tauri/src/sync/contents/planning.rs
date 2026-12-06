@@ -318,7 +318,7 @@ pub(super) async fn push(
         let mut value = serde_json::to_value(&wire).map_err(invalid_response)?;
         value["declarations"] = declared;
         let receipt:Result<Receipt>=response(remote.request(Method::POST,"v1/sync/push")?.json(&json!({
-            "protocolVersion":3,"cursor":progress(db)?.2,"planning":{"expectedHead":head(db)?,"gcRevision":state.gc_revision},"operations":[value]
+            "protocolVersion":4,"cursor":progress(db)?.2,"planning":{"expectedHead":head(db)?,"gcRevision":state.gc_revision},"operations":[value]
         }))).await;
         match receipt {
             Err(error) if error.code() == "SYNC_SNAPSHOT_CHANGED" => {

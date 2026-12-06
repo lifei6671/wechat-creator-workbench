@@ -47,7 +47,9 @@ async fn hydrate_checks_body_size_digest_and_utf8_before_apply() {
         let app = Router::new().route("/v1/blobs/{hash}", get(move || async move { served }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
         let sync = SyncConnection::new().unwrap();
         let remote = Remote {
             client_planning: false,
@@ -98,7 +100,7 @@ async fn attachment_upload_checks_protocol_before_skipping_or_putting_blob() {
                 if headers
                     .get("x-sync-protocol")
                     .and_then(|value| value.to_str().ok())
-                    != Some("3")
+                    != Some("4")
                 {
                     StatusCode::UPGRADE_REQUIRED
                 } else if exists {
@@ -109,7 +111,7 @@ async fn attachment_upload_checks_protocol_before_skipping_or_putting_blob() {
             })
             .put(
                 move |headers: HeaderMap, body: axum::body::Bytes| async move {
-                    assert_eq!(headers["x-sync-protocol"], "3");
+                    assert_eq!(headers["x-sync-protocol"], "4");
                     assert_eq!(
                         headers.get("x-image-version-gc").map(|value| value.to_str().unwrap()),
                         if matches!(kind, BlobKind::Image) { Some("1") } else { None }
@@ -122,9 +124,7 @@ async fn attachment_upload_checks_protocol_before_skipping_or_putting_blob() {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         let sync = SyncConnection::new().unwrap();
         let remote = Remote {
             client_planning: false,

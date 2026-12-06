@@ -34,7 +34,7 @@ for (const platform of ["Win32", "MacIntel"]) for (const view of ["folders", "se
     await expect(selected).toHaveAttribute("aria-current", "true");
     if (view === "search") await selected.locator("..").getByRole("button", { name: /^折叠/ }).click();
     await panel.evaluate(element => Reflect.set(window, "retainedExplorer", element));
-    for (const target of ["文章时间流", view === "search" ? "内容目录" : "全文搜索", "导入的外部文章"]) {
+    for (const target of ["文章时间流", "运营分析", view === "search" ? "内容目录" : "全文搜索", "导入的外部文章"]) {
       const top = await scroll.evaluate(element => element.scrollTop);
       expect(top).toBeGreaterThan(0);
       await page.getByRole("button", { name: target, exact: true }).click();

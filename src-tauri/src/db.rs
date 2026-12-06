@@ -67,6 +67,13 @@ enum Phase {
     Exiting,
 }
 
+#[derive(PartialEq)]
+enum WriteKind {
+    Content,
+    EditorSave,
+    Analytics,
+}
+
 pub struct Workspace(Mutex<Database>);
 pub struct Database {
     search_worker: Option<crate::search_index::Worker>,
@@ -130,6 +137,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0041_public_protection_upsert.sql"),
     include_str!("../migrations/0042_client_sync_planning.sql"),
     include_str!("../migrations/0043_entry_author.sql"),
+    include_str!("../migrations/0044_wechat_analytics.sql"),
+    include_str!("../migrations/0045_analytics_sync.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -241,7 +250,14 @@ impl Workspace {
     }
 
     pub fn write<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(false, operation)
+        self.transaction(WriteKind::Content, operation)
+    }
+
+    pub(crate) fn write_analytics<T>(
+        &self,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.transaction(WriteKind::Analytics, operation)
     }
 
     pub(crate) fn bind_assets_root(&self, root: &Path) {
@@ -249,7 +265,7 @@ impl Workspace {
     }
 
     pub fn save<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(true, operation)
+        self.transaction(WriteKind::EditorSave, operation)
     }
 
     pub(crate) fn maintenance<T>(
@@ -278,11 +294,13 @@ impl Workspace {
 
     fn transaction<T>(
         &self,
-        editor_save: bool,
+        kind: WriteKind,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut db = self.lock();
-        if db.phase != Phase::Running && !(editor_save && db.phase == Phase::SavingForExit) {
+        if db.phase != Phase::Running
+            && !(kind == WriteKind::EditorSave && db.phase == Phase::SavingForExit)
+        {
             return Err(AppError::new("EXIT_PENDING", "正在保存并退出"));
         }
         let assets_root = db.assets_root.clone();
@@ -292,7 +310,9 @@ impl Workspace {
             .ok_or_else(closed)?
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = operation(&tx)?;
-        if let Some(root) = assets_root {
+        if kind != WriteKind::Analytics
+            && let Some(root) = assets_root
+        {
             crate::assets::version_cleanup::restore_references(&tx, &root)?;
         }
         tx.commit()?;
