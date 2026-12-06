@@ -39,7 +39,46 @@ desktop.importDocument = async (file, categoryId) => {
 desktop.entries = async filter => ({ items: filter.pinned ? [] : [...createdEntries, article,
   ...(new URLSearchParams(location.search).has("statuses") ? [{ ...second, status: "ready" as const }, { ...article, id: "published", title: "已经发布的文章", status: "published" as const }] : [second])]
   .filter(row => !filter.status || row.status === filter.status), nextOffset: null });
-desktop.entry = async id => createdEntries.find(entry => entry.id === id) ?? (id === second.id ? second : article);
+let streamedEntries: Entry[] = [];
+if (new URLSearchParams(location.search).has("infinite")) {
+  const requests: number[] = [];
+  Reflect.set(window, "timelinePageRequests", requests);
+  let failNextPage = new URLSearchParams(location.search).has("failNextPage");
+  const entries = streamedEntries = Array.from({ length: 125 }, (_, index) => ({ ...article, id: `stream-${index}`,
+    title: `流式文章 ${index + 1}`, preview: { summary: "文章摘要", image: null, tags: [] } }));
+  desktop.entries = async filter => {
+    if (filter.pinned) return { items: [], nextOffset: null };
+    const offset = filter.offset ?? 0;
+    requests.push(offset);
+    if (offset > 0 && failNextPage) { failNextPage = false; throw new Error("读取下一批失败"); }
+    const end = offset + (filter.limit ?? 60);
+    return { items: entries.slice(offset, end), nextOffset: end < entries.length ? end : null };
+  };
+}
+desktop.entry = async id => createdEntries.find(entry => entry.id === id) ?? streamedEntries.find(entry => entry.id === id) ?? (id === second.id ? second : article);
+
+if (new URLSearchParams(location.search).has("explorerRetention")) {
+  const requests: { search: boolean; offset: number; limit?: number }[] = [];
+  Reflect.set(window, "explorerRequests", requests);
+  streamedEntries = Array.from({ length: 125 }, (_, index) => ({ ...article, id: `retained-${index}`, title: `保留文章 ${index + 1}` }));
+  desktop.entries = async filter => {
+    const search = Boolean(filter.workspaceSearch);
+    const offset = filter.offset ?? 0;
+    requests.push({ search, offset, limit: filter.limit });
+    if (search && offset === 0 && Reflect.get(window, "holdSearchRefresh")) {
+      Reflect.set(window, "holdSearchRefresh", false);
+      await new Promise<void>(resolve => Reflect.set(window, "releaseSearchRefresh", resolve));
+    }
+    if (filter.pinned || filter.categoryId) return { items: [], nextOffset: null };
+    const end = offset + (filter.limit ?? 60);
+    const items = streamedEntries.slice(offset, end).map(row => search ? { ...row, searchMatches: {
+      version: row.version, indexGeneration: "retained-search", total: 1, nextOffset: null,
+      items: [{ line: 1, start: 3, text: "正文", ranges: [{ start: 0, end: 2 }], leading: false, trailing: false, before: null, after: null }],
+    } } : row);
+    return { items, nextOffset: end < streamedEntries.length ? end : null,
+      ...(search ? { search: { total: 125, clauses: [{ field: "text" as const, terms: [filter.workspaceSearch!.text] }], indexing: false, indexGeneration: "retained-search" } } : {}) };
+  };
+}
 
 let created = 0;
 desktop.create = async (kind, fields) => {

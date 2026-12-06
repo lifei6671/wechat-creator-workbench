@@ -55,7 +55,7 @@ test("imports into the current timeline folder and the root blank area in direct
   await drag(page, timeline, "drop", ["时间流.txt"]);
   await expect(page.locator(".tabs")).toContainText("时间流");
   await page.getByRole("button", { name: "内容目录", exact: true }).click();
-  await drag(page, page.locator(".explorer-scroll"), "drop", ["根目录.md"]);
+  await drag(page, page.locator('.explorer[data-section="folders"] .explorer-scroll'), "drop", ["根目录.md"]);
   await expect(page.locator(".tabs")).toContainText("根目录");
   expect(await page.evaluate(() => Reflect.get(window, "fileImports"))).toEqual([
     { name: "时间流.txt", categoryId: "creation-folder" }, { name: "根目录.md", categoryId: null },

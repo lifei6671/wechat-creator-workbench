@@ -103,13 +103,12 @@ type WorkspaceNavigation = {
   timelineStatus?: EntryStatus;
   timelineSelection: TimelineSelection;
   includeTimelineChildren: boolean;
-  query: string;
   caseSensitive: boolean;
 };
 const navigationKey = (workspaceId: string) => `workspace-navigation:${workspaceId}`;
 
 export function readWorkspaceNavigation(workspaceId: string): WorkspaceNavigation {
-  const { categoryId, timelineSelection, timelineStatus, includeTimelineChildren, query, caseSensitive } = record(readPreference(navigationKey(workspaceId)));
+  const { categoryId, timelineSelection, timelineStatus, includeTimelineChildren, caseSensitive } = record(readPreference(navigationKey(workspaceId)));
   const { kind, id } = record(timelineSelection);
   const selection: TimelineSelection = (kind === "folder" || kind === "tag") && typeof id === "string" ? { kind, id }
     : { kind: kind === "untagged" ? kind : "root" };
@@ -118,7 +117,6 @@ export function readWorkspaceNavigation(workspaceId: string): WorkspaceNavigatio
     timelineSelection: selection,
     timelineStatus: statuses.article.find(status => status === timelineStatus),
     includeTimelineChildren: includeTimelineChildren !== false,
-    query: typeof query === "string" ? query : "",
     caseSensitive: caseSensitive === true,
   };
 }

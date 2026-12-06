@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useImperativeHandle, useRef, useState, type MouseEvent, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from "react";
 import { Button, ContextMenu, DropdownMenu, HoverCard, Select, Spinner } from "@radix-ui/themes";
 import {
   ArchiveRestore, ArrowDown, ArrowDownNarrowWide, ArrowUp, CalendarDays, ChevronDown, ChevronsDownUp, ChevronsUpDown, Copy, Crosshair, FileDown, FilePenLine, FileUp, Files, FileText,
@@ -98,6 +98,8 @@ export interface ExplorerHandle {
 }
 
 interface ExplorerProps {
+  idPrefix?: string;
+  refreshing?: boolean;
   fileImportError?: string;
   feedback?: ReturnType<typeof useButtonFeedback>;
   ref?: Ref<ExplorerHandle>;
@@ -152,7 +154,7 @@ interface ExplorerProps {
   onMore(): void;
 }
 
-export type RowActions = Pick<ExplorerProps, "active" | "readOnlyIds" | "treeLocked" | "openMode" | "onOpen" | "onRowAction" | "onRenameEntry" | "onFolderError" | "onMoveEntry" | "collectionOptions" | "onAddToCollection" | "feedback"> & {
+export type RowActions = Pick<ExplorerProps, "idPrefix" | "active" | "readOnlyIds" | "treeLocked" | "openMode" | "onOpen" | "onRowAction" | "onRenameEntry" | "onFolderError" | "onMoveEntry" | "collectionOptions" | "onAddToCollection" | "feedback"> & {
   categories: Category[];
 };
 
@@ -161,8 +163,8 @@ const entryDate = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
 
-function FolderBranch({ open, id, label, keepMounted, children }: {
-  open: boolean; id: string; label: string; keepMounted: boolean; children: ReactNode;
+function FolderBranch({ open, id, idPrefix = "", label, keepMounted, children }: {
+  open: boolean; id: string; idPrefix?: string; label: string; keepMounted: boolean; children: ReactNode;
 }) {
   const [retained, setRetained] = useState(open);
   const reducedMotion = useReducedMotion();
@@ -177,7 +179,7 @@ function FolderBranch({ open, id, label, keepMounted, children }: {
     onTransitionEnd={event => {
       if (event.target === event.currentTarget && event.propertyName === "grid-template-rows" && !open && !keepMounted) setRetained(false);
     }}>
-    <ul className="folder-children" id={`folder-${id}`} data-tree-container={id} data-file-import-folder={id} aria-label={label} inert={!open}>
+    <ul className="folder-children" id={`${idPrefix}folder-${id}`} data-tree-container={id} data-file-import-folder={id} aria-label={label} inert={!open}>
       {(keepMounted || open || retained) && children}
     </ul>
   </div>;
@@ -203,6 +205,24 @@ export function TreeSection({ id, title, collapsed, onToggle, onExpanded, pinned
 
 export function Explorer(props: ExplorerProps) {
   const { section, library, page, expanded, revision, loading, pageSize, query, preserveActiveFolder } = props;
+  const domId = (id: string) => (props.idPrefix ?? "") + id;
+  const scroll = useRef<HTMLDivElement>(null);
+  const retainedScroll = useRef(0);
+  const searchScope = useRef({ query, caseSensitive: props.caseSensitive, sort: props.searchSort });
+  useLayoutEffect(() => {
+    if (section !== "search") return;
+    const previous = searchScope.current;
+    if (previous.query === query && previous.caseSensitive === props.caseSensitive && previous.sort === props.searchSort) return;
+    searchScope.current = { query, caseSensitive: props.caseSensitive, sort: props.searchSort };
+    retainedScroll.current = 0;
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [section, query, props.caseSensitive, props.searchSort]);
+  useLayoutEffect(() => {
+    const element = scroll.current!;
+    let disposed = false;
+    queueMicrotask(() => { if (!disposed) element.scrollTop = retainedScroll.current; });
+    return () => { disposed = true; retainedScroll.current = element.scrollTop; };
+  }, []);
   const [editing, setEditing] = useState<{ target?: Category; parent: string | null } | null>(null);
   const [contextFolder, setContextFolder] = useState<string | null>(null);
   const [loadingFolders, setLoadingFolders] = useState<string[]>([]);
@@ -279,7 +299,7 @@ export function Explorer(props: ExplorerProps) {
 
   function scrollAfterSectionExpands(pinned: boolean) {
     if (!locate || locatePinned !== pinned) return;
-    document.getElementById(`entry-row-${locate}`)?.scrollIntoView({ block: "nearest" });
+    document.getElementById(domId(`entry-row-${locate}`))?.scrollIntoView({ block: "nearest" });
   }
 
   function addFolder(parent: string | null) {
@@ -294,7 +314,7 @@ export function Explorer(props: ExplorerProps) {
     revealTimelineTag(id, focus) {
       collapseTags(false);
       requestAnimationFrame(() => {
-        const row = document.getElementById(`timeline-tag-${id}`);
+        const row = document.getElementById(domId(`timeline-tag-${id}`));
         if (focus) row?.focus({ preventScroll: true });
         row?.scrollIntoView?.({ block: "nearest" });
       });
@@ -320,7 +340,7 @@ export function Explorer(props: ExplorerProps) {
         setEditing(current => current === draft ? null : current);
         const origin = draft.target?.id ?? draft.parent;
         if (restoreFocus) requestAnimationFrame(() => {
-          if (document.activeElement === document.body) document.getElementById(origin ? `folder-row-${origin}` : "add-root-folder")?.focus();
+          if (document.activeElement === document.body) document.getElementById(domId(origin ? `folder-row-${origin}` : "add-root-folder"))?.focus();
         });
       }} />;
   }
@@ -331,10 +351,10 @@ export function Explorer(props: ExplorerProps) {
       const open = expanded.includes(category.id);
       const [Icon] = folderIcons[category.icon];
       const hasChildren = isTimeline && categories.some(child => child.parentId === category.id);
-      const childrenId = `folder-${category.id}`;
+      const childrenId = domId(`folder-${category.id}`);
       const drop = drag.hint?.id === category.id ? drag.hint.placement : undefined;
       const children = (!isTimeline || hasChildren || editing?.parent === category.id)
-        ? <FolderBranch open={open} id={category.id} label={category.name} keepMounted={isTimeline}>
+        ? <FolderBranch open={open} id={category.id} idPrefix={props.idPrefix} label={category.name} keepMounted={isTimeline}>
           {branch(category.id)}
           {!isTimeline && <FolderEntries key={sort} categoryId={category.id} revision={revision} limit={limit} markLoading={markLoading} actions={rowActions} drag={drag}
             pinnedIds={pinnedIds} sort={sort === "manual" ? undefined : sort}
@@ -354,7 +374,7 @@ export function Explorer(props: ExplorerProps) {
             : <span className="timeline-folder-toggle" aria-hidden="true" />)}
           <ContextMenu.Root onOpenChange={open => setContextFolder(current => open ? category.id : current === category.id ? null : current)}>
             <ContextMenu.Trigger>
-              <button type="button" id={`folder-row-${category.id}`} className="plain-button folder-select"
+              <button type="button" id={domId(`folder-row-${category.id}`)} className="plain-button folder-select"
                 aria-expanded={isTimeline ? undefined : open}
                 aria-current={isTimeline && selection?.kind === "folder" && selection.id === category.id ? "true" : undefined}
                 aria-controls={!isTimeline ? childrenId : undefined}
@@ -390,10 +410,10 @@ export function Explorer(props: ExplorerProps) {
     });
   }
 
-  const content = <aside className="explorer" aria-label={isTree ? "内容目录" : listLabel} {...(isTree ? drag.events : {})}>
+  const content = <aside className="explorer" data-section={section} aria-label={isTree ? "内容目录" : listLabel} {...(isTree ? drag.events : {})}>
     {isTree && <div className="directory-tools" role="group" aria-label="目录快捷操作">
       <Tool label="新建笔记" className="chrome-icon" disabled={props.treeLocked || !library} onClick={() => props.onCreateCurrent ? props.onCreateCurrent() : props.onCreate(null)}><FilePenLine size={16} /></Tool>
-      <Tool id="add-root-folder" label={timelineFolder ? "新建子目录" : "新建目录"} className="chrome-icon"
+      <Tool id={domId("add-root-folder")} label={timelineFolder ? "新建子目录" : "新建目录"} className="chrome-icon"
         disabled={props.treeLocked || !library || Boolean(timelineFolder?.parentId)}
         onClick={() => addFolder(timelineFolder?.id ?? null)}><FolderPlus size={16} /></Tool>
       {!isTimeline && <DropdownMenu.Root><Tooltip content="排序"><DropdownMenu.Trigger>
@@ -454,10 +474,10 @@ export function Explorer(props: ExplorerProps) {
         disabled={props.treeLocked || !page?.items.length} onClick={props.onEmptyTrash}><Trash2 size={16} /></Tool>}
     </div>}
 
-    <div className="explorer-scroll explorer-list-scroll" data-file-import-root={isTree ? "" : undefined} data-root-drop={drag.hint?.id === null || undefined}>
+    <div ref={scroll} className="explorer-scroll explorer-list-scroll" data-file-import-root={isTree ? "" : undefined} data-root-drop={drag.hint?.id === null || undefined}>
       {isTree ? <ul className={`explorer-content folder-tree${isTimeline ? " timeline-folders" : ""}`} data-tree-container=""
         aria-label={isTimeline ? "目录" : "目录和内容"}>
-        {!isTimeline && hasPinSection && <TreeSection id="tree-pinned-list" title="置顶" collapsed={pinsCollapsed} pinned
+        {!isTimeline && hasPinSection && <TreeSection id={domId("tree-pinned-list")} title="置顶" collapsed={pinsCollapsed} pinned
           onExpanded={() => scrollAfterSectionExpands(true)} onToggle={() => {
           setPinsCollapsed(!pinsCollapsed);
           persist("directory-pins-collapsed", !pinsCollapsed);
@@ -467,7 +487,7 @@ export function Explorer(props: ExplorerProps) {
               placement={drag.hint?.id === row.id && drag.hint.placement !== "inside" ? drag.hint.placement : undefined} />)}
             {pins?.error && <ListError message={pins.error} onRetry={props.onRetry} />}
         </TreeSection>}
-        <TreeSection id="tree-directory-list" title="目录" collapsed={directoryCollapsed}
+        <TreeSection id={domId("tree-directory-list")} title="目录" collapsed={directoryCollapsed}
           onExpanded={() => scrollAfterSectionExpands(false)} onToggle={() => collapseDirectory(!directoryCollapsed)}>
           {isTimeline && <li><div className="folder-row">
             <span className="timeline-folder-toggle" aria-hidden="true" />
@@ -517,7 +537,8 @@ export function Explorer(props: ExplorerProps) {
                   search={{ text: query, caseSensitive: props.caseSensitive }} selected={props.selectedSearchHit}
                   collapsed={searchDisplay.collapse} showContext={searchDisplay.context} onOpenHit={props.onSearchHit} onRefresh={props.onRetry} />
                 : <ContentRow key={row.id} row={row} actions={rowActions} detail={!isSearch} />)}
-        {page?.nextOffset != null && !props.listError && <li><Button size="1" variant="ghost" className="load-more" onClick={props.onMore}>加载更多</Button></li>}
+        {page?.nextOffset != null && !props.listError && <li><Button size="1" variant="ghost" className="load-more" aria-label="加载更多" aria-busy={props.refreshing || undefined}
+          loading={props.refreshing} disabled={props.refreshing} onClick={props.onMore}>加载更多</Button></li>}
       </ul>}
     </div>
     {isTree && <FileImportError error={props.fileImportError} />}
@@ -592,10 +613,16 @@ function FolderEntries({ categoryId, pinnedIds, revision, limit, markLoading, ac
 
   const nextOffset = page?.nextOffset;
   const located = Boolean(locate && page?.items.some(row => row.id === locate));
+  const lastLocated = useRef<string | null>(null);
   useEffect(() => {
-    if (located) document.getElementById(`entry-row-${locate}`)?.scrollIntoView({ block: "nearest" });
-    else if (locate && nextOffset != null && !pending && !failure) load(nextOffset, limit);
-  }, [locate, located, nextOffset, pending, failure, load, limit]);
+    if (located) {
+      if (lastLocated.current !== locate) document.getElementById(`${actions.idPrefix ?? ""}entry-row-${locate}`)?.scrollIntoView({ block: "nearest" });
+      lastLocated.current = locate;
+    } else {
+      lastLocated.current = null;
+      if (locate && nextOffset != null && !pending && !failure) load(nextOffset, limit);
+    }
+  }, [locate, located, nextOffset, pending, failure, load, limit, actions.idPrefix]);
   useEffect(() => {
     const target = sentinel.current;
     if (!target || nextOffset == null || pending || failure) return;
@@ -683,7 +710,7 @@ export function ContentRow({ row, actions, detail = false, pinned, draggable, dr
   const title = row.title || untitled;
   const deleted = row.deletedAt !== null;
   const reading = actions.readOnlyIds.includes(row.id);
-  const rowId = timeline?.id ?? `entry-row-${row.id}`;
+  const rowId = timeline?.id ?? `${actions.idPrefix ?? ""}entry-row-${row.id}`;
   const isPinned = pinned || row.pinned;
   const pinLabel = isPinned ? "取消置顶" : "置顶";
   const PinIcon = isPinned ? PinOff : Pin;

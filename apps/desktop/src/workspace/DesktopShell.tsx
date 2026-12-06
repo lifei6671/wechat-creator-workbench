@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Button, Theme } from "@radix-ui/themes";
 import { FilePenLine, Folder, Globe, Image, List, Search, Workflow } from "lucide-react";
 import { Group, Panel, Separator, useGroupRef, usePanelRef } from "react-resizable-panels";
@@ -149,7 +149,16 @@ export function DesktopShell() {
     if (workspaceId && collectionTabs && collections) saveCollectionTabs(workspaceId, collectionTabs);
   }, [workspaceId, collectionTabs, collections]);
   const [navigationWorkspace, setNavigationWorkspace] = useState<string>();
-  const [page, setPage] = useState<EntryPage | null>(null);
+  const [otherPage, setOtherPage] = useState<EntryPage | null>(null);
+  const [searchPage, setSearchPage] = useState<EntryPage | null>(null);
+  const page = section === "search" ? searchPage : otherPage;
+  const setPage = section === "search" ? setSearchPage : setOtherPage;
+  const [retainedExplorers, setRetainedExplorers] = useState<{ workspaceId: string; sections: Section[] }>();
+  useLayoutEffect(() => {
+    if (!workspaceId || (section !== "folders" && section !== "search")) return;
+    setRetainedExplorers(current => current?.workspaceId === workspaceId && current.sections.includes(section) ? current
+      : { workspaceId, sections: [...(current?.workspaceId === workspaceId ? current.sections : []), section] });
+  }, [section, workspaceId]);
   const [categoryId, setCategoryId] = useState<string>();
   const [timelineSelection, setTimelineSelection] = useState<TimelineSelection>({ kind: "root" });
   const [timelineStatus, setTimelineStatus] = useState<EntryFilter["status"]>();
@@ -161,6 +170,10 @@ export function DesktopShell() {
   const timelineTag = timelineSelection.kind === "tag"
     ? library?.tags.find(tag => tag.id === timelineSelection.id) ?? null : null;
   const timelineMode = section === "timeline";
+  const [retainedTimelineWorkspace, setRetainedTimelineWorkspace] = useState<string>();
+  useLayoutEffect(() => {
+    if (timelineMode && workspaceId) setRetainedTimelineWorkspace(workspaceId);
+  }, [timelineMode, workspaceId]);
   const timelineRoot = timelineSelection.kind === "root";
   const [expandedFolders, setExpandedFolders] = useState(() => useStoredInitial<string[]>("expanded-folders", []));
   const [query, setQuery] = useState("");
@@ -169,7 +182,10 @@ export function DesktopShell() {
   const [searchJump, setSearchJump] = useState<{ entryId: string; hit: WorkspaceSearchHit; version: number; showContext: boolean }>();
   const [selectedSearchHit, setSelectedSearchHit] = useState<{ entryId: string; start: number }>();
   const searchIntent = useRef(0);
-  const [listError, setListError] = useState("");
+  const [otherListError, setOtherListError] = useState("");
+  const [searchListError, setSearchListError] = useState("");
+  const setListError = section === "search" ? setSearchListError : setOtherListError;
+  useLayoutEffect(() => { setSearchPage(null); setSearchListError(""); }, [workspaceId]);
   const [refreshCount, setRefreshCount] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [imageTarget, setImageTarget] = useState<ActiveImageStorage | null>(null);
@@ -331,7 +347,16 @@ export function DesktopShell() {
   const directoryDrag = useRef<{ pointerId: number; startX: number; width: number; articleWidth: number; currentWidth: number }>(null);
   const directoryTransition = useRef(0);
   const [initialAiWidth] = useState(() => useStoredInitial("ai-sidebar-width", 350));
-  const explorerTree = useRef<ExplorerHandle>(null);
+  const transientExplorerTree = useRef<ExplorerHandle>(null);
+  const directoryTree = useRef<ExplorerHandle>(null);
+  const explorerTree = section === "folders" ? directoryTree : transientExplorerTree;
+  const pendingDirectoryReveal = useRef(false);
+  useLayoutEffect(() => {
+    if (section === "folders" && pendingDirectoryReveal.current && directoryTree.current) {
+      pendingDirectoryReveal.current = false;
+      directoryTree.current.revealDirectory();
+    }
+  }, [section, workspaceId]);
   const sidebarPanel = usePanelRef();
   const workspacePanels = useGroupRef();
   const aiSidebarWidth = useRef(initialAiWidth);
@@ -539,23 +564,32 @@ export function DesktopShell() {
   const filter: EntryFilter = {
     workspaceSearch: section === "search" ? { text: searchText, caseSensitive } : undefined,
     sort: section === "search" ? searchSort : undefined,
-    limit: section === "search" ? 30 : undefined,
+    limit: section === "search" ? Math.max(30, searchPage?.items.length ?? 0) : undefined,
     deleted: section === "trash", externalImported: section === "imports", offset: 0,
   };
   const liveFilter = useEffectEvent(() => filter);
   const filterEpoch = useRef(0);
+  const searchHomepagePending = useRef(false);
+  const [searchRefreshing, setSearchRefreshing] = useState(false);
   useEffect(() => {
     const epoch = ++filterEpoch.current;
-    if (!filteredSection || (section === "search" && !searchText.trim())) return;
+    if (!workspaceId || navigationWorkspace !== workspaceId || !filteredSection || (section === "search" && !searchText.trim())) return;
+    if (section === "search") { searchHomepagePending.current = true; setSearchRefreshing(true); }
     const timer = setTimeout(() => {
       void desktop.entries(liveFilter()).then(result => {
         if (filterEpoch.current === epoch) { setPage(result); setListError(""); }
       }, error => {
         if (filterEpoch.current === epoch) setListError(errorMessage(error));
+      }).finally(() => {
+        if (filterEpoch.current === epoch && section === "search") { searchHomepagePending.current = false; setSearchRefreshing(false); }
       });
     }, searchText.length > 0 ? 160 : 0);
-    return () => { ++filterEpoch.current; clearTimeout(timer); };
-  }, [caseSensitive, section, searchText, searchSort, filteredSection, refreshCount]);
+    return () => {
+      ++filterEpoch.current;
+      clearTimeout(timer);
+      if (section === "search") { searchHomepagePending.current = false; setSearchRefreshing(false); }
+    };
+  }, [caseSensitive, section, searchText, searchSort, filteredSection, refreshCount, workspaceId, navigationWorkspace]);
 
   useLayoutEffect(() => {
     if (!searchJump || activeId !== searchJump.entryId || viewMode !== "edit" || collectionMode) return;
@@ -598,7 +632,7 @@ export function DesktopShell() {
       || (selection.kind === "tag" && !library.tags.some(tag => tag.id === selection.id))
         ? { kind: "root" } : selection,
     );
-    setQuery(saved.query);
+    setQuery("");
     setCaseSensitive(saved.caseSensitive);
     setIncludeTimelineChildren(saved.includeTimelineChildren);
     setTimelineStatus(saved.timelineStatus);
@@ -606,9 +640,9 @@ export function DesktopShell() {
   }, [library, navigationWorkspace]);
   useEffect(() => {
     if (workspaceId && navigationWorkspace === workspaceId) {
-      saveWorkspaceNavigation(workspaceId, { categoryId, timelineSelection, timelineStatus, includeTimelineChildren, query, caseSensitive });
+      saveWorkspaceNavigation(workspaceId, { categoryId, timelineSelection, timelineStatus, includeTimelineChildren, caseSensitive });
     }
-  }, [workspaceId, navigationWorkspace, categoryId, timelineSelection, timelineStatus, includeTimelineChildren, query, caseSensitive]);
+  }, [workspaceId, navigationWorkspace, categoryId, timelineSelection, timelineStatus, includeTimelineChildren, caseSensitive]);
 
   const restoreTabs = useEffectEvent(async (workspaceId: string, isCurrent: () => boolean) => {
     try {
@@ -658,10 +692,11 @@ export function DesktopShell() {
   }, [workspaceId, tabSessions, activeId, readingIds, documentOptions]);
 
   function more() {
+    if (section === "search" && searchHomepagePending.current) return;
     const offset = page?.nextOffset;
     if (offset == null) return;
     const epoch = filterEpoch.current;
-    void desktop.entries({ ...filter, offset }).then(result => {
+    void desktop.entries({ ...filter, offset, ...(section === "search" ? { limit: 30 } : {}) }).then(result => {
       if (epoch === filterEpoch.current && section === "search"
         && page?.search?.indexGeneration !== result.search?.indexGeneration) {
         setRefreshCount(count => count + 1);
@@ -947,7 +982,7 @@ export function DesktopShell() {
     setFocusMode(false);
     if (!explorer) setExplorerOverride(true);
     if (next !== section) {
-      setPage(null); setListError("");
+      setOtherPage(null); setOtherListError("");
     }
   }
 
@@ -1009,14 +1044,15 @@ export function DesktopShell() {
     setReadingIds(current => reading ? current.filter(id => id !== activeId) : [...current, activeId]);
   }
 
-  function openSearch() {
-    navigate("search", () => requestAnimationFrame(() => searchInput.current?.focus()));
+  function openSearch(focusInput = true) {
+    const retained = retainedExplorers && retainedExplorers.workspaceId === workspaceId && retainedExplorers.sections.includes("search");
+    navigate("search", focusInput || !retained ? () => requestAnimationFrame(() => searchInput.current?.focus()) : undefined);
   }
 
   function invalidateSearch(clearHighlight: boolean) {
     ++filterEpoch.current;
-    setPage(null);
-    setListError("");
+    setSearchPage(null);
+    setSearchListError("");
     if (clearHighlight) {
       ++searchIntent.current;
       if (selectedSearchHit) handles.current.get(selectedSearchHit.entryId)?.clearSearchHit();
@@ -1183,9 +1219,10 @@ export function DesktopShell() {
     return width;
   }
 
-  function revealDirectory() {
-    if (explorerTree.current) explorerTree.current.revealDirectory();
-    else persist("directory-collapsed", false);
+  function revealDirectory(target: Section = section) {
+    const tree = target === "timeline" ? transientExplorerTree.current : directoryTree.current;
+    if (tree) tree.revealDirectory();
+    else { pendingDirectoryReveal.current = true; persist("directory-collapsed", false); }
   }
 
   function revealFolder(id: string | null, parentId = library?.categories.find(category => category.id === id)?.parentId) {
@@ -1457,7 +1494,10 @@ export function DesktopShell() {
     });
   }
 
-  function entryAction(row: EntryRow, action: EntryRowAction, trigger = document.getElementById(`entry-row-${row.id}`)) {
+  function explorerElement(id: string, view = section) {
+    return document.getElementById((view === "folders" || view === "search" ? `${view}-` : "") + id);
+  }
+  function entryAction(row: EntryRow, action: EntryRowAction, trigger = explorerElement(`entry-row-${row.id}`)) {
     if ((action === "copyTitle" || action === "copyPath")
       && ["copyTitle", "copyPath"].some(copy => documentButtons.isLocked(`${copy}:${row.id}`))) return;
     run(() => documentButtons.run(`${action}:${row.id}`, async () => {
@@ -1592,7 +1632,7 @@ export function DesktopShell() {
       const hasChildren = library?.categories.some(category => category.parentId === target.id);
       const contents = await desktop.entries({ categoryId: target.id, exactCategory: true, deleted: false, offset: 0, limit: 1 });
       if (!hasChildren && !contents.items.length) await deleteCategory(target, false);
-      else showModal({ type: "deleteCategory", target }, document.getElementById(`folder-row-${target.id}`));
+      else showModal({ type: "deleteCategory", target }, explorerElement(`folder-row-${target.id}`));
     });
   }
 
@@ -2137,6 +2177,8 @@ export function DesktopShell() {
 
   const queue = selected;
   const showExplorer = explorer && !focusMode;
+  const navigationLayoutSection = useRef(section);
+  const rightLayoutSection = useRef(section);
   const showTimelineDirectory = showExplorer && timelineMode && timelineDirectory === "shown";
   const restorePanelSizes = useEffectEvent((group: HTMLDivElement) => {
     layoutWidth.current = group.clientWidth;
@@ -2199,8 +2241,25 @@ export function DesktopShell() {
     const panel = sidebarPanel.current!;
     const group = sidebarGroup.current!;
     const target = preferredNavigationWidth();
+    const switchingSection = navigationLayoutSection.current !== section;
+    navigationLayoutSection.current = section;
     timelineLayoutReady.current = false;
     if (!hasWorkspaceSize(group)) return;
+    if (switchingSection) {
+      delete group.dataset.sidebarMoving;
+      delete group.dataset.aiSidebarMoving;
+      stopDirectoryTransition();
+      navigationInitialized.current = true;
+      let cancelled = false;
+      // Panel constraints register during child layout updates; finish before the browser paints.
+      queueMicrotask(() => {
+        if (cancelled) return;
+        restorePanelSizes(group);
+        timelineLayoutReady.current = timelineMode && showExplorer;
+        if (timelineLayoutReady.current) fitTimelineDirectory(timelineNavigationWidth());
+      });
+      return () => { cancelled = true; };
+    }
     if (!showExplorer && panel.isCollapsed()) return;
 
     let frame = 0;
@@ -2238,17 +2297,20 @@ export function DesktopShell() {
       cancelAnimationFrame(settled);
       clear();
     };
-  }, [showExplorer, timelineMode, sidebarPanel, reducedMotion]);
+  }, [section, showExplorer, timelineMode, sidebarPanel, reducedMotion]);
   useLayoutEffect(() => {
     const group = sidebarGroup.current!;
+    const switchingSection = rightLayoutSection.current !== section;
+    rightLayoutSection.current = section;
     if (!hasWorkspaceSize(group)) return;
-    if (rightSidebarInitialized.current && !reducedMotion) group.dataset.aiSidebarMoving = "true";
+    if (rightSidebarInitialized.current && !reducedMotion && !switchingSection) group.dataset.aiSidebarMoving = "true";
+    else delete group.dataset.aiSidebarMoving;
     rightSidebarInitialized.current = true;
     restorePanelSizes(group);
     const clear = () => { delete group.dataset.aiSidebarMoving; };
     const timer = window.setTimeout(clear, reducedMotion ? 0 : 270);
     return () => { window.clearTimeout(timer); clear(); };
-  }, [showRightPanel, showExplorer, workspacePanels, reducedMotion]);
+  }, [section, showRightPanel, showExplorer, workspacePanels, reducedMotion]);
   const aiDefaultTarget = aiSettings?.preferences.defaultTarget;
   const aiTarget = aiSettings ? aiAvailability(aiSettings) : { hint: aiSettingsError || "正在读取 AI 设置…" };
   const aiSelection = aiDefaultTarget && aiTarget.label
@@ -2312,21 +2374,27 @@ export function DesktopShell() {
   </Tool>;
   const navigationButtons = destinations.map(([target, Icon, label]) => <Tool key={target} label={label} className="chrome-icon"
     aria-current={target === section ? "page" : undefined} onClick={() => {
-      if (target === "search") { openSearch(); return; }
+      if (target === "search") { openSearch(false); return; }
       if (target === "folders" && section === "folders") revealFolder(null);
       navigate(target);
     }}>
     <Icon size={18} strokeWidth={1.8} />
   </Tool>);
-  const sidebar = (
-    <div className="sidebar-workspace" inert={!showExplorer || (timelineMode && !showTimelineDirectory)}>
-      <nav className="sidebar-chrome chrome-band" aria-label="工作区导航">
-        {(!timelineMode || showTimelineDirectory) && <>
-          <div className="button-strip">{navigationButtons}</div>
+  const activeSection = section;
+  function renderSidebar(section: Section) {
+    const timelineMode = section === "timeline";
+    const isActive = section === activeSection;
+    const retained = section === "folders" || section === "search";
+    return (
+    <div className="sidebar-workspace" style={retained ? { height: "calc(100% - var(--chrome-height))" } : undefined}
+      inert={!showExplorer || (timelineMode && !showTimelineDirectory)}>
+      {!retained && <div className="sidebar-chrome chrome-band" role={timelineMode ? undefined : "navigation"} aria-label={timelineMode ? undefined : "工作区导航"}>
+        {isActive && <>
+          {!timelineMode && <div className="button-strip">{navigationButtons}</div>}
           <WindowDragRegion onError={showError} />
           {!timelineMode && hideSidebarButton}
         </>}
-      </nav>
+      </div>}
       {section === "collections" ? <CollectionExplorer items={collections} activeId={activeCollectionId} error={collectionsError}
         locked={globalLock} collapsed={collectionsCollapsed} draft={collectionDraft} onToggle={() => collapseCollections(!collectionsCollapsed)}
         onSelect={id => { if (id !== activeCollectionId) openCollection(id); }} onCreate={createCollection} onRename={id => setCollectionDraft({ id })}
@@ -2347,7 +2415,10 @@ export function DesktopShell() {
           return queue.flush();
         }
       }} />
-      : <Explorer {...rowActions} ref={explorerTree} section={section} library={library} page={page}
+      : <Explorer {...rowActions} ref={section === "folders" ? directoryTree : section === "search" ? undefined : transientExplorerTree}
+        idPrefix={section === "folders" || section === "search" ? `${section}-` : undefined}
+        section={section} library={library} page={section === "search" ? searchPage : otherPage}
+        refreshing={section === "search" && searchRefreshing}
         onEmptyTrash={() => showModal({ type: "emptyTrash" }, document.getElementById("empty-trash"))}
         activeFolder={queue?.entry.deletedAt === null ? queue.snapshot().fields.categoryId : undefined}
         timelineSelection={timelineSelection} onTimelineSelect={selection => { ++viewIntent.current; setTimelineSelection(selection); }} includeTimelineChildren={includeTimelineChildren}
@@ -2357,7 +2428,7 @@ export function DesktopShell() {
         onToggleAll={expand => setExpandedFolders(expand ? (library?.categories ?? []).map(folder => folder.id) : [])}
         onLocateCurrent={() => {
           if (queue?.entry.deletedAt !== null) return;
-          const pinned = document.getElementById(`entry-row-${queue.entry.id}`);
+          const pinned = explorerElement(`entry-row-${queue.entry.id}`, section);
           if (pinned?.hasAttribute("data-tree-pinned")) pinned.scrollIntoView({ block: "nearest" });
           else {
             revealDirectory();
@@ -2365,7 +2436,7 @@ export function DesktopShell() {
           }
         }}
         expanded={expandedFolders} revision={refreshCount} loading={folderLoading} pageSize={folderPageSize} caseSensitive={caseSensitive}
-        query={query} searchInputRef={searchInput} listError={listError} onRetry={refresh}
+        query={query} searchInputRef={searchInput} listError={section === "search" ? searchListError : otherListError} onRetry={refresh}
         searchSort={searchSort} selectedSearchHit={selectedSearchHit} onSearchHit={openSearchHit}
         onSearchSort={sort => { setSearchSort(sort); persist("workspace-search-sort", sort); invalidateSearch(false); }}
         onQuery={value => { if (value !== query) { setQuery(value); invalidateSearch(true); } }}
@@ -2376,7 +2447,8 @@ export function DesktopShell() {
         onReorderFolder={reorderFolder} onReorderEntry={reorderEntry}
         onCategoryAction={categoryAction} onMore={more} />}
     </div>
-  );
+    );
+  }
   return <Theme appearance={dark ? "dark" : "light"} accentColor="indigo"
     grayColor="slate" radius="small" scaling="95%" panelBackground="solid" className="theme-root">
     <div className="workspace-shell" data-mac-titlebar={macTitleBar || undefined} data-windows-titlebar={windowsTitleBar || undefined}
@@ -2461,9 +2533,12 @@ export function DesktopShell() {
                 && !layoutSuspended.current && hasWorkspaceSize(sidebarGroup.current)
                 && !sidebarGroup.current.dataset.sidebarRestoring) setExplorerOverride(false);
             }}>
-            {timelineMode ? <div className="timeline-navigation">
+            {(timelineMode || workspaceId && retainedTimelineWorkspace === workspaceId) && <Activity key={workspaceId} mode={timelineMode ? "visible" : "hidden"}><div className="timeline-navigation">
+              {timelineMode && <><nav className="sidebar-chrome chrome-band timeline-fixed-navigation" aria-label="工作区导航" inert={!showExplorer}>
+                <div className="button-strip">{navigationButtons}</div>
+              </nav>
               <div id="timeline-directory" style={{ flexBasis: showTimelineDirectory ? directoryWidth : 0 }}>
-                {sidebar}
+                {renderSidebar("timeline")}
               </div>
               {showTimelineDirectory && <div id="resize-timeline-directory" role="separator" tabIndex={0}
                 className="divider sidebar-divider navigation-divider timeline-directory-divider"
@@ -2510,6 +2585,7 @@ export function DesktopShell() {
                   const width = resizeTimelineDirectory(directoryWidth + (event.key === "ArrowLeft" ? -step : step), articleWidth);
                   persist("timeline-directory-width", width);
                 }} />}
+              </>}
               <div id="explorer" className="timeline-workspace" inert={!showExplorer}>
                   <Timeline root={timelineRoot} folder={timelineFolder} tag={timelineTag} untagged={timelineSelection.kind === "untagged"} tags={library?.tags ?? []}
                     workspaceId={navigationWorkspace === workspaceId ? workspaceId : undefined}
@@ -2524,10 +2600,9 @@ export function DesktopShell() {
                       await desktop.setEntryPinned(id, pinned, scope);
                       refresh();
                     })}
-                    revision={refreshCount} actions={rowActions} sidebarToggle={hideSidebarButton}
+                    revision={refreshCount} actions={rowActions} sidebarToggle={timelineMode ? hideSidebarButton : null}
                     fileImportError={fileImport.errors.timeline}
-                    navigation={showTimelineDirectory ? undefined : <div className="button-strip">{navigationButtons}</div>}
-                    directoryToggle={showTimelineDirectory ? undefined : timelineDirectoryToggle}
+                    directoryToggle={!timelineMode || showTimelineDirectory ? undefined : timelineDirectoryToggle}
                     blankMenu={timelineFolder || timelineRoot ? {
                       disabled: globalLock || !library,
                       onCreate: () => create(currentFolder),
@@ -2536,7 +2611,13 @@ export function DesktopShell() {
                       onAddFolder: timelineFolder?.parentId ? undefined : () => explorerTree.current?.addFolder(currentFolder),
                     } : null} />
               </div>
-            </div> : sidebar}
+            </div></Activity>}
+            {(section === "folders" || section === "search") && <nav className="sidebar-chrome chrome-band" style={{ height: "var(--chrome-height)" }} aria-label="工作区导航" inert={!showExplorer}>
+              <div className="button-strip">{navigationButtons}</div><WindowDragRegion onError={showError} />{hideSidebarButton}
+            </nav>}
+            {(["folders", "search"] as const).map(view => (section === view || workspaceId && retainedExplorers?.workspaceId === workspaceId && retainedExplorers.sections.includes(view)) &&
+              <Activity key={`${view}:${workspaceId}`} mode={section === view ? "visible" : "hidden"}>{renderSidebar(view)}</Activity>)}
+            {!timelineMode && section !== "folders" && section !== "search" && renderSidebar(section)}
           </Panel>
           {showExplorer && <Separator className={`divider sidebar-divider${timelineMode ? " navigation-divider" : ""}`}
             disableDoubleClick aria-label={timelineMode ? "调整文章时间流宽度" : "调整资源导航宽度"}
@@ -2586,7 +2667,7 @@ export function DesktopShell() {
               <DocumentToolbar queue={queue} categories={library?.categories ?? []} actions={actions}
                 locked={globalLock || locked.includes(queue.entry.id)}
                 display={display} onDisplayChange={(option, checked) => updateEditorDisplay(queue.entry.id, option, checked)}
-                onReveal={id => { navigate("folders"); revealDirectory(); revealFolder(id); }} />
+                onReveal={id => { navigate("folders"); revealDirectory("folders"); revealFolder(id); }} />
               <div className="document-body" data-view={viewMode}
                 id="document-body" role="tabpanel" aria-labelledby={`tab-${activeId}`}>
                 <div className="editor-stack" hidden={viewMode === "preview"}>
