@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, LoaderCircle, X } from "lucide-react";
 import { errorMessage } from "./desktop";
 
@@ -7,7 +7,8 @@ type Result = { status: "pending" | "success" | "error"; expiresAt?: number };
 export function useButtonFeedback() {
   const current = useRef<Record<string, Result>>({});
   const [results, setResults] = useState(current.current);
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const currentErrors = useRef<Record<string, string>>({});
+  const [errors, setErrors] = useState(currentErrors.current);
   const mounted = useRef(true);
 
   function update(next: Record<string, Result>) {
@@ -15,8 +16,14 @@ export function useButtonFeedback() {
     if (mounted.current) setResults(next);
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
+    const now = Date.now();
+    if (Object.values(current.current).some(result => result.expiresAt !== undefined && result.expiresAt <= now)) {
+      current.current = Object.fromEntries(Object.entries(current.current).filter(([, result]) => result.expiresAt === undefined || result.expiresAt > now));
+    }
+    setResults(current.current);
+    setErrors(currentErrors.current);
     return () => { mounted.current = false; };
   }, []);
 
@@ -38,7 +45,10 @@ export function useButtonFeedback() {
   function start(key: string) {
     if (isLocked(key)) return false;
     update({ ...current.current, [key]: { status: "pending" } });
-    setErrors(previous => { const next = { ...previous }; delete next[key]; return next; });
+    const nextErrors = { ...currentErrors.current };
+    delete nextErrors[key];
+    currentErrors.current = nextErrors;
+    if (mounted.current) setErrors(nextErrors);
     return true;
   }
 
@@ -57,7 +67,8 @@ export function useButtonFeedback() {
       return value;
     } catch (failure) {
       finish(key, false);
-      if (mounted.current) setErrors(previous => ({ ...previous, [key]: errorMessage(failure) }));
+      currentErrors.current = { ...currentErrors.current, [key]: errorMessage(failure) };
+      if (mounted.current) setErrors(currentErrors.current);
       return false;
     }
   }
