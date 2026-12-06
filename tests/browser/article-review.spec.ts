@@ -80,9 +80,13 @@ test("settings never reveal a saved key and retain usage after cache clearing",a
   await expect(page.getByLabel("API Key",{exact:true})).toHaveValue("");
   await expect(page.getByText("2026-11（UTC 月）已观测扣减 60 token")).toBeVisible();
   await expect(page.locator(".review-usage")).toContainText("成功调用 3 次，其中 1 次用量未知");
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
   await page.getByRole("button",{name:"清理缓存",exact:true}).click();
   await expect(page.getByRole("button",{name:"已清理",exact:true})).toBeDisabled();
   await expect(page.getByText("2026-11（UTC 月）已观测扣减 60 token")).toBeVisible();
+  await page.clock.runFor(1000);
+  await expect(page.getByRole("button",{name:"清理缓存",exact:true})).toBeEnabled();
 });
 
 test("dark mode long documents build projection and decorations without network requests",async({page},testInfo)=>{
