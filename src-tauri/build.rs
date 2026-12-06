@@ -2,6 +2,9 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "storage_status",
+            "storage_choose_directory",
+            "storage_commit_migration",
             "review_settings",
             "review_save_settings",
             "review_check",

@@ -3,6 +3,9 @@
   "identifier": "desktop",
   "webviews": ["main"],
   "permissions": [
+    "allow-storage-status",
+    "allow-storage-choose-directory",
+    "allow-storage-commit-migration",
     "allow-review-settings",
     "allow-review-save-settings",
     "allow-review-check",

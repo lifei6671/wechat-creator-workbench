@@ -10,7 +10,7 @@ import { getSyncStatus, SyncStatus } from "./SyncStatus";
 import { ActionError } from "../button-feedback";
 
 export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunning, mcpError, backupProgress, migrationProgress,
-  imageStorageEnabled, assetRevision, imageUpload, fileImportProgress, syncBinding, syncActivity, syncError, syncWaitingReason, onSync, onError, onMcp, onPalette, onTrash, onSettings }: {
+  imageStorageEnabled, assetRevision, imageUpload, fileImportProgress, syncBinding, syncActivity, syncError, syncWaitingReason, syncSuspended, onSync, onError, onMcp, onPalette, onTrash, onSettings }: {
   fileImportProgress?: UploadProgress | null;
   queue?: SaveQueue;
   actions: Pick<DocumentActions, "mode" | "setMode" | "focusMode" | "onFocusMode" | "reading" | "publishing" | "onCopyWechat" | "feedback" | "shortcutLabels">;
@@ -27,6 +27,7 @@ export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunnin
   syncActivity: SyncActivity | null | undefined;
   syncError: string;
   syncWaitingReason?: string;
+  syncSuspended?: boolean;
   onSync(trigger: HTMLButtonElement): void;
   onError(error: unknown): void;
   onMcp(trigger: HTMLButtonElement): void;
@@ -42,7 +43,7 @@ export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunnin
   const mcpLabel = mcpError ? "MCP 状态异常" : mcpRunning === undefined ? "正在读取 MCP 状态" : mcpRunning ? "MCP（运行中）" : "MCP（未运行）";
   const mcpDetail = mcpError ? `${mcpLabel}：${mcpError}` : mcpLabel;
   const mcpState = mcpError ? "error" : mcpRunning === undefined ? "unknown" : mcpRunning ? "success" : "error";
-  const syncProps = { binding: syncBinding, activity: syncActivity, error: syncError, waitingReason: syncWaitingReason };
+  const syncProps = { binding: syncBinding, activity: syncActivity, error: syncError, waitingReason: syncWaitingReason, suspended: syncSuspended };
   const sync = getSyncStatus(syncProps);
 
   return <footer className="status-bar" aria-label="工作区状态栏">

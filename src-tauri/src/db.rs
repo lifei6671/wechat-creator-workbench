@@ -362,6 +362,22 @@ impl Workspace {
         db.phase = Phase::Exiting;
         Ok(())
     }
+
+    pub(crate) fn relocate_storage(
+        &self,
+        source: &Path,
+        relocate: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.close_for_restore(|| Ok(()))?;
+        if let Err(error) = relocate() {
+            let reopened = Self::open_existing(&source.join("content.db"))?;
+            let mut db = self.lock();
+            db.conn = reopened.lock().conn.take();
+            db.phase = Phase::SavingForExit;
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 fn migrate(conn: &mut Connection, from: i64, to: i64) -> Result<()> {

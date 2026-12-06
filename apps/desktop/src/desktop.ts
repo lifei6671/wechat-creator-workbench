@@ -15,6 +15,8 @@ import type {
 } from "../../../packages/shared-types";
 
 export interface ImageTarget { endpoint: string; region: string; bucket: string; prefix: string; publicBase: string }
+export interface StorageStatus { directory: string; busy: boolean }
+export type StorageStage = "wait" | "copy" | "verify" | "restart";
 export interface AppInfo { name: string; version: string; platform: string; arch: string; updatesEnabled: boolean }
 export interface AppUpdateStatus {
   phase: "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing";
@@ -303,6 +305,10 @@ export const desktop = {
   aiProposalStatus: (proposalId: string, status: Exclude<AiProposalStatus, "pending">) =>
     invoke<void>("ai_proposal_status", { proposalId, status }),
   backupSettings: () => invoke<BackupSettings>("backup_settings"),
+  storageStatus: () => invoke<StorageStatus>("storage_status"),
+  chooseStorageDirectory: () => invoke<string | null>("storage_choose_directory"),
+  commitStorageMigration: (directory: string) => invoke<void>("storage_commit_migration", { directory }),
+  onStorageProgress: (callback: (stage: StorageStage) => void) => listen<StorageStage>("storage-progress", event => callback(event.payload)),
   configureBackup: (target: BackupTarget, secret?: ImageSecret) => invoke<void>("backup_configure", { target, secret }),
   backupUseImageStorage: () => invoke<void>("backup_use_image_storage"),
   exportWorkspace: (preferences: Record<string, unknown>) => invoke<string | null>("backup_export_workspace", { preferences }),

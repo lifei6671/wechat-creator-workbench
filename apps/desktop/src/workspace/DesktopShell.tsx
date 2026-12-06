@@ -9,6 +9,7 @@ import { desktop, errorMessage, macTitleBar, windowsTitleBar, type ActiveImageSt
 import { useButtonFeedback } from "../button-feedback";
 import { installInputContextMenu } from "../input-context-menu";
 import { EditorRecovery } from "./EditorRecovery";
+import { StorageSettings } from "./StorageSettings";
 import { SaveQueue, isConflict } from "../editor/save-queue";
 import { attachClipboard, writeClipboard } from "../editor/clipboard";
 import { editHistory } from "../editor/history";
@@ -210,6 +211,7 @@ export function DesktopShell() {
   const [locked, setLocked] = useState<string[]>([]);
   const [globalLock, setGlobalLock] = useState(false);
   const [exitMessage, setExitMessage] = useState("");
+  const [storageMigrating, setStorageMigrating] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const documentButtons = useButtonFeedback();
   const [exportedPath, setExportedPath] = useState("");
@@ -463,7 +465,7 @@ export function DesktopShell() {
     return true;
   });
   useEffect(() => {
-    if (!workspaceId) return;
+    if (!workspaceId || storageMigrating) return;
     let live = true;
     let request = 0;
     setSyncState(undefined);
@@ -479,25 +481,26 @@ export function DesktopShell() {
     const scheduler = startSyncApplication({
       read: readSyncStatus,
       apply: () => applyAutomaticSync(),
-      report: error => setAutomaticSyncError(error ? errorMessage(error) : ""),
+      report: error => { if (live) setAutomaticSyncError(error ? errorMessage(error) : ""); },
     });
     wakeAutomaticSync.current = scheduler.wake;
     const statusChanged = desktop.onSyncStatusChanged(() => {
+      if (!live) return;
       scheduler.wake();
       // Phase updates must remain visible while local replay holds the application loop.
       void readSyncStatus().catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
     });
-    void statusChanged.catch(error => setAutomaticSyncError(errorMessage(error)));
+    void statusChanged.catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
     let foreground = document.visibilityState === "visible" && document.hasFocus();
     const foregroundChanged = () => {
       const next = document.visibilityState === "visible" && document.hasFocus();
       const restored = next && !foreground;
       foreground = next;
-      if (restored) void desktop.syncWake("foreground").catch(error => setAutomaticSyncError(errorMessage(error)));
+      if (restored) void desktop.syncWake("foreground").catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
       scheduler.wake();
     };
     const online = () => {
-      void desktop.syncWake().catch(error => setAutomaticSyncError(errorMessage(error)));
+      void desktop.syncWake().catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
       scheduler.wake();
     };
     window.addEventListener("focus", foregroundChanged);
@@ -518,7 +521,7 @@ export function DesktopShell() {
       document.removeEventListener("focusin", scheduler.wake);
       document.removeEventListener("focusout", scheduler.wake);
     };
-  }, [workspaceId]);
+  }, [workspaceId, storageMigrating]);
   useEffect(() => { wakeAutomaticSync.current?.(); }, [modal, tabsRestored]);
   const showError = useCallback((error: unknown) => setNotice({ type: "error", text: errorMessage(error) }), []);
   useEffect(() => installInputContextMenu(showError), [showError]);
@@ -1959,13 +1962,20 @@ export function DesktopShell() {
     commands[id]();
   });
 
-  async function finishWorkspace(ticket?: string, updating = false) {
-    if (exit.current) return;
+  async function finishWorkspace(ticket?: string, updating = false, storageDirectory?: string) {
+    if (exit.current) {
+      if (storageDirectory !== undefined) throw new Error("工作区正在处理其他操作，请完成后重试");
+      return;
+    }
+    if (storageDirectory !== undefined && (globalLock || syncing.current || syncSettingsBusy.current || backupWorking !== null || migrationWorking !== null)) {
+      throw new Error("工作区正在处理其他操作，请完成后重试");
+    }
     const attempt = { cancelled: false, restoring: ticket !== undefined };
     exit.current = attempt;
+    if (storageDirectory !== undefined) setStorageMigrating(true);
     let committed = false;
     (document.activeElement as HTMLElement | null)?.blur();
-    setExitMessage(updating ? "正在保存并准备更新…" : attempt.restoring ? "正在保存并停止工作区…" : "正在保存并退出…");
+    setExitMessage(storageDirectory !== undefined ? "正在保存并准备迁移…" : updating ? "正在保存并准备更新…" : attempt.restoring ? "正在保存并停止工作区…" : "正在保存并退出…");
     try {
       if (propertiesFlush.current && !await propertiesFlush.current()) throw new Error("有内容属性未保存，请处理后重试");
       if (!await wechatPublishing.flush()) throw new Error("有公众号配置未保存，请处理后重试");
@@ -1980,7 +1990,11 @@ export function DesktopShell() {
       // An accepted proposal records its status after the associated draft save completes.
       await Promise.allSettled(writing.current);
       if (!attempt.cancelled && results.every(Boolean)) {
-        if (ticket !== undefined) {
+        if (storageDirectory !== undefined) {
+          setRestoreRestarting(true);
+          await desktop.commitStorageMigration(storageDirectory);
+          committed = true;
+        } else if (ticket !== undefined) {
           setRestoreRestarting(true);
           setExitMessage("正在等待任务结束并重启…");
           await desktop.commitRestore(ticket);
@@ -1999,12 +2013,14 @@ export function DesktopShell() {
         return;
       }
       if (!attempt.cancelled) {
+        if (storageDirectory !== undefined) throw new Error("有内容未保存，迁移已停止，请保存后重试");
         select(all[results.indexOf(false)].entry.id);
         setNotice({ type: "error", text: attempt.restoring ? "有内容未保存，恢复已停止" : "有内容未保存，工作台仍保持打开" });
       }
       await desktop.cancelExit();
     } catch (error) {
       if (!committed) await desktop.cancelExit();
+      if (storageDirectory !== undefined) throw error;
       setNotice({ type: "error", text: errorMessage(error) });
     } finally {
       if (!committed) {
@@ -2012,6 +2028,7 @@ export function DesktopShell() {
         exit.current = null;
         setExitMessage("");
         setRestoreRestarting(false);
+        setStorageMigrating(false);
       }
     }
   }
@@ -2669,7 +2686,7 @@ export function DesktopShell() {
       </Group>
       {windowsTitleBar && <WindowControls onError={showError} />}
       <StatusBar queue={collectionMode ? undefined : queue} actions={actions} trashActive={showExplorer && section === "trash"} settingsOpen={modal?.type === "settings"}
-        syncBinding={syncState?.binding} syncActivity={syncState?.activity} syncError={automaticSyncError} syncWaitingReason={syncWaitingReason}
+        syncBinding={syncState?.binding} syncActivity={syncState?.activity} syncError={automaticSyncError} syncWaitingReason={syncWaitingReason} syncSuspended={storageMigrating}
         onSync={trigger => openSettings("sync", trigger)}
         mcpRunning={mcpStatus?.running} mcpError={mcpLoadError || mcpStatus?.error || undefined} onMcp={trigger => openSettings("mcp", trigger)} backupProgress={backupWorking}
         migrationProgress={migrationWorking} fileImportProgress={fileImport.progress} assetRevision={assetsRevision} imageStorageEnabled={Boolean(imageTarget)}
@@ -2679,7 +2696,7 @@ export function DesktopShell() {
         onSettings={trigger => openSettings("appearance", trigger)} />
     </div>
     {fileImport.ghost}
-    {exitMessage && <div className="exit-banner" role="status"><span>{exitMessage}</span>{!restoreRestarting && <Button size="1" variant="soft" onClick={() => {
+    {exitMessage && !storageMigrating && <div className="exit-banner" role="status"><span>{exitMessage}</span>{!restoreRestarting && <Button size="1" variant="soft" onClick={() => {
       if (cleaning) {
         void desktop.cancelCleanup().catch(showError);
         setExitMessage("正在结束清理…");
@@ -2688,19 +2705,21 @@ export function DesktopShell() {
       exit.current!.cancelled = true;
       setExitMessage(exit.current!.restoring ? "正在取消恢复…" : "正在取消退出…");
     }}>{cleaning ? "停止清理并退出" : exit.current?.restoring ? "取消恢复" : "继续编辑"}</Button>}</div>}
-    {!exitMessage && <>
+    {(!exitMessage || storageMigrating) && <>
       {modal?.type === "settings" && <>
-        <SettingsDialog initialPage={modal.page} onPageChange={page => {
+        <SettingsDialog initialPage={modal.page} locked={storageMigrating} onPageChange={page => {
           if (settingsPage.current !== page) { settingsPage.current = page; wakeAutomaticSync.current?.(); }
         }}
           status={backupWorking ?? undefined} toast={notice?.type === "error" ? toast : undefined} key={modal!.instance} onClose={() => closeModal(modal!)} renderPage={page => {
           if (page === "about") return <AboutPage onInstall={() => finishWorkspace(undefined, true)} />;
+          if (page === "storage") return <StorageSettings blocked={globalLock || backupWorking !== null || migrationWorking !== null}
+            onMigrate={directory => finishWorkspace(undefined, false, directory)} />;
           if (page === "review") return <ReviewSettings key={workspaceId} onSaved={() => setReviewConfigurationRevision(value => value + 1)} />;
           if (page === "model") return <ModelSettings settings={aiSettings} loadError={aiSettingsError}
             saving={savingAiSettings} onSave={saveAiSettings} />;
           if (page === "mcp") return <McpSettings status={mcpStatus} loadError={mcpLoadError} onStatus={setMcpStatus} />;
           if (page === "sync") return <SyncSettings onSync={runSync} onRebuild={rebuildSync} automaticError={automaticSyncError}
-            waitingReason={syncWaitingReason} applicationBusy={globalLock} onBusyChange={busy => {
+            waitingReason={syncWaitingReason} applicationBusy={globalLock} suspended={storageMigrating} onBusyChange={busy => {
               syncSettingsBusy.current = busy; wakeAutomaticSync.current?.();
             }}
             onResolve={async (entityType, entityId, choice, remoteRevision, localGeneration) => {

@@ -25,6 +25,16 @@ pub struct Backups {
 }
 
 impl Backups {
+    pub(crate) fn pause_for_storage(&self) -> Result<impl Drop + '_> {
+        let guard = self.prepared.try_lock().map_err(|_| {
+            AppError::new("STORAGE_BUSY", "正在处理备份或恢复，请完成后重试")
+        })?;
+        if guard.is_some() {
+            return Err(AppError::new("STORAGE_BUSY", "请先取消待恢复操作，再迁移存储目录"));
+        }
+        Ok(guard)
+    }
+
     pub fn open(root: &Path) -> Result<(Workspace, Self)> {
         let files = Files::new(root)?;
         let (db, notice) = files.open()?;

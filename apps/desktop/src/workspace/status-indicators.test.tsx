@@ -31,3 +31,14 @@ it("keeps settings status text and spinner while compact status is icon only", (
   expect(host.querySelector("[role=status]")?.getAttribute("aria-label")).toBe("正在下载");
   expect(host.querySelector(".status-dot")?.getAttribute("data-state")).toBe("busy");
 });
+
+it("shows waiting during storage migration instead of reporting intentional database shutdown as sync failure", () => {
+  const props = { binding, activity: { ...activity, phase: "syncing" as const, error: { code: "EXIT_PENDING", message: "数据库已关闭，应用正在重启" } },
+    reconnect: true, error: "数据库已关闭，应用正在重启", suspended: true };
+  expect(getSyncStatus(props)).toMatchObject({ label: "等待同步", detail: "等待同步", tone: "muted", dot: "waiting", busy: false });
+  const full = renderToStaticMarkup(<SyncStatus {...props} />);
+  expect(full).not.toContain("数据库已关闭");
+  expect(full).not.toContain("rt-Spinner");
+  expect(renderToStaticMarkup(<SyncStatus {...props} compact />)).toContain('aria-label="等待同步"');
+  expect(getSyncStatus({ ...props, suspended: false })).toMatchObject({ label: "需要重新连接", tone: "error" });
+});

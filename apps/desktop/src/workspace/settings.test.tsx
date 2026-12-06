@@ -66,6 +66,47 @@ it("saves a changed sync address, retains drafts during status refresh and keeps
 });
 
 let enterSection: (section: HTMLElement) => void;
+it("suspends sync reads during migration, ignores late shutdown failures and resumes genuine error reporting afterward", async () => {
+  const binding = { url: "https://sync.example.test/", deviceId: "local", instanceId: "instance", epoch: "epoch", paused: false };
+  const status = vi.spyOn(desktop, "syncStatus").mockResolvedValue(binding);
+  vi.mocked(desktop.syncActivity).mockResolvedValue({ phase: "idle", error: null, lastExchangeAt: 1, hasLocalContent: true, initialized: true, pending: false, incoming: false, issues: 0 });
+  vi.spyOn(desktop, "syncDevices").mockResolvedValue({ currentDeviceId: "local", devices: [] });
+  let changed!: () => void;
+  vi.mocked(desktop.onSyncStatusChanged).mockImplementation(async callback => { changed = callback; return () => {}; });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const render = (suspended: boolean) => flushSync(() => root.render(<Theme><SyncSettings suspended={suspended}
+    onSync={vi.fn()} onResolve={vi.fn()} onRebuild={vi.fn()} /></Theme>));
+  try {
+    render(false);
+    await vi.waitFor(() => expect(container.querySelector(".sync-state")?.textContent).toBe("已同步"));
+    let reject!: (reason: unknown) => void;
+    status.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+    changed();
+    render(true);
+    const readsAtSuspension = status.mock.calls.length;
+    await act(async () => {
+      reject({ code: "EXIT_PENDING", message: "数据库已关闭，应用正在重启" });
+      changed();
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(status).toHaveBeenCalledTimes(readsAtSuspension);
+    expect(container.querySelector(".sync-state")?.textContent).toBe("等待同步");
+    expect(container.querySelector(".sync-state")?.getAttribute("title")).toBe("等待同步");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect([...container.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "立即同步").every(button => button.disabled)).toBe(true);
+
+    render(false);
+    await vi.waitFor(() => expect(container.querySelector(".sync-state")?.textContent).toBe("已同步"));
+    expect(status.mock.calls.length).toBeGreaterThan(readsAtSuspension);
+    status.mockRejectedValueOnce(new Error("同步服务不可用，请稍后重试"));
+    changed();
+    await vi.waitFor(() => expect(container.querySelector(".sync-state")?.textContent).toBe("同步失败"));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("同步服务不可用，请稍后重试");
+  } finally { flushSync(() => root.unmount()); container.remove(); }
+});
+
 it("shows seven-day trash retention and persists changes including disabling automatic cleanup", async () => {
   const preference = vi.spyOn(desktop, "trashRetention").mockImplementation(async days => days ?? 7);
   const container = document.body.appendChild(document.createElement("div"));
@@ -730,7 +771,7 @@ it("filters settings by field names and retains entered values while switching c
 
 it("opens at the requested section, tracks the scroll position and loads storage sections when reached", async () => {
   const offsets: Record<string, number> = {
-    appearance: 0, shortcuts: 460, migration: 600, model: 720, mcp: 980, sync: 1180, images: 1250, backups: 1620,
+    appearance: 0, shortcuts: 460, migration: 600, model: 720, mcp: 980, storage: 1140, sync: 1180, images: 1250, backups: 1620,
   };
   vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
     return offsets[this.id.replace("settings-section-", "")] ?? 0;

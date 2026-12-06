@@ -47,13 +47,14 @@ const pauseLabels: Record<string, string> = {
   legacy_review: "原同步连接已暂停，需要核对云端内容。",
 };
 
-export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, waitingReason, applicationBusy = false, onBusyChange }: {
+export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, waitingReason, applicationBusy = false, suspended = false, onBusyChange }: {
   onSync(): Promise<string | undefined>;
   onResolve(type: SyncConflict["entityType"], id: string, choice: SyncResolution, remoteRevision: number, localGeneration: number): Promise<void>;
   onRebuild(): Promise<string>;
   automaticError?: string;
   waitingReason?: string;
   applicationBusy?: boolean;
+  suspended?: boolean;
   onBusyChange?(busy: boolean): void;
 }) {
   const [binding, setBinding] = useState<SyncBinding | null>();
@@ -66,7 +67,7 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
   const [recoveryCode, setRecoveryCode] = useState("");
   const [busy, setBusy] = useState<"address" | "connect" | "reauthorize" | "secret" | "info" | "access" | "recovery" | "recover" | "revoke" | "sync" | "resolve" | "rebuild" | "reveal">();
   const { start, finish, label: buttonLabel, props: buttonProps } = useSettingsButtonFeedback();
-  const blocked = Boolean(busy) || applicationBusy;
+  const blocked = Boolean(busy) || applicationBusy || suspended;
   const [error, setError] = useState("");
   const [addressError, setAddressError] = useState("");
   const [confirm, setConfirm] = useState<SyncDevice>();
@@ -77,10 +78,12 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
   const showMergeNotice = showConnectionForm && activity?.hasLocalContent && !activity.initialized;
 
   useEffect(() => {
+    if (suspended) return;
     let live = true;
     let request = 0;
     let deviceExchangeAt: number | null | undefined;
     async function refresh(loadDevices = false) {
+      if (!live) return;
       const current = ++request;
       try {
         const [saved, state, issues] = await Promise.all([desktop.syncStatus(), desktop.syncActivity(), desktop.syncConflicts()]);
@@ -112,16 +115,16 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
       window.removeEventListener("focus", refreshDevices);
       document.removeEventListener("visibilitychange", refreshDevices);
     };
-  }, []);
+  }, [suspended]);
 
   useEffect(() => {
-    if (!showConnectionForm && !binding?.paused) return;
+    if (suspended || (!showConnectionForm && !binding?.paused)) return;
     let current = true;
     void desktop.syncDefaultDeviceName().then(defaultName => {
       if (current && defaultName) setName(edited => edited ?? defaultName);
     }, failure => { if (current) setError(errorMessage(failure)); });
     return () => { current = false; };
-  }, [showConnectionForm, binding?.paused]);
+  }, [showConnectionForm, binding?.paused, suspended]);
 
   async function perform(kind: NonNullable<typeof busy>, operation: () => Promise<void>, key: string = kind) {
     if (blocked) return;
@@ -171,7 +174,7 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
   }
 
   const active = devices?.devices.filter(device => !device.revokedAt) ?? [];
-  const failure = error || activity?.error?.message || automaticError;
+  const failure = suspended ? undefined : error || activity?.error?.message || automaticError;
   const feedback = <div className="sync-action-feedback">
     {<div className="action-error-slot">{failure ? <p role="alert" className="sync-feedback" data-error="true" title={failure}>{failure}</p> : null}</div>}
   </div>;
@@ -180,7 +183,7 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
   const boundUrl = addressDraft && addressDraft.saved === binding?.url ? addressDraft.value : binding?.url ?? "";
   return <div className="settings-card sync-settings">
     <SettingRow label="连接状态" hint={binding?.pauseReason ? pauseLabels[binding.pauseReason] : undefined}>
-      {() => <SyncStatus binding={binding} activity={activity} reconnect={needsReconnect} error={error || automaticError} waitingReason={waitingReason} />}
+      {() => <SyncStatus binding={binding} activity={activity} reconnect={needsReconnect} error={error || automaticError} waitingReason={waitingReason} suspended={suspended} />}
     </SettingRow>
     {lastExchangeAt != null && <SettingRow label="最近检查">
       {() => <span className="muted-text">{new Date(lastExchangeAt).toLocaleString()}</span>}

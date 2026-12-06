@@ -8,9 +8,11 @@ type SyncStatusProps = {
   reconnect?: boolean;
   error?: string;
   waitingReason?: string;
+  suspended?: boolean;
 };
 
-export function getSyncStatus({ binding, activity, reconnect = false, error, waitingReason }: SyncStatusProps) {
+export function getSyncStatus({ binding, activity, reconnect = false, error, waitingReason, suspended = false }: SyncStatusProps) {
+  if (suspended) return { label: "等待同步", detail: "等待同步", tone: "muted" as const, Icon: Clock3, busy: false, dot: "waiting" as const };
   let label: string;
   let tone: "muted" | "busy" | "success" | "warning" | "error" = "muted";
   let Icon = Cloud;

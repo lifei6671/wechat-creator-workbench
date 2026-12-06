@@ -14,6 +14,7 @@ mod github_import;
 mod graphics;
 mod image_canvas;
 mod link_import;
+mod local_storage;
 mod mcp;
 mod review;
 mod secrets;
@@ -48,6 +49,7 @@ use file_import::import_document;
 use graphics::gpu_acceleration;
 use image_canvas::{image_canvas_import,image_canvas_info,image_canvas_read,image_project_open,image_project_save,image_render_prepare,image_render_commit};
 use link_import::{import_clipping, import_link};
+use local_storage::{LocalStorage, storage_choose_directory, storage_commit_migration, storage_status};
 use mcp::{McpServer, mcp_copy_config, mcp_reset_token, mcp_save, mcp_status};
 use review::{
     ReviewService, review_cache_delete, review_cache_list, review_check, review_clear_cache, review_test_connection, review_usage,
@@ -160,8 +162,19 @@ fn main() {
                 .build(),
         )
         .setup(|app| {
-            let dir = app.path().app_local_data_dir()?.join("workspace");
-            std::fs::create_dir_all(&dir)?;
+            let storage = match LocalStorage::open(&app.path().app_local_data_dir()?) {
+                Ok(storage) => storage,
+                Err(error) => {
+                    use tauri_plugin_dialog::DialogExt;
+                    app.dialog().message(error.to_string())
+                        .title("无法打开本地数据")
+                        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                        .blocking_show();
+                    return Err(error.into());
+                }
+            };
+            let dir = storage.root().to_owned();
+            app.manage(storage);
             let (db, backups) = Backups::open(&dir)?;
             db.prune_completed_editor_recovery()?;
             app.manage(backups);
@@ -206,6 +219,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            storage_status,
+            storage_choose_directory,
+            storage_commit_migration,
             review_settings,
             review_save_settings,
             review_check,

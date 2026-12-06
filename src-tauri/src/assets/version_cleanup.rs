@@ -161,6 +161,8 @@ impl super::Assets {
             loop {
                 timer.tick().await;
                 let app = app.clone();
+                let assets = app.state::<super::Assets>();
+                let _versions = assets.version_gate.lock().await;
                 let worker_app = app.clone();
                 let result = tauri::async_runtime::spawn_blocking(move || {
                     let app = worker_app;

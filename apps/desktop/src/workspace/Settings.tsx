@@ -25,6 +25,7 @@ const groups = [
     { id: "mcp", label: "MCP 服务", icon: Plug, keywords: "运行状态 端口 令牌权限 访问令牌 读写 本机地址 Agent 客户端 复制配置 Codex Claude" },
   ] },
   { label: "存储", items: [
+    { id: "storage", label: "本地存储", icon: FolderInput, keywords: "存储目录 数据目录 数据库 素材 本地 文件夹 路径 磁盘 迁移 重启" },
     { id: "sync", label: "同步", icon: RefreshCw, keywords: "多设备 自托管 服务地址 Cloudflare Docker VPS 设备名称 连接方式 认领密钥 接入密钥 恢复密钥 重装 合并 SETUP_SECRET" },
     { id: "images", label: "S3 图床", icon: Cloud, keywords: "素材 图片 公开访问地址 S3 端点 区域 桶名 对象前缀 访问密钥 ID 秘密访问密钥 R2" },
     { id: "backups", label: "数据库备份", icon: DatabaseBackup, keywords: "SQLite S3 R2 还原 恢复 备份桶 工作区 S3 端点 区域 桶名 对象前缀 访问密钥 ID 秘密访问密钥" },
@@ -37,17 +38,18 @@ const groups = [
 export type SettingsPage = typeof groups[number]["items"][number]["id"];
 const allPages = groups.flatMap(group => [...group.items]).filter(item => item.id !== "about");
 const trashRetentionOptions = [1, 7, 14, 30, 90, 0];
-const deferredPages: readonly SettingsPage[] = ["images", "backups", "sync", "review"];
+const deferredPages: readonly SettingsPage[] = ["images", "backups", "sync", "review", "storage"];
 
 function settingsSection(viewport: HTMLElement, page: SettingsPage) {
   return viewport.querySelector<HTMLElement>(`#settings-section-${page}`)!;
 }
 
-export function SettingsDialog({ initialPage, renderPage, status, toast, onClose, onPageChange }: {
+export function SettingsDialog({ initialPage, renderPage, status, toast, locked = false, onClose, onPageChange }: {
   initialPage: SettingsPage;
   renderPage(page: SettingsPage): ReactNode;
   status?: string;
   toast?: ReactNode;
+  locked?: boolean;
   onClose(): void;
   onPageChange?(page: SettingsPage): void;
 }) {
@@ -106,6 +108,7 @@ export function SettingsDialog({ initialPage, renderPage, status, toast, onClose
   }, [initialPage]);
 
   function select(next: SettingsPage) {
+    if (locked) return;
     if (next === "about") {
       if (!about) previousSettings.current = { page, top: scrollArea.current!.scrollTop };
       setAboutLoaded(true);
@@ -130,12 +133,13 @@ export function SettingsDialog({ initialPage, renderPage, status, toast, onClose
     setPage(current);
   }
 
-  return <Dialog.Root open={dialogOpen} onOpenChange={setDialogOpen}>
+  return <Dialog.Root open={dialogOpen} onOpenChange={open => { if (!locked) setDialogOpen(open); }}>
     <Dialog.Content className="settings-dialog" maxWidth="912px" aria-describedby={undefined}
       inert={!dialogOpen} onCloseAutoFocus={() => { if (!dialogOpen) onClose(); }}
       onPointerDownOutside={event => event.preventDefault()}
       onEscapeKeyDown={event => {
-        if (event.target instanceof HTMLElement && event.target.closest('.shortcut-binding[data-recording="true"]')) event.preventDefault();
+        if (locked) event.preventDefault();
+        else if (event.target instanceof HTMLElement && event.target.closest('.shortcut-binding[data-recording="true"]')) event.preventDefault();
         else if (query) { event.preventDefault(); setQuery(""); search.current?.focus(); }
       }}
       onOpenAutoFocus={event => {
@@ -146,12 +150,12 @@ export function SettingsDialog({ initialPage, renderPage, status, toast, onClose
       <header className="settings-window-header" data-mac-titlebar={macTitleBar || undefined}>
         <Dialog.Title className="settings-title">设置</Dialog.Title>
         {status && page !== "backups" && !about && <span className="settings-header-status" role="status">{status}</span>}
-        <Dialog.Close><button className="plain-button settings-close" type="button" aria-label="关闭设置"><X size={17} /></button></Dialog.Close>
+        <Dialog.Close><button className="plain-button settings-close" type="button" disabled={locked} aria-label="关闭设置"><X size={17} /></button></Dialog.Close>
       </header>
       <div className="settings-window-body">
         <div className="settings-sidebar">
           <div className="settings-search">
-            <TextField.Root ref={search} value={query} onChange={event => setQuery(event.target.value)}
+            <TextField.Root ref={search} value={query} disabled={locked} onChange={event => setQuery(event.target.value)}
               aria-label="搜索设置" placeholder="搜索设置" onKeyDown={event => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229 && terms.length && first) {
                   event.preventDefault(); select(first.id);
@@ -167,13 +171,13 @@ export function SettingsDialog({ initialPage, renderPage, status, toast, onClose
               {group.label !== "应用" && <div className="settings-nav-label">{group.label}</div>}
               {group.items.map(({ id, label, icon: Icon }) => <button type="button" key={id} aria-current={id === page ? "location" : undefined}
                 aria-controls={`settings-section-${id}`}
-                className="plain-button settings-nav-item" onClick={() => select(id)}><Icon size={17} strokeWidth={1.75} /><span>{label}</span></button>)}
+                className="plain-button settings-nav-item" disabled={locked} onClick={() => select(id)}><Icon size={17} strokeWidth={1.75} /><span>{label}</span></button>)}
             </div>)}
             {!first && <p className="settings-no-results" role="status">没有匹配的设置</p>}
           </nav>
         </div>
         <div className="settings-pages" hidden={about} ref={attachScrollArea} onScroll={event => trackScroll(event.currentTarget)}>
-          {allPages.map(({ id, label }) => <section className="settings-page" key={id} id={`settings-section-${id}`} aria-labelledby={`settings-${id}`}>
+          {allPages.map(({ id, label }) => <section className="settings-page" inert={locked && id !== "storage"} key={id} id={`settings-section-${id}`} aria-labelledby={`settings-${id}`}>
             <h2 id={`settings-${id}`} className="settings-page-title" tabIndex={-1}>{label}</h2>
             {!deferredPages.includes(id) || loaded.includes(id) ? renderPage(id)
               : <div className="settings-card"><p className="settings-feedback muted-text">正在读取设置…</p></div>}
