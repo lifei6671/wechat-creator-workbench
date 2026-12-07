@@ -1728,6 +1728,32 @@ async fn repeated_import_keeps_one_file_and_exports_one_copy() {
     assert!(markdown.contains("![二](assets/"));
     assert!(markdown.contains("\n> <img\n> src='assets/"));
     assert!(!markdown.contains("src='asset://"));
+    let imported = crate::content::markdown::parse(&markdown, "article").unwrap().create(&db, None).unwrap();
+    assert_eq!(serde_json::to_value(imported).unwrap()["title"], "测试");
+}
+
+#[tokio::test]
+async fn markdown_metadata_file_roundtrip_preserves_properties_and_local_images_offline() {
+    let (folder, db, assets) = setup();
+    let image = assets.import(&db, "图片.png", &png()).unwrap();
+    let input = format!("---\ntitle: 元数据标题\nauthor: 作者\ntags: [甲, 乙]\nsummary: '![属性中的字面文本](asset://{image})'\n截止: 2026-12-07\n---\n# 正文标题\n\n![图](asset://{image})\n");
+    let original = crate::content::markdown::parse(&input, "filename").unwrap().create(&db, None).unwrap();
+    let id = serde_json::to_value(&original).unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, markdown) = db.export_markdown(&id).unwrap();
+    let path = folder.path().join("article.md");
+    assets.export_markdown_file(&db, &markdown, &path).await.unwrap();
+    let output = std::fs::read_to_string(&path).unwrap();
+    let mut document = crate::content::markdown::parse(&output, "renamed").unwrap();
+    assert!(document.body().contains("assets/"));
+    let (body, unavailable) = assets.import_markdown_images(&db, document.body(), folder.path()).await.unwrap();
+    assert_eq!(unavailable, 0);
+    document.set_body(body);
+    let imported = document.create(&db, None).unwrap();
+    let before = serde_json::to_value(original).unwrap();
+    let after = serde_json::to_value(imported).unwrap();
+    for field in ["title", "author", "tags", "summary", "customProperties", "contentMd"] {
+        assert_eq!(before[field], after[field], "{field}");
+    }
 }
 
 #[test]

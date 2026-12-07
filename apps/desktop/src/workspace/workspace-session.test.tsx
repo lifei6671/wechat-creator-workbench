@@ -131,6 +131,50 @@ async function chooseTimelineStatus(label: string) {
   await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
 }
 
+it.each([
+  { method: "exportMarkdown" as const, label: "导出 Markdown", text: "Markdown 已导出", path: "C:\\导出目录\\文章.md" },
+  { method: "assetExport" as const, label: "导出 Markdown 和图片", text: "Markdown 和图片已导出", path: "/Users/test/导出目录/文章.zip" },
+])("shows a success toast only after $method finishes and reveals that exact file", async ({ method, label, text, path }) => {
+  saveDocumentTabs(workspaceId, { ids: ["exported"], activeId: "exported" });
+  vi.spyOn(desktop, "entry").mockImplementation(async id => entry(id));
+  let finish!: (path: string | null) => void;
+  const exportFile = vi.spyOn(desktop, method).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const reveal = vi.spyOn(desktop, "revealFile").mockResolvedValue();
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(editorQueues.has("exported")).toBe(true));
+  flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="分享"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+  const option = await vi.waitFor(() => {
+    const option = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === label);
+    expect(option).toBeDefined(); return option!;
+  });
+  flushSync(() => option.click());
+  await vi.waitFor(() => expect(exportFile).toHaveBeenCalledExactlyOnceWith("exported"));
+  expect(container.querySelector(".workspace-toast")).toBeNull();
+  finish(path);
+  await vi.waitFor(() => expect(container.querySelector('.workspace-toast [role="status"]')?.textContent).toBe(text));
+  flushSync(() => container.querySelector<HTMLButtonElement>('.workspace-toast [aria-label="在文件夹中显示"]')!.click());
+  await vi.waitFor(() => expect(reveal).toHaveBeenCalledExactlyOnceWith(path));
+});
+
+it.each(["exportMarkdown", "assetExport"] as const)("does not report success after cancelled or failed %s", async method => {
+  saveDocumentTabs(workspaceId, { ids: ["exported"], activeId: "exported" });
+  vi.spyOn(desktop, "entry").mockImplementation(async id => entry(id));
+  const exportFile = vi.spyOn(desktop, method).mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("磁盘已满"));
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(editorQueues.has("exported")).toBe(true));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="分享"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+    const option = await vi.waitFor(() => {
+      const option = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === (method === "exportMarkdown" ? "导出 Markdown" : "导出 Markdown 和图片"));
+      expect(option).toBeDefined(); return option!;
+    });
+    flushSync(() => option.click());
+    await vi.waitFor(() => expect(exportFile).toHaveBeenCalledTimes(attempt + 1));
+    expect(container.querySelector('.workspace-toast[data-tone="success"]')).toBeNull();
+    await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
+  }
+});
+
 it("filters timeline pins and pages by status before displaying results and resets pagination on changes", async () => {
   let reachEnd!: () => void;
   vi.stubGlobal("IntersectionObserver", class {

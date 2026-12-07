@@ -1,4 +1,5 @@
 pub mod collections;
+pub(crate) mod markdown;
 pub mod publication;
 pub mod recovery;
 mod search;
@@ -715,6 +716,7 @@ impl Workspace {
         })
     }
 
+    #[cfg(test)]
     pub fn export_text(&self, id: &str) -> Result<(String, String)> {
         self.read(|conn| {
             Ok(conn.query_row(
@@ -900,7 +902,7 @@ pub(crate) fn entry_preview(
     }
 }
 
-fn get_entry(conn: &Connection, id: &str) -> Result<Entry> {
+pub(crate) fn get_entry(conn: &Connection, id: &str) -> Result<Entry> {
     let sql = format!("SELECT {HEAD}, {DIRECTORY_PIN} IS NOT NULL AS pinned, e.content_md, e.summary, e.published_at, e.published_url, e.version, e.custom_properties, e.publication_platforms, e.wechat_publication,
            s.source_url, COALESCE(e.author,e.source_details->>'$.author',s.author,'') AS entry_author,
            COALESCE(e.source_details->>'$.author',s.author) AS author,
@@ -1001,9 +1003,19 @@ fn insert_entry(
     fields: Fields,
     source_entry_id: Option<&str>,
 ) -> Result<Entry> {
+    insert_entry_with_source_policy(tx, kind, fields, source_entry_id, false)
+}
+
+fn insert_entry_with_source_policy(
+    tx: &Transaction<'_>,
+    kind: Kind,
+    fields: Fields,
+    source_entry_id: Option<&str>,
+    allow_shared_source: bool,
+) -> Result<Entry> {
     let timestamp = now();
     let entry_id = id();
-    let source_id = validate_fields(tx, &entry_id, kind, &fields, timestamp, false)?;
+    let source_id = validate_fields(tx, &entry_id, kind, &fields, timestamp, allow_shared_source)?;
     tx.execute(
         "INSERT INTO entries (id, kind, title, content_md, status, category_id, source_id, summary,
                               created_at, updated_at, published_at, published_url, cover_asset_id, theme_id, custom_properties, source_details, publication_platforms, wechat_publication, author)

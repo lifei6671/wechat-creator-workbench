@@ -230,7 +230,7 @@ pub async fn asset_export(
     db: State<'_, Workspace>,
     assets: State<'_, Assets>,
     id: String,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let dialog = app
         .dialog()
         .file()
@@ -240,13 +240,13 @@ pub async fn asset_export(
         .await
         .map_err(|error| AppError::new("EXPORT_FAILED", error.to_string()))?;
     let Some(destination) = destination else {
-        return Ok(false);
+        return Ok(None);
     };
     let path = destination
         .into_path()
         .map_err(|e| AppError::new("EXPORT_FAILED", e.to_string()))?;
     assets.export(&db, &id, &path).await?;
-    Ok(true)
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]

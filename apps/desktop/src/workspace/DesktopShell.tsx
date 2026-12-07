@@ -217,6 +217,7 @@ export function DesktopShell() {
   useLayoutEffect(() => { setSearchPage(null); setSearchListError(""); }, [workspaceId]);
   const [refreshCount, setRefreshCount] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const exportNoticeSequence = useRef(0);
   const [imageTarget, setImageTarget] = useState<ActiveImageStorage | null>(null);
   const [imageUpload, setImageUpload] = useState<(UploadProgress & { sessionId: number; src?: string }) | null>(null);
   const [assetsRevision, setAssetsRevision] = useState(0);
@@ -1533,7 +1534,10 @@ export function DesktopShell() {
     if (queue && !await queue.flush()) { select(id); return; }
     return documentButtons.run("export", async () => {
       const path = await desktop.exportMarkdown(id);
-      if (path) setExportedPath(path);
+      if (path) {
+        setExportedPath(path);
+        setNotice({ type: "success", text: "Markdown 已导出", path, id: ++exportNoticeSequence.current });
+      }
       return path || false;
     });
   }
@@ -1980,7 +1984,12 @@ export function DesktopShell() {
     onExportAssets: () => {
       if (selected) run(() => documentButtons.run("exportAssets", async () => {
         if (!await selected.flush()) return false;
-        return desktop.assetExport(selected.entry.id);
+        const path = await desktop.assetExport(selected.entry.id);
+        if (path) {
+          setExportedPath(path);
+          setNotice({ type: "success", text: "Markdown 和图片已导出", path, id: ++exportNoticeSequence.current });
+        }
+        return path || false;
       }));
     },
     onExportWechat: () => publication("html"),
@@ -2437,7 +2446,7 @@ export function DesktopShell() {
     selectionRequest={aiChatSelection?.sessionId === queue?.sessionId ? aiChatSelection?.selection : undefined}
     canWrite={(origin, editor) => !exit.current && !reading && active.current === origin.entry.id
       && queues.current.get(origin.entry.id) === origin && handles.current.get(origin.entry.id) === editor && !locking.current.has(origin.entry.id)} />;
-  const toast = notice && <WorkspaceToast notice={notice} onReveal={path => run(() => desktop.revealFile(path))}
+  const toast = notice && <WorkspaceToast key={notice.id} notice={notice} onReveal={path => desktop.revealFile(path)}
     onDismiss={target => setNotice(current => current === target ? null : current)} />;
   const workspaceNotice = modal?.type !== "settings" && toast;
   const rowActions: RowActions = {

@@ -903,6 +903,9 @@ button.outline-expand { cursor: pointer; }
 .workspace-toast .toast-icon { flex: none; color: inherit; margin-block-start: 3px; }
 .workspace-toast .toast-close { box-sizing: border-box; flex: none; align-self: flex-start; margin: -1px 0 0 auto; min-width: 24px; width: 24px; min-height: 24px; height: 24px; padding: 3px; color: inherit; }
 .workspace-toast .toast-close:hover { background: var(--toast-hover); }
+.workspace-toast[data-reveal] { display: grid; grid-template-columns: 16px minmax(0, 1fr) 24px 24px; row-gap: 0; width: min(360px, calc(100vw - 24px)); }
+.workspace-toast[data-reveal] > [role] { block-size: 22px; overflow: auto; }
+.workspace-toast .toast-reveal-error { color: var(--red-11); font-size: var(--small-font); }
 @keyframes workspace-toast-enter { from { opacity: 0; transform: translateY(-4px); } }
 @keyframes workspace-toast-leave { to { opacity: 0; transform: translateY(-4px); } }
 @media (prefers-reduced-motion: reduce) { .workspace-toast:is([data-tone], [data-leaving]) { animation: none; } }

@@ -1,6 +1,6 @@
 use crate::{
     assets::Assets,
-    content::{EntryPatch, Kind},
+    content::markdown::Document,
     db::{AppError, Result, Workspace},
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -38,17 +38,10 @@ pub async fn import_document(
         .expect("metadata parameter is present");
     let metadata: Metadata =
         serde_json::from_str(&metadata).map_err(|_| AppError::invalid("文档文件信息无效"))?;
-    let (title, body) = document_fields(&metadata.name, bytes)?;
-    let (body, unavailable_images) = assets.import_dropped_markdown_images(&state, &body).await?;
-    let entry = state.create_external(
-        Kind::Article,
-        EntryPatch {
-            title: Some(title),
-            content_md: Some(body),
-            category_id: Some(metadata.category_id),
-            ..Default::default()
-        },
-    )?;
+    let mut document = document_fields(&metadata.name, bytes)?;
+    let (body, unavailable_images) = assets.import_dropped_markdown_images(&state, document.body()).await?;
+    document.set_body(body);
+    let entry = document.create(&state, metadata.category_id)?;
     let _ = app.emit("assets-changed", ());
     Ok(crate::commands::ImportedMarkdown {
         entry,
@@ -56,7 +49,7 @@ pub async fn import_document(
     })
 }
 
-fn document_fields(name: &str, bytes: &[u8]) -> Result<(String, String)> {
+fn document_fields(name: &str, bytes: &[u8]) -> Result<Document> {
     let path = std::path::Path::new(name);
     let extension = path
         .extension()
@@ -80,8 +73,7 @@ fn document_fields(name: &str, bytes: &[u8]) -> Result<(String, String)> {
         .expect("supported document has a filename")
         .to_string_lossy();
     if !plain {
-        let (title, body) = import_title(text).unwrap_or_else(|| (filename.into_owned(), text));
-        return Ok((title, body.to_owned()));
+        return crate::content::markdown::parse(text, &filename);
     }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let lines = normalized
@@ -99,7 +91,7 @@ fn document_fields(name: &str, bytes: &[u8]) -> Result<(String, String)> {
     let mut body = String::new();
     pulldown_cmark_to_cmark::cmark(events, &mut body, Options::empty())
         .map_err(|error| AppError::new("IMPORT_FAILED", error.to_string()))?;
-    Ok((filename.into_owned(), body))
+    Ok(Document::plain(filename.into_owned(), body))
 }
 
 pub(crate) fn import_title(markdown: &str) -> Option<(String, &str)> {
@@ -139,22 +131,28 @@ pub(crate) fn import_title(markdown: &str) -> Option<(String, &str)> {
 mod tests {
     use super::*;
 
+    fn fields(name: &str, bytes: &[u8]) -> (String, String) {
+        let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
+        let entry = document_fields(name, bytes).unwrap().create(&db, None).unwrap();
+        let value = serde_json::to_value(entry).unwrap();
+        (value["title"].as_str().unwrap().into(), value["contentMd"].as_str().unwrap().into())
+    }
+
     #[test]
     fn dropped_markdown_reuses_title_rules_and_keeps_body() {
         assert_eq!(
-            document_fields(
+            fields(
                 "素材.MARKDOWN",
                 "\u{feff}# **标题**\r\n\r\n正文\n".as_bytes()
-            )
-            .unwrap(),
+            ),
             ("标题".into(), "正文\n".into())
         );
         assert_eq!(
-            document_fields("灵感.md", b"## body").unwrap(),
+            fields("灵感.md", b"## body"),
             ("灵感".into(), "## body".into())
         );
         assert_eq!(
-            document_fields("empty.md", b"").unwrap(),
+            fields("empty.md", b""),
             ("empty".into(), "".into())
         );
     }
@@ -162,7 +160,7 @@ mod tests {
     #[test]
     fn txt_keeps_literal_markdown_html_and_line_breaks() {
         let text = "# 原样标题\n**不是加粗**\n[不是链接](https://example.com)\n<img src=x>\n\n- 不是列表\n1. 不是列表\n";
-        let (title, body) = document_fields("灵感.TXT", text.as_bytes()).unwrap();
+        let (title, body) = fields("灵感.TXT", text.as_bytes());
         assert_eq!(title, "灵感");
         let mut actual = String::new();
         for event in Parser::new(&body) {
