@@ -6,16 +6,16 @@ import type { EditorView } from "@milkdown/kit/prose/view";
 
 const classified = new WeakMap<Transaction, number[] | null>();
 
-type ImageSyntax = {
+type InlineSyntax = {
   type: string;
   url?: string;
   alt?: string | null;
   title?: string | null;
-  children?: ImageSyntax[];
+  children?: InlineSyntax[];
   position?: { start: { offset?: number }; end: { offset?: number } };
 };
 
-export function repairImageOpeningBracket(transaction: Transaction, state: EditorState, parse: (source: string) => ImageSyntax) {
+export function repairImageOpeningBracket(transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
   const [step] = transaction.steps;
   if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep) || step.from !== step.to
     || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
@@ -35,6 +35,58 @@ export function repairImageOpeningBracket(transaction: Transaction, state: Edito
   return state.tr.replaceWith(from, from + image.position.end.offset!, state.schema.nodes.image.create({
     src: image.url!, alt: image.alt ?? "", title: image.title ?? "",
   }));
+}
+
+export function completeInlineLink(transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
+  const [step] = transaction.steps;
+  if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep) || step.from !== step.to
+    || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
+    || step.slice.content.firstChild?.text !== ")" || transaction.getMeta("uiEvent")
+    || transaction.getMeta("composition") != null || isHistoryTransaction(transaction)) return null;
+  const point = state.selection.$from;
+  if (!state.selection.empty || !point.parent.isTextblock || point.parent.type.spec.code) return null;
+  let source = "";
+  point.parent.forEach((node, offset) => {
+    if (offset >= point.parentOffset) return;
+    const text = node.isText ? node.text!.slice(0, point.parentOffset - offset)
+      : "\ufffc".repeat(Math.min(node.nodeSize, point.parentOffset - offset));
+    source += node.marks.some(mark => mark.type.spec.code) ? "\ufffc".repeat(text.length) : text;
+  });
+  if (!source.includes("](")) return null;
+  let link: InlineSyntax | undefined;
+  const visit = (node: InlineSyntax) => {
+    if (node.type === "link" && node.position?.end.offset === source.length
+      && source[node.position.start.offset!] === "[") link = node;
+    else if (node.type !== "link") node.children?.forEach(visit);
+  };
+  visit(parse(source));
+  if (!link?.children?.length) return null;
+  const start = link.position!.start.offset!;
+  // An unfinished code span is still being typed; do not consume its contents.
+  let backticks = 0;
+  for (const match of source.slice(0, start).matchAll(/(\\*)(`+)/g)) {
+    if (backticks === match[2].length) backticks = 0;
+    else if (!backticks && match[1].length % 2 === 0) backticks = match[2].length;
+  }
+  if (backticks) return null;
+  const labelEnd = link.children.at(-1)!.position!.end.offset!;
+  if (source.slice(labelEnd, labelEnd + 2) !== "](") return null;
+  let textOnly = true, literalSyntax = true;
+  point.parent.nodesBetween(start, point.parentOffset, (node, offset) => {
+    textOnly &&= node.isText && !node.marks.some(mark => mark.type.name === "link");
+    if (offset < start + 1 || offset + node.nodeSize > labelEnd) {
+      literalSyntax &&= !node.marks.some(mark => mark.type.spec.code);
+    }
+  });
+  if (!textOnly || !literalSyntax) return null;
+  const from = point.start() + start;
+  const size = labelEnd - start - 1;
+  const mark = state.schema.marks.link.create({ href: link.url!, title: link.title ?? null });
+  // Keep the label's existing marks: typing ** may have already made it bold.
+  const tr = state.tr.delete(point.start() + labelEnd, point.pos).delete(from, from + 1)
+    .addMark(from, from + size, mark);
+  return tr.setSelection(TextSelection.create(tr.doc, from + size))
+    .setStoredMarks(state.storedMarks ?? point.marks());
 }
 
 export function insertCodeFence(view: EditorView, from: number, to: number, text: string) {

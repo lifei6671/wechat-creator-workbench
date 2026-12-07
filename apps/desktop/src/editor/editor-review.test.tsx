@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { EditorView } from "@milkdown/kit/prose/view";
 import { TextSelection } from "@milkdown/kit/prose/state";
+import { closeHistory } from "@milkdown/kit/prose/history";
 import { SearchQuery } from "prosemirror-search";
 import highlighter from "highlight.js/lib/common";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -46,6 +47,106 @@ function enter(container: HTMLElement, label: string, value: string) {
 function click(container: HTMLElement, label: string) {
   flushSync(() => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
 }
+
+function type(view: EditorView, text: string) {
+  for (const character of text) {
+    const { from, to } = view.state.selection;
+    const insert = () => view.state.tr.insertText(character, from, to);
+    if (!view.someProp("handleTextInput", handler => handler(view, from, to, character, insert))) view.dispatch(insert());
+  }
+}
+
+it.each([
+  ["[普通标题](https://example.test/article)", "普通标题"],
+  ["[**加粗标题**](https://example.test/article)", "加粗标题"],
+  ["[前文 **加粗** 和 *斜体*](https://example.test/article)", "前文 加粗 和 斜体"],
+  ["[标题 `code`](https://example.test/article)", "标题 code"],
+  ["**[加粗标题](https://example.test/article)**", "加粗标题"],
+])("recognizes a link typed character by character and preserves its marks: %s", async (source, label) => {
+  const m = await mount("");
+  try {
+    type(m.view, source);
+    expect(m.container.querySelector("a")?.getAttribute("href")).toBe("https://example.test/article");
+    expect(m.view.state.doc.textContent).toBe(label);
+    if (source.includes("**")) expect(m.container.querySelector("a strong, strong a")?.textContent).toContain("加粗");
+    const saved = m.handle.captureMarkdown().markdown;
+    expect(saved).not.toContain("\\[");
+    const reopened = await mount(saved);
+    try {
+      expect(reopened.view.state.doc.toJSON()).toEqual(m.view.state.doc.toJSON());
+    } finally { reopened.dispose(); }
+  } finally { m.dispose(); }
+});
+
+it("keeps inline formula positions intact before a newly completed link", async () => {
+  const m = await mount("$x^2$ 前文");
+  try {
+    const formula = m.view.state.doc.firstChild!.firstChild!;
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, m.view.state.doc.firstChild!.content.size + 1)));
+    type(m.view, " [标题](https://example.test/article)");
+    expect(m.view.state.doc.firstChild!.firstChild).toBe(formula);
+    expect(m.container.querySelector("a")?.textContent).toBe("标题");
+    expect(m.handle.captureMarkdown().markdown).toBe("$x^2$ 前文 [标题](https://example.test/article)");
+  } finally { m.dispose(); }
+});
+
+it("preserves existing bold, italic and code marks when completing a link around formatted text", async () => {
+  const m = await mount("**加粗** 和 *斜体* `code`");
+  try {
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, 1)));
+    type(m.view, "[");
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, m.view.state.doc.firstChild!.content.size + 1)));
+    type(m.view, "](https://example.test/article)");
+    expect(m.view.state.doc.textContent).toBe("加粗 和 斜体 code");
+    for (const tag of ["strong", "em", "code"]) {
+      expect(m.container.querySelector(`a ${tag}, ${tag} a`)).not.toBeNull();
+    }
+    expect(m.handle.captureMarkdown().markdown).not.toContain("\\[");
+  } finally { m.dispose(); }
+});
+
+it("completes a titled link with balanced URL parentheses and keeps the following text outside the link", async () => {
+  const m = await mount("前文 后文");
+  try {
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, 4)));
+    type(m.view, '[标题](https://example.test/a_(b)?x=1&y=2 "提示")');
+    expect(m.container.querySelector("a")?.getAttribute("href")).toBe("https://example.test/a_(b)?x=1&y=2");
+    expect(m.container.querySelector("a")?.getAttribute("title")).toBe("提示");
+    type(m.view, "新增");
+    expect(m.container.querySelector("a")?.textContent).toBe("标题");
+    expect(m.view.state.doc.textContent).toBe("前文 标题新增后文");
+  } finally { m.dispose(); }
+});
+
+it("undoes and redoes completion together with its closing parenthesis", async () => {
+  const m = await mount("");
+  try {
+    type(m.view, "[**标题**](https://example.test/article");
+    const incomplete = m.view.state.doc;
+    m.view.dispatch(closeHistory(m.view.state.tr));
+    type(m.view, ")");
+    const complete = m.view.state.doc;
+    expect(m.container.querySelector("a strong, strong a")?.textContent).toBe("标题");
+    m.handle.command("undo");
+    expect(m.view.state.doc.eq(incomplete)).toBe(true);
+    m.handle.command("redo");
+    expect(m.view.state.doc.eq(complete)).toBe(true);
+  } finally { m.dispose(); }
+});
+
+it.each([
+  String.raw`\[文字](https://example.test/article)`,
+  "[未完成](https://example.test/article",
+  "https://example.test/a_(b)",
+  "name@example.test",
+  "`[代码](https://example.test/article)`",
+])("leaves literal, incomplete or code content unlinked while typing: %s", async source => {
+  const m = await mount("");
+  try {
+    type(m.view, source);
+    expect(m.container.querySelector("a")).toBeNull();
+  } finally { m.dispose(); }
+});
 
 it("recognizes an existing incomplete image when its opening bracket is typed", async () => {
   const url = "https://static.disign.me/wechat/8866f92c-a2ef-401d-b010-020c1028f3aa/20261205-672d2d8b248576cec59ec235dd0b703d55a0d8cd3508bbe8621a6c1e61548db7.webp";
