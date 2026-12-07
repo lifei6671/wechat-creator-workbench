@@ -76,13 +76,17 @@ export function rotateLayer(layer: ImageLayer, rotation: number): ImageLayer {
     y: centerY - layer.width / 2 * Math.sin(newAngle) - layer.height / 2 * Math.cos(newAngle) };
 }
 
+function fitsArtboard(scene: ImageScene, layer: ImageLayer): boolean {
+  const bounds = layerBounds(layer), padding = scene.layout.padding;
+  return scene.layers.length === 1 && Math.abs(bounds.x - padding) < 0.01 && Math.abs(bounds.y - padding) < 0.01
+    && scene.artboard.width === Math.ceil(bounds.width + padding * 2 - 1e-8)
+    && scene.artboard.height === Math.ceil(bounds.height + padding * 2 - 1e-8);
+}
+
 export function rotateSceneImage(scene: ImageScene, id: string, rotation: number): ImageScene {
   const original = scene.layers.find(layer => layer.id === id)!;
-  const bounds = layerBounds(original), padding = scene.layout.padding;
-  const fit = scene.layers.length === 1 && Math.abs(bounds.x - padding) < 0.01 && Math.abs(bounds.y - padding) < 0.01
-    && Math.abs(scene.artboard.width - bounds.width - padding * 2) < 0.01 && Math.abs(scene.artboard.height - bounds.height - padding * 2) < 0.01;
   const next = { ...scene, layers: scene.layers.map(layer => layer.id === id ? rotateLayer(layer, rotation) : layer) };
-  return fit ? withPadding(next, padding) : next;
+  return fitsArtboard(scene, original) ? withPadding(next, scene.layout.padding) : next;
 }
 
 export function selectionBounds(layers: ImageLayer[]) {
@@ -168,4 +172,10 @@ export function cropLayer(layer: ImageLayer, crop: ImageLayer["crop"]): ImageLay
   const radians = layer.rotation * Math.PI / 180;
   return { ...layer, crop, x: layer.x + localX * Math.cos(radians) - localY * Math.sin(radians),
     y: layer.y + localX * Math.sin(radians) + localY * Math.cos(radians), width: crop.width * sx, height: crop.height * sy };
+}
+
+export function cropSceneImage(scene: ImageScene, id: string, crop: ImageLayer["crop"]): ImageScene {
+  const original = scene.layers.find(layer => layer.id === id)!;
+  const next = { ...scene, layers: scene.layers.map(layer => layer.id === id ? cropLayer(layer, crop) : layer) };
+  return fitsArtboard(scene, original) ? withPadding(next, scene.layout.padding) : next;
 }

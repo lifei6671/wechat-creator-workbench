@@ -340,10 +340,49 @@ test("crops original pixels and undoes the result without flattening the image",
   await page.getByRole("spinbutton", { name: "裁剪高度" }).fill("300");
   await page.getByRole("button", { name: "完成裁剪" }).click();
   await expect.poll(async () => (await snapshot(page)).scene.layers[0].crop).toEqual({ x: 100, y: 80, width: 400, height: 300 });
+  await page.getByRole("button", { name: "PNG", exact: true }).click();
+  await page.getByRole("button", { name: "另存为图片", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).saved).toBe(1);
+  const output = (await snapshot(page)).output!;
+  expect(output).toMatchObject({ width: 400, height: 300, mime: "png" });
+  expect(output.cornerPixel![3]).toBe(255);
+  expect(output.bottomPixel![3]).toBe(255);
   await page.getByRole("button", { name: "撤销", exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).scene.layers[0].crop).toEqual({ x: 0, y: 0, width: 1000, height: 650 });
+  expect((await snapshot(page)).scene.artboard).toMatchObject({ width: 1000, height: 650 });
   await page.getByRole("button", { name: "重做", exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).scene.layers[0].width).toBe(400);
+  expect((await snapshot(page)).scene.artboard).toMatchObject({ width: 400, height: 300 });
+});
+
+test("keeps the valid crop and reports an oversized restore without an uncaught error", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await open(page);
+  await page.getByRole("button", { name: "裁剪", exact: true }).click();
+  await expect(page.getByRole("button", { name: "完成裁剪" })).toBeEnabled();
+  await page.getByRole("spinbutton", { name: "裁剪宽度" }).fill("100");
+  await page.getByRole("spinbutton", { name: "裁剪高度" }).fill("65");
+  await page.getByRole("button", { name: "完成裁剪" }).click();
+  await page.getByRole("spinbutton", { name: "图片宽度", exact: true }).fill("1000");
+  await page.getByRole("slider", { name: "四周留白", exact: true }).fill("1");
+  await page.getByRole("slider", { name: "四周留白", exact: true }).fill("0");
+  await expect.poll(async () => (await snapshot(page)).scene).toMatchObject({
+    artboard: { width: 1000, height: 650 }, layers: [{ width: 1000, height: 650, crop: { width: 100, height: 65 } }],
+  });
+  const before = (await snapshot(page)).scene;
+  await page.getByRole("button", { name: "裁剪", exact: true }).click();
+  await expect(page.getByRole("button", { name: "恢复原图" })).toBeEnabled();
+  await page.getByRole("button", { name: "恢复原图" }).click();
+  await page.getByRole("button", { name: "完成裁剪" }).click();
+  await expect(page.getByRole("heading", { name: "裁剪图片", exact: true })).toBeHidden();
+  await expect(page.locator(".ic-error")).toContainText("4000 万像素");
+  expect((await snapshot(page)).scene).toEqual(before);
+  expect(errors).toEqual([]);
+  await page.getByRole("button", { name: "PNG", exact: true }).click();
+  await page.getByRole("button", { name: "复制成品", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).completed).toBe(1);
+  expect((await snapshot(page)).output).toMatchObject({ width: 1000, height: 650 });
 });
 
 test("adds images and switches selection-driven layouts while keeping all layers editable", async ({ page }) => {

@@ -9,7 +9,7 @@ import { errorMessage } from "../desktop";
 import { AssetDialog } from "./AssetDialog";
 import { CropDialog } from "./CropDialog";
 import { CanvasWorkspace, type Viewport, type WorkspaceHandle } from "./CanvasWorkspace";
-import { appendImages, cropLayer, layoutScene, MAX_LAYERS, moveLayers, reorderLayers, rotateSceneImage, selectionBounds, validateOutput, withPadding } from "./scene";
+import { appendImages, cropSceneImage, layoutScene, MAX_LAYERS, moveLayers, reorderLayers, rotateSceneImage, selectionBounds, validateOutput, withPadding } from "./scene";
 import { renderScene } from "./renderer";
 import { ProjectSaveQueue, type ImageCanvasHandle, type ImageCanvasService } from "./service";
 import "./image-canvas.css";
@@ -396,7 +396,11 @@ export default function ImageCanvasEditor({ project, service, onApply, onClose, 
         for (const asset of assets) details.push(await service.infoAsset(asset.id));
         addAssets(details); await flushDraft();
       }); }} />}
-      {cropOpen && single && <CropDialog layer={single} service={service} onClose={() => setCropOpen(false)} onApply={crop => { patchLayers(layer => cropLayer(layer, crop)); setCropOpen(false); }} />}
+      {cropOpen && single && <CropDialog layer={single} service={service} onClose={() => setCropOpen(false)} onApply={crop => {
+        try { change(cropSceneImage(sceneRef.current, single.id, crop)); }
+        catch (failure) { setInputError(errorMessage(failure)); }
+        setCropOpen(false);
+      }} />}
     </Dialog.Content>
   </Dialog.Root>;
 }
