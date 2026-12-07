@@ -9,7 +9,13 @@ use aws_sdk_s3::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    error::Error,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 use url::Url;
 
 const SERVICE: &str = "io.github.lifei6671.wechat-creator-workbench.s3";
@@ -372,7 +378,7 @@ fn db_register_public_urls(conn: &Connection, profile: &str, target: &Target) ->
 }
 
 pub struct S3Storage {
-    pub(crate) client: Client,
+    pub(crate) client: Arc<Client>,
     pub(crate) bucket: String,
 }
 
@@ -394,6 +400,30 @@ impl S3Storage {
         secret: Secret,
         timeout: Duration,
     ) -> Self {
+        // Clone the SDK client to share its HTTP pool. Credentials participate in the
+        // identity so replacing a key never reuses a client with old credentials.
+        type CachedClient = ([u8; 32], Arc<Client>);
+        static CLIENTS: OnceLock<Mutex<VecDeque<CachedClient>>> = OnceLock::new();
+        let mut identity = Sha256::new();
+        for value in [endpoint, region, &secret.access_key, &secret.secret_key] {
+            identity.update(value.len().to_le_bytes());
+            identity.update(value.as_bytes());
+        }
+        identity.update(timeout.as_nanos().to_le_bytes());
+        let identity: [u8; 32] = identity.finalize().into();
+        let mut clients = CLIENTS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("S3 client cache poisoned");
+        if let Some(index) = clients.iter().position(|(key, _)| *key == identity) {
+            let cached = clients.remove(index).expect("cached client exists");
+            let client = Arc::clone(&cached.1);
+            clients.push_back(cached);
+            return Self {
+                client,
+                bucket: bucket.to_owned(),
+            };
+        }
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .endpoint_url(endpoint)
@@ -420,8 +450,13 @@ impl S3Storage {
                     .build(),
             )
             .build();
+        let client = Arc::new(Client::from_conf(config));
+        if clients.len() == 4 {
+            clients.pop_front();
+        }
+        clients.push_back((identity, Arc::clone(&client)));
         Self {
-            client: Client::from_conf(config),
+            client,
             bucket: bucket.to_owned(),
         }
     }
@@ -433,9 +468,11 @@ impl S3Storage {
             .key(key)
             .content_type(mime)
             .body(ByteStream::from(bytes))
+            .customize()
+            .config_override(safe_retry_config())
             .send()
             .await
-            .map_err(|e| sdk_error("上传", &e))?;
+            .map_err(|error| sdk_error("上传", &error))?;
         Ok(())
     }
 
@@ -446,16 +483,16 @@ impl S3Storage {
                 .get_object()
                 .bucket(&self.bucket)
                 .key(key)
+                .customize()
+                .config_override(safe_retry_config())
                 .send()
                 .await
                 .map_err(|e| sdk_error("下载", &e))?;
             let mut body = response.body;
             let mut bytes = Vec::new();
-            while let Some(chunk) = body
-                .try_next()
-                .await
-                .map_err(|e| AppError::new("S3_NETWORK", format!("下载对象失败：{e}")))?
-            {
+            while let Some(chunk) = body.try_next().await.map_err(|e| {
+                AppError::new("S3_NETWORK", format!("下载对象失败：{}", error_context(&e)))
+            })? {
                 if bytes.len() + chunk.len() > super::MAX_BYTES {
                     return Err(AppError::new("IMAGE_SIZE", "远程图片超过 20 MB"));
                 }
@@ -486,14 +523,54 @@ impl S3Storage {
     }
 }
 
-pub(crate) fn sdk_error<E: ProvideErrorMetadata, R>(
+// Opt in per safe operation; copy/delete and backup writes retain one attempt.
+pub(crate) fn safe_retry_config() -> aws_sdk_s3::config::Builder {
+    aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::standard().with_max_attempts(3))
+}
+
+fn error_context(error: &(dyn Error + 'static)) -> String {
+    static URLS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let urls = URLS
+        .get_or_init(|| regex_lite::Regex::new(r#"https?://[^\s<>\"']+"#).expect("URL pattern"));
+    let mut chain = Vec::new();
+    let mut cause = Some(error);
+    for _ in 0..8 {
+        let Some(error) = cause else { break };
+        let message = urls
+            .replace_all(&error.to_string(), "[endpoint]")
+            .into_owned();
+        chain.push(message.replace(['\r', '\n'], " "));
+        cause = error.source();
+    }
+    chain.join(" -> ").chars().take(2048).collect()
+}
+
+pub(crate) fn sdk_error<E: ProvideErrorMetadata + Error + 'static>(
     operation: &str,
-    error: &SdkError<E, R>,
+    error: &SdkError<E>,
 ) -> AppError {
-    match error {
-        SdkError::TimeoutError(_) => AppError::new("S3_TIMEOUT", format!("{operation}对象超时")),
+    let detail = match error {
+        SdkError::ServiceError(_) => String::new(), // Never record an untrusted service body.
+        _ => format!("；原因：{}", error_context(error)),
+    };
+    let response = error
+        .raw_response()
+        .map(|response| {
+            format!(
+                "；HTTP {}；request-id={}",
+                response.status().as_u16(),
+                response
+                    .headers()
+                    .get("x-amz-request-id")
+                    .or_else(|| response.headers().get("cf-ray"))
+                    .unwrap_or("unavailable")
+            )
+        })
+        .unwrap_or_default();
+    let (kind, message) = match error {
+        SdkError::TimeoutError(_) => ("S3_TIMEOUT", format!("{operation}对象超时")),
         SdkError::DispatchFailure(_) | SdkError::ResponseError(_) => {
-            AppError::new("S3_NETWORK", format!("{operation}对象时连接中断或响应无效"))
+            ("S3_NETWORK", format!("{operation}对象时连接中断或响应无效"))
         }
         SdkError::ServiceError(e) => {
             let code = e.err().code().unwrap_or("Unknown");
@@ -504,8 +581,12 @@ pub(crate) fn sdk_error<E: ProvideErrorMetadata, R>(
                 "NoSuchKey" | "NotFound" => "S3_NOT_FOUND",
                 _ => "S3_SERVICE",
             };
-            AppError::new(kind, format!("{operation}对象失败（{code}）"))
+            (kind, format!("{operation}对象失败（{code}）"))
         }
-        _ => AppError::new("S3_REQUEST", format!("无法发出{operation}请求")),
-    }
+        _ => ("S3_REQUEST", format!("无法发出{operation}请求")),
+    };
+    AppError::new(kind, format!("{message}{response}{detail}"))
 }
+
+#[cfg(test)]
+mod tests;

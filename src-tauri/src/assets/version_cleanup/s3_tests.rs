@@ -132,7 +132,7 @@ async fn managed_s3_cleanup_restores_an_inflight_generation_before_external_deli
     }
     let _credential = Credential(profile);
     reqwest::Client::new()
-        .post(format!("{base}/__test/gc-s3-fail-next-head"))
+        .post(format!("{base}/__test/gc-s3-fail-heads"))
         .send()
         .await
         .unwrap()
@@ -143,6 +143,14 @@ async fn managed_s3_cleanup_restores_an_inflight_generation_before_external_deli
     let result = assets.perform_upload(&db, &upload).await;
     assert!(result.is_err());
     crate::assets::complete_upload(&db, &upload, result).unwrap();
+    let diagnostic = db
+        .read(|conn| {
+            Ok(conn.query_row("SELECT error FROM jobs WHERE id=?1", [&upload.job], |row| {
+                row.get::<_, String>(0)
+            })?)
+        })
+        .unwrap();
+    assert!(diagnostic.contains("HTTP 503"));
     assets.upload(&db, &outputs[0]).unwrap();
     let retry = crate::assets::claim(&db).unwrap().unwrap();
     assert!(retry.registered);
@@ -354,7 +362,7 @@ async fn managed_s3_cleanup_restores_an_inflight_generation_before_external_deli
         "expired"
     );
     // A retry with different encoded content allocates a new key and finishes the known old copy.
-    http.post(format!("{base}/__test/gc-s3-fail-next-head"))
+    http.post(format!("{base}/__test/gc-s3-fail-heads"))
         .send()
         .await
         .unwrap()

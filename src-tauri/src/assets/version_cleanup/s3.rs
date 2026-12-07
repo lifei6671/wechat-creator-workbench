@@ -171,7 +171,7 @@ pub(crate) async fn put(
     mime: &str,
     bytes: Vec<u8>,
 ) -> Result<Option<String>> {
-    store
+    let result = store
         .client
         .put_object()
         .bucket(&store.bucket)
@@ -179,19 +179,37 @@ pub(crate) async fn put(
         .content_type(mime)
         .metadata("wcb-image-copy", &managed.id)
         .metadata("wcb-image-generation", &managed.generation)
+        // Managed keys are immutable. If a successful response is lost, a retry
+        // must not create another bucket version of this generation.
+        .if_none_match("*")
         .body(ByteStream::from(bytes))
+        .customize()
+        .config_override(crate::assets::s3::safe_retry_config())
         .send()
-        .await
-        .map_err(|error| sdk_error("上传", &error))?;
+        .await;
+    if let Err(error) = result
+        && !error
+            .raw_response()
+            .is_some_and(|response| response.status().as_u16() == 412)
+    {
+        return Err(sdk_error("上传", &error));
+    }
     let head = store
         .client
         .head_object()
         .bucket(&store.bucket)
         .key(&managed.key)
+        .customize()
+        .config_override(crate::assets::s3::safe_retry_config())
         .send()
         .await
         .map_err(|error| sdk_error("核验", &error))?;
-    if head.metadata().and_then(|map| map.get("wcb-image-copy")) != Some(&managed.id) {
+    if head.metadata().and_then(|map| map.get("wcb-image-copy")) != Some(&managed.id)
+        || head
+            .metadata()
+            .and_then(|map| map.get("wcb-image-generation"))
+            != Some(&managed.generation)
+    {
         return Err(AppError::new(
             "IMAGE_CLEANUP_CHANGED",
             "图床对象归属与登记记录不一致",
