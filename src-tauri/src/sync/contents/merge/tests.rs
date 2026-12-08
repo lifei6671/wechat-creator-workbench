@@ -7,6 +7,27 @@ use rusqlite::{Connection, params};
 use std::io::Cursor;
 
 #[test]
+fn independent_authors_match_legacy_snapshots_without_hiding_real_changes() {
+    use super::same_content;
+    use super::super::Kind;
+    for source in [serde_json::Value::Null, serde_json::json!({"author":"原作者"})] {
+        let legacy = serde_json::json!({"title":"文章","source":source});
+        let mut current = legacy.clone();
+        current["author"] = serde_json::json!(source["author"].as_str().unwrap_or(""));
+        assert!(same_content(Kind::Entry, current.clone(), &legacy));
+        assert!(same_content(Kind::Entry, legacy.clone(), &current));
+        current["author"] = serde_json::json!("公众号甲");
+        assert!(!same_content(Kind::Entry, current.clone(), &legacy));
+        assert!(!same_content(Kind::Entry, legacy.clone(), &current));
+    }
+    let legacy = serde_json::json!({"title":"文章","source":{"author":"原作者"}});
+    let mut cleared = legacy.clone();
+    cleared["author"] = serde_json::json!("");
+    assert!(!same_content(Kind::Entry, cleared.clone(), &legacy));
+    assert!(!same_content(Kind::Entry, legacy, &cleared));
+}
+
+#[test]
 fn publication_platform_defaults_match_legacy_snapshots_without_hiding_records() {
     use super::same_content;
     use super::super::Kind;
@@ -114,7 +135,8 @@ fn first_join_preserves_divergent_folder_trees_and_local_article_order() {
                 params![entity.key.entity_id, encode(&entity)?])?;
         }
         let key = Key { entity_type: Kind::Entry, entity_id: "shared-doc".into() };
-        let payload = local_snapshot(tx, &key)?.unwrap();
+        let mut payload = local_snapshot(tx, &key)?.unwrap();
+        payload.as_object_mut().unwrap().remove("author");
         let entity = Entity { key, payload, remote_revision: 1, deleted_at: None };
         tx.execute("INSERT INTO sync_bootstrap VALUES ('entry','shared-doc',1,?1)", [encode(&entity)?])?;
         Ok(tx.query_row("SELECT COUNT(*) FROM categories", [], |r| r.get::<_,i64>(0))?)

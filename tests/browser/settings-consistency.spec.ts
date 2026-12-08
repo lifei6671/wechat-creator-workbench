@@ -5,10 +5,10 @@ for (const appearance of ["light", "dark"]) test(`review settings match shared s
   const review=page.locator("#settings-section-review");
   await expect(review.getByRole("button",{name:"测试连接",exact:true})).toBeEnabled();
   await expect(review.locator(".settings-card")).toHaveCount(1);
-  await expect(review.locator(".settings-card")).toContainText("本机用量");
+  await expect(review.locator(".settings-card")).toContainText("本机记录用量");
   await expect(review.locator(".settings-card")).toContainText("结果缓存");
   await expect(review.locator(".settings-group-title")).toHaveCount(0);
-  await expect(review.getByRole("button",{name:"删除",exact:true})).toHaveAttribute("data-accent-color","red");
+  await expect(review.getByRole("button",{name:"删除密钥",exact:true})).toHaveAttribute("data-accent-color","red");
   const measure=()=>review.evaluate(section=>{
     const style=(element:Element)=>{const css=getComputedStyle(element);const box=element.getBoundingClientRect();return {font:css.fontSize,radius:css.borderRadius,shadow:css.boxShadow,height:box.height,width:box.width,weight:css.fontWeight}};
     return {field:style(section.querySelector('#review-key')!.closest('.rt-TextFieldRoot')!),
@@ -50,7 +50,7 @@ test("connection testing uses an unsaved key with the service disabled and does 
   const button=section.getByRole("button",{name:"测试连接",exact:true});
   await expect(section.getByText("未配置",{exact:true})).toBeVisible();
   await expect(button).toBeDisabled();
-  const key=section.getByLabel("API Key",{exact:true});
+  const key=section.getByLabel("API 密钥",{exact:true});
   await key.fill("   ");
   await expect(button).toBeDisabled();
   await key.fill("  synthetic-draft-key  ");
@@ -71,7 +71,7 @@ test("connection testing prefers the draft over a saved key and falls back after
   await expect(button).toBeEnabled();
   await page.clock.pauseAt(new Date(Date.now()+60_000));
   const feedback=section.getByRole("button",{name:"连接成功",exact:true});
-  const key=section.getByLabel("API Key",{exact:true});
+  const key=section.getByLabel("API 密钥",{exact:true});
   await key.fill("synthetic-replacement-key");
   await button.click();
   await expect(feedback).toBeDisabled();

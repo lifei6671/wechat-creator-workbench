@@ -21,9 +21,10 @@ desktop.aiMessages = async () => rows;
 desktop.aiUpdateThread = async () => {};
 desktop.copyText = async () => { throw new Error("测试复制失败"); };
 const appearance = new URLSearchParams(location.search).get("appearance") === "dark" ? "dark" : "light";
+const targetError = new URLSearchParams(location.search).has("targetError") ? "保存模型选择失败" : undefined;
 createRoot(document.getElementById("root")!).render(<Theme appearance={appearance}><TooltipProvider>
   <div style={{ width: "100%", height: "100vh" }}>
-    <AiPanel open target={{ label: "测试模型" }} targetPicker={null} canChat canEdit={false}
+    <AiPanel open target={{ label: "测试模型" }} targetPicker={null} targetError={targetError} canChat canEdit={false}
       canWrite={() => false} onClose={() => {}} onSettings={() => {}} />
   </div>
 </TooltipProvider></Theme>);

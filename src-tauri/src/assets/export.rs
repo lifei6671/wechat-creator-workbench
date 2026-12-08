@@ -12,7 +12,9 @@ impl Assets {
         markdown: &str,
         path: &Path,
     ) -> Result<()> {
-        let (rewritten, files) = db.read(|conn| prepare(self, conn, markdown))?;
+        let body = crate::content::markdown::split_frontmatter(markdown).map_or(markdown, |(_, body)| body);
+        let prefix = &markdown[..markdown.len() - body.len()];
+        let (rewritten, files) = db.read(|conn| prepare(self, conn, body, true))?;
         let rewritten=super::version_cleanup::protect_external(db, self, &rewritten).await?;
         let parent = path.parent().expect("save dialog returns an absolute path");
         if !files.is_empty() {
@@ -23,6 +25,7 @@ impl Assets {
             }
         }
         let mut output = tempfile::NamedTempFile::new_in(parent).map_err(local_error)?;
+        output.write_all(prefix.as_bytes()).map_err(local_error)?;
         output
             .write_all(rewritten.as_bytes())
             .map_err(local_error)?;
@@ -38,7 +41,9 @@ impl Assets {
                 "SELECT title,content_md,kind,status,version,updated_at,cover_asset_id FROM entries WHERE id=?1", [entry],
                 |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
             )?;
-            let (markdown, mut assets) = prepare(self, conn, &body)?;
+            let document = crate::content::get_entry(conn, entry)?;
+            let (body, mut assets) = prepare(self, conn, &body, false)?;
+            let markdown = crate::content::markdown::encode(&document, &body)?;
             let cover = cover.map(|id| add_file(self, conn, &mut assets, by_id(conn, &id)?)).transpose()?;
             let metadata = json!({"entryId": entry, "title": title, "kind": kind, "status": status,
                 "version": version, "updatedAt": updated, "cover": cover});
@@ -48,7 +53,10 @@ impl Assets {
             path.parent().expect("save dialog returns absolute path"),
         )
         .map_err(local_error)?;
-        let markdown=super::version_cleanup::protect_external(db, self, &markdown).await?;
+        let body = crate::content::markdown::split_frontmatter(&markdown).map_or(markdown.as_str(), |(_, body)| body);
+        let prefix = &markdown[..markdown.len() - body.len()];
+        let body = super::version_cleanup::protect_external(db, self, body).await?;
+        let markdown = format!("{prefix}{body}");
         let mut zip = ZipWriter::new(temporary.as_file_mut());
         let options = SimpleFileOptions::default();
         zip.start_file("article.md", options).map_err(zip_error)?;
@@ -73,10 +81,14 @@ fn prepare(
     media: &Assets,
     conn: &Connection,
     markdown: &str,
+    prefer_public_urls: bool,
 ) -> Result<(String, BTreeMap<String, AssetFile>)> {
     let mut assets = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     let resolve = |url: &str| -> Result<Option<String>> {
+        if prefer_public_urls && super::remote_image_url(url).is_ok() {
+            return Ok(None);
+        }
         let file = publication_file(conn, url).map_err(|err| {
             if err.code() == "NOT_FOUND" {
                 AppError::new(
@@ -90,7 +102,15 @@ fn prepare(
         let Some(file) = file else {
             return Ok(None);
         };
-        let name = add_file(media, conn, &mut assets, file)?;
+        let public_url = if prefer_public_urls {
+            super::hosted_location(conn, &file)?.map(|location| location.url)
+        } else {
+            None
+        };
+        let name = match public_url {
+            Some(url) => url,
+            None => add_file(media, conn, &mut assets, file)?,
+        };
         resolved.insert(url.to_owned(), name.clone());
         Ok(Some(name))
     };
@@ -103,7 +123,7 @@ fn prepare(
             let title = link.title.as_deref().map_or_else(String::new, |title| {
                 format!(" \"{}\"", title.replace('\\', "\\\\").replace('"', "\\\""))
             });
-            rewrite.push((link.span.clone(), format!("[{label}]: {name}{title}")));
+            rewrite.push((link.span.clone(), format!("[{label}]: {}{title}", references::markdown_destination(name))));
         }
     }
     Ok((references::apply_image_edits(markdown, rewrite), assets))

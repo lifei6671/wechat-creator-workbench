@@ -113,6 +113,207 @@ function openTabs() {
   return [...container.querySelectorAll('.tabs [role="tab"]')].map(tab => tab.id.replace(/^tab-/, ""));
 }
 
+function dropWorkspaceFiles(target: Element, names: string[]) {
+  const files = names.map(name => new File(["正文"], name));
+  const event = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "dataTransfer", { value: { types: ["Files"], files, items: [] } });
+  flushSync(() => target.dispatchEvent(event));
+}
+
+async function chooseTimelineStatus(label: string) {
+  flushSync(() => container.querySelector<HTMLButtonElement>(".timeline-status-filter")!
+    .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+  const option = await vi.waitFor(() => {
+    const option = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(item => item.textContent === label);
+    expect(option).toBeDefined(); return option!;
+  });
+  flushSync(() => option.click());
+  await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
+}
+
+it.each([
+  { method: "exportMarkdown" as const, label: "导出 Markdown", text: "Markdown 已导出", path: "C:\\导出目录\\文章.md" },
+  { method: "assetExport" as const, label: "导出 Markdown 和图片", text: "Markdown 和图片已导出", path: "/Users/test/导出目录/文章.zip" },
+])("shows a success toast only after $method finishes and reveals that exact file", async ({ method, label, text, path }) => {
+  saveDocumentTabs(workspaceId, { ids: ["exported"], activeId: "exported" });
+  vi.spyOn(desktop, "entry").mockImplementation(async id => entry(id));
+  let finish!: (path: string | null) => void;
+  const exportFile = vi.spyOn(desktop, method).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const reveal = vi.spyOn(desktop, "revealFile").mockResolvedValue();
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(editorQueues.has("exported")).toBe(true));
+  flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="分享"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+  const option = await vi.waitFor(() => {
+    const option = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === label);
+    expect(option).toBeDefined(); return option!;
+  });
+  flushSync(() => option.click());
+  await vi.waitFor(() => expect(exportFile).toHaveBeenCalledExactlyOnceWith("exported"));
+  expect(container.querySelector(".workspace-toast")).toBeNull();
+  finish(path);
+  await vi.waitFor(() => expect(container.querySelector('.workspace-toast [role="status"]')?.textContent).toBe(text));
+  flushSync(() => container.querySelector<HTMLButtonElement>('.workspace-toast [aria-label="在文件夹中显示"]')!.click());
+  await vi.waitFor(() => expect(reveal).toHaveBeenCalledExactlyOnceWith(path));
+});
+
+it.each(["exportMarkdown", "assetExport"] as const)("does not report success after cancelled or failed %s", async method => {
+  saveDocumentTabs(workspaceId, { ids: ["exported"], activeId: "exported" });
+  vi.spyOn(desktop, "entry").mockImplementation(async id => entry(id));
+  const exportFile = vi.spyOn(desktop, method).mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("磁盘已满"));
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(editorQueues.has("exported")).toBe(true));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="分享"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+    const option = await vi.waitFor(() => {
+      const option = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === (method === "exportMarkdown" ? "导出 Markdown" : "导出 Markdown 和图片"));
+      expect(option).toBeDefined(); return option!;
+    });
+    flushSync(() => option.click());
+    await vi.waitFor(() => expect(exportFile).toHaveBeenCalledTimes(attempt + 1));
+    expect(container.querySelector('.workspace-toast[data-tone="success"]')).toBeNull();
+    await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
+  }
+});
+
+it("filters timeline pins and pages by status before displaying results and resets pagination on changes", async () => {
+  let reachEnd!: () => void;
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private callback: IntersectionObserverCallback) {}
+    observe(target: Element) {
+      if (target.classList.contains("timeline-more")) reachEnd = () => this.callback(
+        [{ isIntersecting: true, target } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
+    disconnect() {}
+  });
+  const ready = Array.from({ length: 65 }, (_, index) => ({ ...entry(`ready-${index}`), status: "ready" as const, createdAt: index + 1 }));
+  const published = { ...entry("published"), status: "published" as const, createdAt: 1 };
+  const pins = [{ ...entry("pin-ready"), status: "ready" as const, pinned: true }, { ...entry("pin-draft"), pinned: true }];
+  vi.mocked(desktop.entries).mockImplementation(async filter => {
+    const rows = (filter.pinned ? pins : [...ready, published]).filter(row => !filter.status || row.status === filter.status);
+    const end = filter.offset + (filter.limit ?? 60);
+    return { items: rows.slice(filter.offset, end), nextOffset: rows.length > end ? end : null };
+  });
+  saveWorkspaceLayout({ section: "timeline", explorerOverride: true, timelineDirectory: "shown", focusMode: false, aiOpen: false });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector(".timeline-status-filter")).not.toBeNull());
+  await chooseTimelineStatus("待发布");
+  await vi.waitFor(() => {
+    expect(container.querySelector("#timeline-row-ready-59")).not.toBeNull();
+    expect(container.querySelector("#timeline-row-pin-draft")).toBeNull();
+  });
+  expect(container.querySelector("#timeline-row-pin-ready")).not.toBeNull();
+  expect(container.querySelector("#timeline-row-pin-draft")).toBeNull();
+  expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ status: "ready", pinned: true, timelineScope: { kind: "root" } }));
+  await vi.waitFor(() => expect(reachEnd).toBeTypeOf("function"));
+  flushSync(() => reachEnd());
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-ready-64")).not.toBeNull());
+  expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ status: "ready", offset: 60 }));
+  await chooseTimelineStatus("已发布");
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-published")).not.toBeNull());
+  expect(container.querySelector("#timeline-row-ready-0")).toBeNull();
+  expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ status: "published", offset: 0, limit: 60 }));
+  const calls = vi.mocked(desktop.entries).mock.calls.length;
+  await chooseTimelineStatus("已发布");
+  expect(vi.mocked(desktop.entries).mock.calls).toHaveLength(calls);
+  await chooseTimelineStatus("全部状态");
+  await vi.waitFor(() => expect(container.querySelector(".timeline-status-filter")?.getAttribute("aria-pressed")).toBe("false"));
+});
+
+it("restores the timeline status and combines it with later directory and tag navigation", async () => {
+  const library = await desktop.library();
+  vi.mocked(desktop.library).mockResolvedValue({ ...library, tags: [{ id: "wechat", name: "微信" }] });
+  localStorage.setItem(`workspace-navigation:${workspaceId}`, JSON.stringify({ timelineStatus: "ready" }));
+  saveWorkspaceLayout({ section: "timeline", explorerOverride: true, timelineDirectory: "shown", focusMode: false, aiOpen: false });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector(".timeline-status-filter")?.getAttribute("aria-label")).toBe("发布状态：待发布"));
+  flushSync(() => container.querySelector<HTMLButtonElement>("#folder-row-closed")!.click());
+  await vi.waitFor(() => expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ categoryId: "closed", status: "ready", pinned: false })));
+  flushSync(() => container.querySelector<HTMLButtonElement>("#timeline-tag-wechat")!.click());
+  await vi.waitFor(() => expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ tagIds: ["wechat"], status: "ready", pinned: false })));
+  expect(JSON.parse(localStorage.getItem(`workspace-navigation:${workspaceId}`)!).timelineStatus).toBe("ready");
+});
+
+it("keeps the latest status when an earlier status request completes later", async () => {
+  let releaseDraft!: () => void;
+  const draftGate = new Promise<void>(resolve => { releaseDraft = resolve; });
+  vi.mocked(desktop.entries).mockImplementation(async filter => {
+    if (filter.status === "draft") await draftGate;
+    return { items: filter.pinned ? [] : [entry(filter.status ?? "all")], nextOffset: null };
+  });
+  saveWorkspaceLayout({ section: "timeline", explorerOverride: true, timelineDirectory: "shown", focusMode: false, aiOpen: false });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-all")).not.toBeNull());
+  await chooseTimelineStatus("草稿");
+  await chooseTimelineStatus("已发布");
+  await vi.waitFor(() => expect(container.querySelector("#timeline-row-published")).not.toBeNull());
+  releaseDraft(); await act(async () => {});
+  expect(container.querySelector("#timeline-row-draft")).toBeNull();
+  expect(container.querySelector("#timeline-row-published")).not.toBeNull();
+});
+
+it.each(["同步已断开", "HTTP 429", "HTTP 500"])("imports documents locally while sync reports %s", async message => {
+  vi.mocked(desktop.syncStatus).mockRejectedValue(new Error(message));
+  vi.mocked(desktop.syncActivity).mockRejectedValue(new Error(message));
+  const importDocument = vi.spyOn(desktop, "importDocument").mockImplementation(async (file, categoryId) => ({
+    entry: entry(file.name, categoryId), unavailableImages: 0,
+  }));
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")).not.toBeNull());
+  dropWorkspaceFiles(container.querySelector("#folders-folder-row-closed")!, ["离线.md", "笔记.txt"]);
+  await vi.waitFor(() => expect(editorQueues.has("离线.md")).toBe(true));
+  expect(importDocument.mock.calls.map(([file, categoryId]) => [file.name, categoryId])).toEqual([["离线.md", "closed"], ["笔记.txt", "closed"]]);
+  expect(container.querySelector(".file-import-error [role=alert]")).toBeNull();
+});
+
+it("finishes the whole dropped batch before beginning native exit", async () => {
+  let requestExit!: () => void, release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const order: string[] = [];
+  vi.mocked(desktop.onExit).mockImplementation(async callback => { requestExit = callback; return () => {}; });
+  const begin = vi.spyOn(desktop, "beginExit").mockImplementation(async () => { order.push("begin"); });
+  const finish = vi.spyOn(desktop, "finishExit").mockImplementation(async () => { order.push("finish"); });
+  vi.spyOn(desktop, "cancelExit").mockResolvedValue();
+  vi.spyOn(desktop, "importDocument").mockImplementation(async (file, categoryId) => {
+    order.push(file.name);
+    if (file.name === "第一份.md") await pending;
+    return { entry: entry(file.name, categoryId), unavailableImages: 0 };
+  });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")).not.toBeNull());
+  dropWorkspaceFiles(container.querySelector("#folders-folder-row-closed")!, ["第一份.md", "第二份.txt"]);
+  flushSync(() => requestExit());
+  await act(async () => {});
+  expect(begin).not.toHaveBeenCalled(); expect(finish).not.toHaveBeenCalled();
+  release();
+  await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+  expect(order).toEqual(["第一份.md", "第二份.txt", "begin", "finish"]);
+});
+
+it("keeps search terms within one app session without restoring or persisting them", async () => {
+  const navigationKey = `workspace-navigation:${workspaceId}`;
+  localStorage.setItem(navigationKey, JSON.stringify({ query: "上次搜索", caseSensitive: true }));
+  saveWorkspaceLayout({ section: "search", explorerOverride: true, timelineDirectory: "shown", focusMode: false, aiOpen: false });
+  flushSync(() => root.render(<DesktopShell />));
+  const searchInput = () => container.querySelector<HTMLInputElement>('[aria-label="搜索笔记"]')!;
+  await vi.waitFor(() => expect(JSON.parse(localStorage.getItem(navigationKey)!)).not.toHaveProperty("query"));
+  expect(searchInput().value).toBe("");
+  expect(vi.mocked(desktop.entries).mock.calls.some(([filter]) => filter.workspaceSearch?.text === "上次搜索")).toBe(false);
+  flushSync(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput(), "当前搜索");
+    searchInput().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await vi.waitFor(() => expect(vi.mocked(desktop.entries).mock.calls.some(([filter]) =>
+    filter.workspaceSearch?.text === "当前搜索" && filter.workspaceSearch.caseSensitive)).toBe(true));
+  expect(JSON.parse(localStorage.getItem(navigationKey)!)).not.toHaveProperty("query");
+  flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="内容目录"]')!.click());
+  flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="全文搜索"]')!.click());
+  expect(searchInput().value).toBe("当前搜索");
+  flushSync(() => root.unmount());
+  root = createRoot(container);
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(searchInput()?.value).toBe(""));
+});
+
 it.each([undefined, "name"])("uses relevance by default and preserves saved search sort %s", async saved => {
   if (saved) localStorage.setItem("workspace-search-sort", JSON.stringify(saved));
   flushSync(() => root.render(<DesktopShell />));
@@ -171,7 +372,7 @@ it.each(["entries", "matches"] as const)("refreshes %s pagination across a backg
   expect(summary().hasAttribute("aria-busy")).toBe(false);
 });
 
-it("discards an old continuation arriving after the new search homepage in the same request epoch", async () => {
+it("discards an old continuation arriving after a refreshed search homepage", async () => {
   let changed!: () => void;
   let refreshing = false;
   let home!: (page: EntryPage) => void;
@@ -194,17 +395,17 @@ it("discards an old continuation arriving after the new search homepage in the s
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "搜索");
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await vi.waitFor(() => expect(container.querySelector("#entry-row-字面首页")).not.toBeNull());
+  await vi.waitFor(() => expect(container.querySelector("#search-entry-row-字面首页")).not.toBeNull());
+  flushSync(() => container.querySelector<HTMLButtonElement>(".load-more")!.click());
+  await vi.waitFor(() => expect(more).toBeTypeOf("function"));
   refreshing = true;
   flushSync(() => changed());
   await vi.waitFor(() => expect(home).toBeTypeOf("function"));
-  flushSync(() => container.querySelector<HTMLButtonElement>(".load-more")!.click());
-  await vi.waitFor(() => expect(more).toBeTypeOf("function"));
   await act(async () => home(page("词级首页", "1:words")));
-  expect(container.querySelector("#entry-row-词级首页")).not.toBeNull();
+  expect(container.querySelector("#search-entry-row-词级首页")).not.toBeNull();
   await act(async () => more(page("过期字面续页", "0:literal")));
-  expect(container.querySelector("#entry-row-过期字面续页")).toBeNull();
-  expect(container.querySelector("#entry-row-词级首页")).not.toBeNull();
+  expect(container.querySelector("#search-entry-row-过期字面续页")).toBeNull();
+  expect(container.querySelector("#search-entry-row-词级首页")).not.toBeNull();
 });
 
 it.each([
@@ -238,7 +439,7 @@ it.each([
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
-  const selector = surface === "tab" ? "#tab-manual" : surface === "timeline" ? "#timeline-row-manual" : "#entry-row-manual";
+  const selector = surface === "tab" ? "#tab-manual" : surface === "timeline" ? "#timeline-row-manual" : `#${surface}-entry-row-manual`;
   await vi.waitFor(() => expect(container.querySelector(selector)).not.toBeNull());
   const trigger = () => container.querySelector<HTMLButtonElement>(selector)!;
   if (surface === "search") {
@@ -537,7 +738,7 @@ it("creates and renames topics inline in the directory sidebar", async () => {
     input()!.dispatchEvent(new Event("input", { bubbles: true }));
   });
   flushSync(() => root.render(<DesktopShell />));
-  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")).not.toBeNull());
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")).not.toBeNull());
   click("#hide-sidebar");
   click('[aria-label="命令面板"]');
   const command = [...document.querySelectorAll<HTMLButtonElement>('.command-row')].find(option => option.textContent === "新建专题")!;
@@ -1238,7 +1439,7 @@ it("marks joined topics and updates the menu after adding an article without ope
   });
   flushSync(() => root.render(<DesktopShell />));
   const row = await vi.waitFor(() => {
-    const target = container.querySelector("#entry-row-manual");
+    const target = container.querySelector("#folders-entry-row-manual");
     expect(target).not.toBeNull();
     return target!;
   });
@@ -1299,7 +1500,7 @@ it.each([
   vi.spyOn(desktop, "entry").mockImplementation(async id => entry(id));
   flushSync(() => root.render(<DesktopShell />));
   await vi.waitFor(() => expect(container.querySelector('[role="tab"][aria-selected="true"]')?.id).toBe("tab-second"));
-  flushSync(() => container.querySelector<HTMLButtonElement>("#entry-row-manual")!.dispatchEvent(new MouseEvent("click", {
+  flushSync(() => container.querySelector<HTMLButtonElement>("#folders-entry-row-manual")!.dispatchEvent(new MouseEvent("click", {
     bubbles: true, [commandKey === "⌘" ? "metaKey" : "ctrlKey"]: modifier,
   })));
   await vi.waitFor(() => expect(openTabs()).toEqual(expected));
@@ -1405,7 +1606,7 @@ it("restores the timeline selection, its collapsed date and tree groups, and the
   const heading = () => container.querySelector(".timeline-heading h1")?.textContent;
   const group = ".timeline-group-toggle";
   render();
-  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")).not.toBeNull());
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")).not.toBeNull());
   click('[aria-label="文章时间流"]');
   click("#folder-row-closed");
   await vi.waitFor(() => expect(expanded(group)).toBe("true"));
@@ -1450,6 +1651,15 @@ it("keeps the AI pane hidden while the saved reading tab loads", async () => {
 });
 
 it("browses a folder and its descendants in the timeline while opening the document in the existing editor", async () => {
+  let reachEnd!: () => void;
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private callback: IntersectionObserverCallback) {}
+    observe(target: Element) {
+      if (target.classList.contains("timeline-more")) reachEnd = () => this.callback(
+        [{ isIntersecting: true, target } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
+    disconnect() {}
+  });
   const initial = await desktop.library();
   vi.mocked(desktop.library).mockResolvedValue({ ...initial, categories: [...initial.categories,
     { id: "child", parentId: "closed", sortOrder: 0, name: "子目录", icon: "folder" },
@@ -1488,7 +1698,7 @@ it("browses a folder and its descendants in the timeline while opening the docum
   expect(desktop.entries).toHaveBeenCalledWith(expect.objectContaining({ exactCategory: true, includePreview: true }));
   expect(container.querySelector(".sidebar-chrome #hide-sidebar")).toBeNull();
   expect(container.querySelector(".timeline-chrome #hide-sidebar")).not.toBeNull();
-  expect(container.querySelector('[data-tree-kind="entry"]')).toBeNull();
+  expect(container.querySelector('.explorer[data-section="timeline"] [data-tree-kind="entry"]')).toBeNull();
   const branch = container.querySelector<HTMLUListElement>("#folder-closed")!;
   const folderToggle = 'button.timeline-folder-toggle[aria-controls="folder-closed"]';
   expect(branch.hasAttribute("inert")).toBe(true);
@@ -1514,11 +1724,16 @@ it("browses a folder and its descendants in the timeline while opening the docum
   expect(rows()[0].textContent).toContain("子目录摘要");
   expect(rows()[0].querySelector(".timeline-cover")).not.toBeNull();
   expect(rows()[0].querySelector("time")?.dateTime).toBe(new Date(second.createdAt).toISOString());
-  const more = [...container.querySelectorAll("button")].find(button => button.textContent === "加载更多")!;
+  const focused = document.activeElement;
+  await vi.waitFor(() => expect(reachEnd).toBeTypeOf("function"));
+  flushSync(() => reachEnd());
+  const more = await vi.waitFor(() => {
+    const button = [...container.querySelectorAll("button")].find(button => button.textContent === "重试");
+    expect(button).toBeDefined();
+    return button!;
+  });
+  expect(document.activeElement).toBe(focused);
   more.focus();
-  flushSync(() => more.click());
-  await vi.waitFor(() => expect(more.textContent).toBe("重试"));
-  expect(document.activeElement).toBe(more);
   flushSync(() => more.click());
   await vi.waitFor(() => expect(titles()).toEqual(["子目录文章", "父目录文章"]));
   expect(document.activeElement).toBe(openRow(1));
@@ -1535,7 +1750,7 @@ it("browses a folder and its descendants in the timeline while opening the docum
   click(".directory-tools #hide-timeline-directory");
   expect(container.querySelector("#timeline-directory .sidebar-workspace")?.hasAttribute("inert")).toBe(true);
   expect(container.querySelector(".timeline-workspace")?.hasAttribute("inert")).toBe(false);
-  const timelineNav = container.querySelector(".timeline-chrome .button-strip")!;
+  const timelineNav = container.querySelector(".timeline-fixed-navigation .button-strip")!;
   expect(timelineNav.parentElement?.querySelector("#show-timeline-directory")).toBeNull();
   expect(timelineNav.firstElementChild?.getAttribute("aria-label")).toBe("内容目录");
   const timelineTitle = container.querySelector(".timeline-folder-title")!;
@@ -1575,7 +1790,8 @@ it("browses a folder and its descendants in the timeline while opening the docum
   click("#folder-row-expanded");
   await vi.waitFor(() => expect(container.querySelector(".timeline-entries")?.textContent).toBe("暂无文章"));
   click('.sidebar-chrome [aria-label="内容目录"]');
-  expect(container.querySelector(".timeline-pane")).toBeNull();
+  expect(container.querySelector(".timeline-pane")?.isConnected).toBe(true);
+  expect(container.querySelector<HTMLElement>(".timeline-navigation")?.style.display).toBe("none");
   expect(container.querySelector(".sidebar-chrome #hide-sidebar")).not.toBeNull();
   expect(container.querySelector('[data-document="子目录文章"]')).not.toBeNull();
 });
@@ -1599,7 +1815,7 @@ it("keeps folder, tag, and content-directory pins independent", async () => {
   const click = (selector: string) => flushSync(() => container.querySelector<HTMLButtonElement>(selector)!.click());
   const label = () => container.querySelector(".timeline-pin")?.getAttribute("aria-label");
   const fixedRow = () => container.querySelector('ul[aria-label="已固定"] #timeline-row-shared');
-  const directoryPin = () => container.querySelector("#tree-pinned-list #entry-row-shared");
+  const directoryPin = () => container.querySelector("#folders-tree-pinned-list #folders-entry-row-shared");
   flushSync(() => root.render(<DesktopShell />));
   await vi.waitFor(() => expect(directoryPin()).not.toBeNull());
   click('.sidebar-chrome [aria-label="文章时间流"]');
@@ -1747,7 +1963,7 @@ it("cancels a pending properties load when the shared sidebar is closed and reop
   const toggle = container.querySelector<HTMLButtonElement>("#ai-panel-trigger")!;
   flushSync(() => toggle.click());
   const row = await vi.waitFor(() => {
-    const node = container.querySelector("#entry-row-manual"); expect(node).not.toBeNull(); return node!;
+    const node = container.querySelector("#folders-entry-row-manual"); expect(node).not.toBeNull(); return node!;
   });
   flushSync(() => row.dispatchEvent(new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true })));
   flushSync(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "内容属性")!.click());
@@ -1894,7 +2110,7 @@ it("keeps timeline results visible until a folder or tag query settles and ignor
   const click = (selector: string) => flushSync(() => container.querySelector<HTMLButtonElement>(selector)!.click());
   const heading = () => container.querySelector(".timeline-heading h1")?.textContent;
   flushSync(() => root.render(<DesktopShell />));
-  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")).not.toBeNull());
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")).not.toBeNull());
   click('.sidebar-chrome [aria-label="文章时间流"]');
   await vi.waitFor(() => expect(container.querySelector("#timeline-row-root-only")).not.toBeNull());
   const list = container.querySelector<HTMLDivElement>(".timeline-entries")!;
@@ -1944,7 +2160,7 @@ it("shows timeline article tags and navigates by counted folders and tags", asyn
   }));
   flushSync(() => root.render(<DesktopShell />));
   const click = (query: string) => flushSync(() => container.querySelector<HTMLButtonElement>(query)!.click());
-  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")).not.toBeNull());
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")).not.toBeNull());
   click('.sidebar-chrome [aria-label="文章时间流"]');
   const count = (selector: string) => container.querySelector(`${selector} .timeline-count`)?.textContent;
   expect(vi.mocked(desktop.library)).toHaveBeenCalledWith(true);
@@ -2092,7 +2308,7 @@ it.each(["folders", "timeline"] as const)("opens properties for a closed article
     flushSync(() => container.querySelector<HTMLButtonElement>("#timeline-root-folder")!.click());
   }
   const row = await vi.waitFor(() => {
-    const node = container.querySelector(`#${mode === "timeline" ? "timeline" : "entry"}-row-${target.id}`);
+    const node = container.querySelector(`#${mode === "timeline" ? "timeline-row" : "folders-entry-row"}-${target.id}`);
     expect(node).not.toBeNull();
     return node!;
   });
@@ -2135,7 +2351,7 @@ it("saves and closes an unopened article's properties when the article is delete
   const remove = vi.spyOn(desktop, "setDeleted").mockResolvedValue({ ...target, deletedAt: 1, version: 5 });
   flushSync(() => root.render(<DesktopShell />));
   const row = await vi.waitFor(() => {
-    const node = container.querySelector("#entry-row-closed-delete"); expect(node).not.toBeNull(); return node!;
+    const node = container.querySelector("#folders-entry-row-closed-delete"); expect(node).not.toBeNull(); return node!;
   });
   flushSync(() => row.dispatchEvent(new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true })));
   flushSync(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "内容属性")!.click());
@@ -2165,7 +2381,7 @@ it("keeps the new article's property draft when an earlier deletion finishes", a
   flushSync(() => root.render(<DesktopShell />));
   await vi.waitFor(() => expect(editorQueues.has("second")).toBe(true));
   const row = await vi.waitFor(() => {
-    const node = container.querySelector("#entry-row-delete-pending"); expect(node).not.toBeNull(); return node!;
+    const node = container.querySelector("#folders-entry-row-delete-pending"); expect(node).not.toBeNull(); return node!;
   });
   flushSync(() => row.dispatchEvent(new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true })));
   flushSync(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "内容属性")!.click());
@@ -2198,7 +2414,7 @@ it.each([true, false])("recovers property conflicts without losing drafts for an
   const create = vi.spyOn(desktop, "create").mockResolvedValue(entry("conflict-copy"));
   flushSync(() => root.render(<DesktopShell />));
   const row = await vi.waitFor(() => {
-    const node = container.querySelector("#entry-row-property-conflict"); expect(node).not.toBeNull(); return node!;
+    const node = container.querySelector("#folders-entry-row-property-conflict"); expect(node).not.toBeNull(); return node!;
   });
   flushSync(() => row.dispatchEvent(new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true })));
   flushSync(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "内容属性")!.click());
@@ -2239,7 +2455,7 @@ it("waits for an unopened article's unblurred property edits before exiting", as
   const finish = vi.spyOn(desktop, "finishExit").mockResolvedValue();
   flushSync(() => root.render(<DesktopShell />));
   const row = await vi.waitFor(() => {
-    const node = container.querySelector("#entry-row-property-exit"); expect(node).not.toBeNull(); return node!;
+    const node = container.querySelector("#folders-entry-row-property-exit"); expect(node).not.toBeNull(); return node!;
   });
   flushSync(() => row.dispatchEvent(new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true })));
   const properties = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "内容属性")!;
@@ -2366,11 +2582,11 @@ it("restores ordered live tabs and the active document without changing expanded
   flushSync(() => root.render(<DesktopShell />));
   await vi.waitFor(() => expect(container.querySelector('[role="tab"][aria-selected="true"]')?.id).toBe("tab-first"));
   expect(openTabs()).toEqual(["second", "first"]);
-  expect(container.querySelector("#folder-row-closed")?.getAttribute("aria-expanded")).toBe("false");
-  expect(container.querySelector("#folder-row-expanded")?.getAttribute("aria-expanded")).toBe("true");
+  expect(container.querySelector("#folders-folder-row-closed")?.getAttribute("aria-expanded")).toBe("false");
+  expect(container.querySelector("#folders-folder-row-expanded")?.getAttribute("aria-expanded")).toBe("true");
   expect(readDocumentTabs(workspaceId)).toEqual({ ids: ["second", "first"], activeId: "first" });
   flushSync(() => container.querySelector<HTMLButtonElement>("#tab-second")!.click());
-  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")?.getAttribute("aria-expanded")).toBe("true"));
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")?.getAttribute("aria-expanded")).toBe("true"));
   expect(readDocumentTabs(workspaceId)?.activeId).toBe("second");
 });
 
@@ -2549,12 +2765,12 @@ it.each(["visible", "hidden"] as const)("applies downloaded changes without fore
   await vi.waitFor(() => expect(container.querySelector(".status-sync")?.getAttribute("aria-label")).toBe("同步设置：已同步"));
 });
 
-it("reports pending uploads as processing upload tasks", async () => {
+it("reports pending uploads as waiting until processing starts", async () => {
   vi.mocked(desktop.syncStatus).mockResolvedValue({ url: "https://sync.example.test", deviceId: "local", instanceId: "instance", epoch: "epoch", paused: false });
   vi.mocked(desktop.syncActivity).mockResolvedValue({ hasLocalContent: true, initialized: true, pending: true, incoming: false,
     issues: 0, phase: "idle", error: null, lastExchangeAt: 1 });
   flushSync(() => root.render(<DesktopShell />));
-  await vi.waitFor(() => expect(container.querySelector(".status-sync")?.getAttribute("aria-label")).toBe("同步设置：正在处理上传任务"));
+  await vi.waitFor(() => expect(container.querySelector(".status-sync")?.getAttribute("aria-label")).toBe("同步设置：等待上传"));
 });
 
 it.each(["copyMarkdown", "copyWechat"] as const)("runs %s from its shortcut with current text, feedback and no editor formatting", async action => {
@@ -2853,6 +3069,8 @@ it("toggles reading with Mod+R and preview with Mod+W without reloading or closi
 it("records workspace shortcuts in settings and applies them without restarting", async () => {
   flushSync(() => root.render(<DesktopShell />));
   flushSync(() => container.querySelector<HTMLButtonElement>('.status-bar [aria-label="设置"]')!.click());
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="设置分类"]')).not.toBeNull());
+  flushSync(() => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="设置分类"] button')].find(button => button.textContent === "快捷键")!.click());
   const record = await vi.waitFor(() => {
     const button = document.querySelector<HTMLButtonElement>("#shortcut-palette"); expect(button).not.toBeNull(); return button!;
   });
@@ -2912,8 +3130,8 @@ it.each(["empty", "promote", "trash"] as const)("deletes a folder with the %s ch
   }));
   const deleted = vi.spyOn(desktop, "deleteCategory").mockResolvedValue([]);
   flushSync(() => root.render(<Theme><DesktopShell /></Theme>));
-  await vi.waitFor(() => expect(container.querySelector("#folder-row-closed")).not.toBeNull());
-  flushSync(() => container.querySelector("#folder-row-closed")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })));
+  await vi.waitFor(() => expect(container.querySelector("#folders-folder-row-closed")).not.toBeNull());
+  flushSync(() => container.querySelector("#folders-folder-row-closed")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })));
   const menuItem = await vi.waitFor(() => {
     const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "删除目录");
     expect(item).toBeDefined(); return item!;

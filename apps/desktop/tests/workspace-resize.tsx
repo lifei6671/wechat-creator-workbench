@@ -15,15 +15,77 @@ const article: Entry = { id: "resize", title: "窗口缩放中的文章", kind: 
   ...Array.from({ length: new URLSearchParams(location.search).has("long") ? 1000 : 24 }, (_, index) => `段落 ${index + 1}：用于滚动定位并检查当前章节跟随。`), "## 第二节", "第二节正文。"].join("\n\n"), status: "draft", categoryId: null,
   createdAt: Date.now(), updatedAt: Date.now(), deletedAt: null, tags: [], summary: "文章摘要", source: null, publishedAt: null, publishedUrl: "", version: 1, links: [] };
 const second = { ...article, id: "second", title: "另一篇用于检查标签布局的文章" };
+if (new URLSearchParams(location.search).has("analytics")) {
+  article.status = "published";
+  article.publishedAt = Date.parse("2026-11-14T12:00:00+08:00");
+  article.publicationPlatforms = [{ platform: "微信公众号", url: "https://mp.weixin.qq.com/s/analytics-fixture" }];
+}
 const thread = { id: "resize-thread", title: "当前对话", archived: false, updatedAt: 1 };
 const publicationTyping = { saves: 0, recommendations: 0 };
 Object.assign(window, { publicationTyping });
 desktop.library = async () => ({ workspaceId: "resize-fixture", categories: new URLSearchParams(location.search).has("folder")
   ? [{ id: "creation-folder", parentId: null, name: "回归目录", sortOrder: 0, icon: "folder" }] : [], tags: [], tagSuggestions: [] });
 const createdEntries: Entry[] = [];
+const fileImports: { name: string; categoryId: string | null }[] = [];
+let releaseFileImports!: () => void;
+const fileImportGate = new Promise<void>(resolve => { releaseFileImports = resolve; });
+Object.assign(window, { fileImports, releaseFileImports });
+desktop.importDocument = async (file, categoryId) => {
+  fileImports.push({ name: file.name, categoryId });
+  if (new URLSearchParams(location.search).has("holdImports")) await fileImportGate;
+  const delay = Number(new URLSearchParams(location.search).get("importDelay"));
+  if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+  if (file.name.startsWith("fail")) throw new Error("文件读取失败");
+  const contentMd = await file.text();
+  const entry = { ...article, id: `imported-${fileImports.length}`, categoryId, title: file.name.replace(/\.[^.]+$/, ""), contentMd };
+  createdEntries.unshift(entry);
+  return { entry, unavailableImages: file.name.startsWith("images") ? 1 : 0 };
+};
 desktop.entries = async filter => ({ items: filter.pinned ? [] : [...createdEntries, article,
-  ...(new URLSearchParams(location.search).has("statuses") ? [{ ...second, status: "ready" as const }, { ...article, id: "published", title: "已经发布的文章", status: "published" as const }] : [second])], nextOffset: null });
-desktop.entry = async id => createdEntries.find(entry => entry.id === id) ?? (id === second.id ? second : article);
+  ...(new URLSearchParams(location.search).has("statuses") ? [{ ...second, status: "ready" as const }, { ...article, id: "published", title: "已经发布的文章", status: "published" as const }] : [second])]
+  .filter(row => !filter.status || row.status === filter.status)
+  .map(row => filter.includePreview && new URLSearchParams(location.search).has("analytics")
+    ? { ...row, preview: { summary: row.summary ?? "", image: null, tags: row.tags } } : row), nextOffset: null });
+let streamedEntries: Entry[] = [];
+if (new URLSearchParams(location.search).has("infinite")) {
+  const requests: number[] = [];
+  Reflect.set(window, "timelinePageRequests", requests);
+  let failNextPage = new URLSearchParams(location.search).has("failNextPage");
+  const entries = streamedEntries = Array.from({ length: 125 }, (_, index) => ({ ...article, id: `stream-${index}`,
+    title: `流式文章 ${index + 1}`, preview: { summary: "文章摘要", image: null, tags: [] } }));
+  desktop.entries = async filter => {
+    if (filter.pinned) return { items: [], nextOffset: null };
+    const offset = filter.offset ?? 0;
+    requests.push(offset);
+    if (offset > 0 && failNextPage) { failNextPage = false; throw new Error("读取下一批失败"); }
+    const end = offset + (filter.limit ?? 60);
+    return { items: entries.slice(offset, end), nextOffset: end < entries.length ? end : null };
+  };
+}
+desktop.entry = async id => createdEntries.find(entry => entry.id === id) ?? streamedEntries.find(entry => entry.id === id) ?? (id === second.id ? second : article);
+
+if (new URLSearchParams(location.search).has("explorerRetention")) {
+  const requests: { search: boolean; offset: number; limit?: number }[] = [];
+  Reflect.set(window, "explorerRequests", requests);
+  streamedEntries = Array.from({ length: 125 }, (_, index) => ({ ...article, id: `retained-${index}`, title: `保留文章 ${index + 1}` }));
+  desktop.entries = async filter => {
+    const search = Boolean(filter.workspaceSearch);
+    const offset = filter.offset ?? 0;
+    requests.push({ search, offset, limit: filter.limit });
+    if (search && offset === 0 && Reflect.get(window, "holdSearchRefresh")) {
+      Reflect.set(window, "holdSearchRefresh", false);
+      await new Promise<void>(resolve => Reflect.set(window, "releaseSearchRefresh", resolve));
+    }
+    if (filter.pinned || filter.categoryId) return { items: [], nextOffset: null };
+    const end = offset + (filter.limit ?? 60);
+    const items = streamedEntries.slice(offset, end).map(row => search ? { ...row, searchMatches: {
+      version: row.version, indexGeneration: "retained-search", total: 1, nextOffset: null,
+      items: [{ line: 1, start: 3, text: "正文", ranges: [{ start: 0, end: 2 }], leading: false, trailing: false, before: null, after: null }],
+    } } : row);
+    return { items, nextOffset: end < streamedEntries.length ? end : null,
+      ...(search ? { search: { total: 125, clauses: [{ field: "text" as const, terms: [filter.workspaceSearch!.text] }], indexing: false, indexGeneration: "retained-search" } } : {}) };
+  };
+}
 
 let created = 0;
 desktop.create = async (kind, fields) => {

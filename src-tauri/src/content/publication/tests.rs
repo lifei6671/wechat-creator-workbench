@@ -36,6 +36,33 @@ fn authored(db: &Workspace, author: &str, key: &str) -> crate::content::Entry {
 }
 
 #[test]
+fn original_articles_are_filtered_by_independent_author_without_source_links() {
+    let db = workspace();
+    let mut originals = Vec::new();
+    for author in ["公众号甲", "公众号乙"] {
+        let mut data = fields("向量数据库检索实践", "向量检索", "https://mp.weixin.qq.com/s/original", &[]);
+        data.author = Some(author.into());
+        originals.push(db.create_entry(Kind::Article, Some(data), None).unwrap());
+    }
+    assert_eq!(db.wechat_authors().unwrap(), ["公众号乙", "公众号甲"]);
+    let mut request = input();
+    request.authors = vec!["公众号甲".into()];
+    let page = db.wechat_candidates(&request, "", false, 0).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].article.entry_id, originals[0].row.id);
+    assert_eq!(db.wechat_recommend(&request).unwrap().items.len(), 1);
+    let mut first = db.get_entry(&originals[0].row.id).unwrap();
+    first.fields.author = Some("公众号乙".into());
+    db.save_entry(&first.row.id, first.version, first.fields, SaveMode::Auto).unwrap();
+    assert_eq!(db.wechat_authors().unwrap(), ["公众号乙"]);
+    assert!(db.wechat_candidates(&request, "", false, 0).unwrap().items.is_empty());
+    first = db.get_entry(&originals[0].row.id).unwrap();
+    first.fields.author = Some(String::new());
+    db.save_entry(&first.row.id, first.version, first.fields, SaveMode::Auto).unwrap();
+    assert_eq!(db.wechat_authors().unwrap(), ["公众号乙"]);
+}
+
+#[test]
 fn exact_author_filters_accept_any_selected_author_and_do_not_invalidate_manual_items() {
     let db = workspace();
     let first = authored(&db, "Alice", "alice-capital");

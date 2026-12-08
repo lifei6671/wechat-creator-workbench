@@ -1,6 +1,6 @@
 # 微信创作工作台自托管同步服务
 
-两个入口提供同一套 HTTP 协议和 SQL 迁移，使用同一份连接信息完成首次连接、添加设备和重装接入，支持设备撤销、目录、条目、专题画布及图片工程的增量同步，以及私有素材与长正文的校验读写。
+两个入口提供同一套 HTTP 协议和 SQL 迁移，使用同一份连接信息完成首次连接、添加设备和重装接入，支持设备撤销、目录、条目、专题画布、图片工程及公众号运营分析的增量同步，以及私有素材与长正文的校验读写。
 
 ## Cloudflare
 
@@ -29,15 +29,17 @@ curl http://127.0.0.1:8787/v1/meta
 
 ## 协议和测试
 
-当前协议版本为 **3**。除 `GET /v1/meta` 外，所有 `/v1` 请求携带 `X-Sync-Protocol: 3`；缺失或版本不匹配返回 `426 unsupported_protocol`。推送正文的 `protocolVersion` 同样为 3。客户端与服务端需一起升级，已有设备令牌、实例 ID、同步世代、游标和数据继续保留。
+当前协议版本为 **4**。除 `GET /v1/meta` 外，所有 `/v1` 请求携带 `X-Sync-Protocol: 4`。缺失或版本不匹配返回 `426 unsupported_protocol`。推送正文的 `protocolVersion` 同样为 4。客户端与服务端需一起升级，已有设备令牌、实例 ID、同步世代、游标和数据继续保留。
 
 文章载荷中的 `wechatPublication` 保存推荐开关、自动或手动模式、数量覆盖、输入指纹和有序列表。共享默认配置使用独立实体 `wechat_publication_defaults/default`，载荷为 `{ "schemaVersion": 1, "recommendationCount": 5, "recommendationAuthors": [], "updatedAt": 0 }`，只接受版本化更新。作者数组支持多选精确匹配，缺失或为空时不过滤作者。同一文章或共享默认配置并发修改时保留冲突，不能将推荐列表合并为并集。推荐项只接受微信文章链接。
 
-升级前备份原数据库及私有文件，先为所有需要继续同步写入的设备安装配套新版客户端。新版客户端可连接旧服务；新服务通过 `clientPlanning: true` 协商客户端规划，拒绝旧客户端的新写入并返回 `426 client_planning_required`，保留只读拉取和已有回执查询。
+升级前备份原数据库及私有文件，在同一维护窗口升级同步服务和各设备客户端。协议 3 客户端需升级后恢复同步。协议 4 客户端使用既有的 `clientPlanning` 和幂等回执流程。
+
+运营分析通过 `analytics_account`、`analytics_publication`、`analytics_publication_month` 和 `analytics_account_month` 实体同步。实体包含公众号档案、发布关联、有效统计、候选和来源标识。原始 XLS/XLSX 留在原目录，下载路径和目录监听设置由本机使用。
 
 在维护窗口停止旧服务的同步写入与图片回收，按顺序应用全部未执行迁移，包括 `0015_client_planned_sync.sql`，再启动匹配的新服务。0015 移除旧服务使用的业务视图及触发器，不能在旧服务仍处理请求时单独应用。VPS 沿用原持久化目录，由新服务启动时执行迁移。不要清库、重新认领、更换实例或直接回滚到不支持新迁移的旧服务。
 
-下述业务关系和图片身份约束由新版客户端规划校验；云端负责认证、快照与实体版本的原子核对、增量记录及清理协调。提交声明、快照冲突和重试约定见[客户端规划同步](../../docs/client-planned-sync.md)。
+下述业务关系和图片身份约束由新版客户端规划校验；云端负责认证、快照与实体版本的原子核对、增量记录及清理协调。提交声明、快照冲突和重试约定见[客户端规划同步](../../docs/2026-12-03-client-planned-sync.md)。
 
 图片草稿使用 `image_project` 实体，成品使用不可变的 `image_render` 实体。场景只保存素材 ID 及排版数据，不包含本机路径、视口或图片 Base64。每个场景最多 100 张图层、384 KiB；场景依赖包括画板外图片和背景。成品、素材及正文可在同一原子组提交。工程来源文章可以已被删除，成品仍按冻结快照恢复；工程墓碑保留依赖和快照。修改已存在成品或替换其图片字节会整组拒绝。已被工程或成品引用的原图与背景也保持原字节身份，不能改写哈希、字节数、格式、尺寸、类型和来源键；名称及保留标记可更新。违反资产身份约束时返回 `image_asset_immutable`，不写入该操作的回执或任何实体。
 
@@ -98,7 +100,7 @@ npm run recovery:cloudflare -- DEVICE_ID
 
 ## 图片旧版本自动清理
 
-新版服务通过协议 3 的 `imageVersionGc: 1` 可选能力协调旧成品回收。Cloudflare 先在原 D1 应用 `0010_image_version_gc.sql`，再部署匹配代码；继续使用原 R2、实例及密钥。Node 沿用原持久化目录。不要使用桶级年龄规则删除文章图片。
+服务通过 `imageVersionGc: 1` 可选能力协调旧成品回收。Cloudflare 先在原 D1 应用 `0010_image_version_gc.sql`，再部署匹配代码。继续使用原 R2、实例及密钥。Node 沿用原持久化目录。文章图片由同步服务协调清理。
 
 所有未撤销客户端均须支持该能力，并完成完整引用检查与持久屏障确认。离线或旧版设备会阻止远端删除，不以等待天数代替确认。原图、实际引用、最近版本、发布/外发及历史用途不明的对象继续保留。
 
@@ -106,7 +108,7 @@ npm run recovery:cloudflare -- DEVICE_ID
 
 发生退休后，完整重建应使用新版客户端；不要回滚到不识别物理映射的旧服务端。旧客户端不能确认清理能力，也不能向当前要求客户端规划的服务提交新写入。
 
-详见[实施说明](../../docs/image-version-cleanup-implementation.md)与[验收记录](../../docs/image-version-cleanup-validation.md)。自动验收只使用隔离数据库、目录、R2 绑定和本进程 S3 测试服务，不接触生产文章图片。
+详见[实施说明](../../docs/2026-12-03-image-version-cleanup-implementation.md)与[验收记录](../../docs/2026-12-03-image-version-cleanup-validation.md)。自动验收只使用隔离数据库、目录、R2 绑定和本进程 S3 测试服务，不接触生产文章图片。
 
 ## 客户端规划与本地验收
 
@@ -133,4 +135,4 @@ Windows 上独立采集本地 workerd 进程的 CPU、生命周期 RSS 及并发
 
 固定负载保持 60 秒 workerd CPU、512 MiB 单进程生命周期 RSS、768 MiB 并发采样 RSS 预算；长模式 CPU 预算为 230.4 秒。每日预算保持 400 万行读取、8 万行写入、8 万次 Worker 请求、512 MiB 元数据及 256 MiB 正文传输。HTTP p99 小于 1 秒，Worker 独立采样堆内存小于 96 MiB。进程指标包含本地 D1/R2 和启动开销，不能当作生产 Worker 计费 CPU 或 isolate 内存。
 
-具体命令、数据关系、资源预算、查询计划及每日累计用量模型见[性能与资源验收](../../docs/client-planned-sync-validation.md)，本地运行时配置与生命周期内存测量见[workerd 内存定位](../../docs/workerd-rss-investigation.md)。
+具体命令、数据关系、资源预算、查询计划及每日累计用量模型见[性能与资源验收](../../docs/2026-12-03-client-planned-sync-validation.md)，本地运行时配置与生命周期内存测量见[workerd 内存定位](../../docs/2026-12-03-workerd-rss-investigation.md)。

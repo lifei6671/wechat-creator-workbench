@@ -268,12 +268,12 @@ test("Workers + local D1/R2 bindings", { timeout: 120_000 }, async (t) => {
     const { pageBytes, credentials, retainedHash } = await runContract(base, value);
     t.diagnostic("UTF-8 pull response bytes: " + pageBytes);
     const check = async error => {
-      const response = await fetch(base + "/v1/sync/diagnostics", { headers: { ...credentials, "X-Sync-Protocol": "3" } });
+      const response = await fetch(base + "/v1/sync/diagnostics", { headers: { ...credentials, "X-Sync-Protocol": "4" } });
       assert.equal(response.status, 200);
       const result = await response.json();
       assert.equal(result.validationRequired,true);
       assert.ok(result.entities.some(entity=>entity.entityId==='private-image'));
-      const bytes=await fetch(base+'/v1/blobs/'+retainedHash,{headers:{...credentials,'X-Sync-Protocol':'3'}});
+      const bytes=await fetch(base+'/v1/blobs/'+retainedHash,{headers:{...credentials,'X-Sync-Protocol':'4'}});
       if(error==='blob_object_missing'){assert.equal(bytes.status,503);assert.equal((await bytes.json()).error,'blob_unavailable');}
       else {
         let rejected=false;try{const body=Buffer.from(await bytes.arrayBuffer());rejected=createHash('sha256').update(body).digest('hex')!==retainedHash;}catch{rejected=true;}

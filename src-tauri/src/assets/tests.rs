@@ -529,13 +529,12 @@ async fn hosted_webp_fallback_uses_its_own_digest_and_extension() {
                 .export_markdown_file(&db, &format!("![图片](asset://{id})"), &path)
                 .await
                 .unwrap();
-            server.await.unwrap();
-            let name = format!("assets/{}.webp", file.hash.as_deref().unwrap());
+            server.abort();
             assert_eq!(
                 std::fs::read_to_string(path).unwrap(),
-                format!("![图片]({name})")
+                format!("![图片]({url})")
             );
-            assert_eq!(std::fs::read(folder.path().join(name)).unwrap(), hosted);
+            assert!(!folder.path().join(format!("assets/{}.webp", file.hash.as_deref().unwrap())).exists());
             continue;
         }
         let downloaded = media.read_file(&db, &file).await;
@@ -1208,6 +1207,16 @@ async fn imported_markdown_queues_remote_and_local_images_and_preserves_unavaila
 }
 
 #[tokio::test]
+async fn dropped_markdown_keeps_unavailable_local_images_and_does_not_require_remote_services() {
+    let (_folder, db, assets) = setup();
+    let markdown = "![本地](images/a.png)\n![重复](images/a.png)\n![外链](https://example.com/a.png)\n![已有](asset://existing)";
+    let (body, unavailable) = assets.import_dropped_markdown_images(&db, markdown).await.unwrap();
+    assert_eq!(body, markdown);
+    assert_eq!(unavailable, 1);
+    assert!(assets.library(&db, 0).unwrap().items.is_empty());
+}
+
+#[tokio::test]
 async fn automatic_link_import_returns_local_images_without_waiting_for_upload() {
     let (_folder, db, mut assets) = setup();
     image_profile(&db);
@@ -1298,6 +1307,71 @@ fn asset_library_pages_are_disjoint_and_out_of_range_clamps_to_last_page() {
             .collect::<Vec<_>>(),
         ["asset-2", "asset-1", "asset-0"]
     );
+}
+
+#[test]
+fn asset_library_search_finds_related_articles_and_keeps_queries_read_only_and_bounded() {
+    use rusqlite::{StatementStatus, named_params};
+    let (_folder, db, assets) = setup();
+    db.write(|tx| {
+        let mut insert = tx.prepare("INSERT INTO assets(id,kind,created_at,name) VALUES(?1,'original',?2,?3)")?;
+        for index in 0..3_000 {
+            insert.execute(params![format!("asset-{index}"), index, if index == 2_999 { "Cover.PNG" } else { "公众号图片" }])?;
+        }
+        for index in 0..300 {
+            tx.execute("INSERT INTO entries(id,kind,title,content_md,status,created_at,updated_at)
+                VALUES(?1,'article',?2,?3,'draft',0,0)", params![format!("article-{index}"),
+                if index == 0 { "拍摄计划".to_owned() } else { format!("写作笔记 {index}") },
+                format!("{}\n![素材](asset://asset-{index})", "真实正文段落。".repeat(150))])?;
+            tx.execute("INSERT INTO entry_assets VALUES(?1,?2)", params![format!("article-{index}"),format!("asset-{index}")])?;
+        }
+        for index in 1..51 {
+            tx.execute("INSERT INTO entry_assets VALUES('article-0',?1)", [format!("asset-{index}")])?;
+        }
+        tx.execute_batch("INSERT INTO collections(id,title,created_at,updated_at) VALUES('topic','图片专题',0,0);
+            INSERT INTO collection_nodes(id,collection_id,kind,asset_id,created_at,updated_at)
+            VALUES('screenshot','topic','image','asset-2998',0,0);")?;
+        Ok(())
+    }).unwrap();
+    let before = db.read(|conn| Ok(conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?)).unwrap();
+    let first = assets.library_search(&db, 0, " 拍摄计划 ").unwrap();
+    assert_eq!(first.items.len(), 48);
+    assert!(first.has_next);
+    let last = assets.library_search(&db, 99, "拍摄计划").unwrap();
+    assert_eq!(last.page, 1);
+    assert_eq!(last.items.len(), 3);
+    assert!(assets.library_search(&db, 0, "不存在的名称").unwrap().items.is_empty());
+    assert_eq!(assets.library_search(&db, 0, "cover.png").unwrap().items[0].id, "asset-2999");
+    assert_eq!(assets.library_search(&db, 0, "公众号图片").unwrap().items[0].id, "asset-2997");
+    let detail = assets.detail(&db, "asset-0").unwrap().unwrap();
+    assert_eq!(detail.references, ["拍摄计划"]);
+    let mut durations = Vec::new();
+    for _ in 0..20 {
+        let start = std::time::Instant::now();
+        assets.library_search(&db, 0, "拍摄计划").unwrap();
+        durations.push(start.elapsed().as_micros());
+    }
+    durations.sort_unstable();
+    db.read(|conn| {
+        let sql = format!("{ASSET_ROW_QUERY} {ASSET_LIBRARY_FILTER} AND {ASSET_LIBRARY_SEARCH} ORDER BY a.created_at DESC,a.id DESC LIMIT :limit OFFSET :offset");
+        let parameters = named_params! { ":profile": Option::<String>::None, ":ids": "[]", ":hashes": "[]", ":search": "拍摄计划", ":limit": 48, ":offset": 0 };
+        let plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(parameters, |row| row.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query = conn.prepare(&sql)?;
+        let rows = query.query_map(parameters, AssetRow::from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 48);
+        let scans = query.get_status(StatementStatus::FullscanStep);
+        let steps = query.get_status(StatementStatus::VmStep);
+        assert!(scans < 15_000, "query scanned {scans} rows for 3,000 assets and 300 articles");
+        assert!(steps < 200_000, "query used {steps} VM steps");
+        let (body_chars, body_bytes) = conn.query_row("SELECT SUM(length(content_md)),SUM(length(CAST(content_md AS BLOB))) FROM entries", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        assert_eq!(conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?, before);
+        eprintln!("asset search: assets=3000 articles=300 body_chars={body_chars} body_bytes={body_bytes} runs=20 p50_us={} p95_us={} select_rows={} select_runs={} fullscan_steps={} vm_steps={} stmt_bytes={} writes=0 plan={plan:?}",
+            durations[10],durations[18],rows.len(),query.get_status(StatementStatus::Run),scans,steps,query.get_status(StatementStatus::MemUsed));
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -1583,6 +1657,92 @@ fn shared_markdown_samples_count_only_actual_images() {
 }
 
 #[tokio::test]
+async fn markdown_export_preserves_remote_links_including_cached_images() {
+    let (folder, db, assets) = setup();
+    image_profile(&db);
+    let cached = assets.import(&db, "缓存.png", &png()).unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at) SELECT sha256,'test-images','cached.png',?1,1 FROM assets WHERE id=?2",
+            params!["https://images.example.test/cached.png?size=large", cached],
+        )?;
+        tx.execute("INSERT INTO asset_urls SELECT public_url,sha256,storage_profile_id FROM asset_locations", [])?;
+        Ok(())
+    }).unwrap();
+    let markdown = "![缓存](https://images.example.test/cached.png?size=large#detail \"说明\")\n\n![外链][remote]\n\n[remote]: https://other.example.test/image.png \"远程图片\"\n\n<img src=\"https://other.example.test/inline.png\">";
+    let directory = folder.path().join("export");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("article.md");
+    assets.export_markdown_file(&db, markdown, &path).await.unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), markdown);
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn markdown_export_uses_hosted_urls_and_copies_only_local_images() {
+    let (folder, db, assets) = setup();
+    image_profile(&db);
+    let hosted = assets.import(&db, "图床.png", &png()).unwrap();
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(3, 2).write_to(&mut bytes, ImageFormat::Png).unwrap();
+    let local_bytes = bytes.into_inner();
+    let local = assets.import(&db, "本地.png", &local_bytes).unwrap();
+    let public = "https://cdn.example.test/hosted.png";
+    let (hosted_file, local_name) = db.write(|conn| {
+        let hosted_file = by_id(conn, &hosted)?;
+        conn.execute(
+            "INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at) VALUES (?1,'test-images','hosted.png',?2,1)",
+            params![hosted_file.hash, public],
+        )?;
+        Ok((hosted_file, assets.export_name(conn, &by_id(conn, &local)?)?))
+    }).unwrap();
+    std::fs::remove_file(assets.root.join(hosted_file.path.unwrap())).unwrap();
+    let markdown = format!("![图床][hosted]\n\n[hosted]: asset://{hosted} \"图床说明\"\n\n<img src='asset://{hosted}'>\n\n![本地](asset://{local})");
+    let directory = folder.path().join("export");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("article.md");
+    assets.export_markdown_file(&db, &markdown, &path).await.unwrap();
+    let exported = std::fs::read_to_string(path).unwrap();
+    assert!(exported.contains(&format!("![图床]({public} \"图床说明\")")));
+    assert!(exported.contains(&format!("[hosted]: {public} \"图床说明\"")));
+    assert!(exported.contains(&format!("<img src='{public}'>")));
+    assert!(exported.contains(&format!("![本地](assets/{local_name})")));
+    assert_eq!(std::fs::read(directory.join("assets").join(local_name)).unwrap(), local_bytes);
+    assert_eq!(std::fs::read_dir(directory.join("assets")).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn markdown_export_escapes_hosted_urls_for_markdown_and_html() {
+    let (folder, db, assets) = setup();
+    image_profile(&db);
+    let hosted = assets.import(&db, "图床.png", &png()).unwrap();
+    let public = db.read(|conn| {
+        Ok(Profile::active(conn)?.unwrap().target.public_url("owner's)/image&copy;.png"))
+    }).unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at) SELECT sha256,'test-images',?1,?2,1 FROM assets WHERE id=?3",
+            params!["owner's)/image&copy;.png", public, hosted],
+        )?;
+        Ok(())
+    }).unwrap();
+    let markdown = format!("![图床](asset://{hosted})\n\n![引用][hosted]\n\n[hosted]: asset://{hosted}\n\n<img src='asset://{hosted}'>\n\n<img src=\"asset://{hosted}\">");
+    let path = folder.path().join("article.md");
+    assets.export_markdown_file(&db, &markdown, &path).await.unwrap();
+    let exported = std::fs::read_to_string(path).unwrap();
+    let images = references::images(&exported);
+    assert_eq!(images.len(), 4);
+    assert!(images.iter().all(|image| match image {
+        references::Image::Markdown { url, .. } => url == &public,
+        references::Image::Html(parts) => {
+            let images = references::html_images(&exported, parts).unwrap();
+            images.len() == 1 && images[0].url == public
+        }
+    }));
+    assert!(exported.contains("[hosted]: https://cdn.example.test/owner's\\)/image&amp;copy;.png"));
+}
+
+#[tokio::test]
 async fn repeated_import_keeps_one_file_and_exports_one_copy() {
     let (dir, db, assets) = setup();
     let bytes = png();
@@ -1633,6 +1793,32 @@ async fn repeated_import_keeps_one_file_and_exports_one_copy() {
     assert!(markdown.contains("![二](assets/"));
     assert!(markdown.contains("\n> <img\n> src='assets/"));
     assert!(!markdown.contains("src='asset://"));
+    let imported = crate::content::markdown::parse(&markdown, "article").unwrap().create(&db, None).unwrap();
+    assert_eq!(serde_json::to_value(imported).unwrap()["title"], "测试");
+}
+
+#[tokio::test]
+async fn markdown_metadata_file_roundtrip_preserves_properties_and_local_images_offline() {
+    let (folder, db, assets) = setup();
+    let image = assets.import(&db, "图片.png", &png()).unwrap();
+    let input = format!("---\ntitle: 元数据标题\nauthor: 作者\ntags: [甲, 乙]\nsummary: '![属性中的字面文本](asset://{image})'\n截止: 2026-12-07\n---\n# 正文标题\n\n![图](asset://{image})\n");
+    let original = crate::content::markdown::parse(&input, "filename").unwrap().create(&db, None).unwrap();
+    let id = serde_json::to_value(&original).unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, markdown) = db.export_markdown(&id).unwrap();
+    let path = folder.path().join("article.md");
+    assets.export_markdown_file(&db, &markdown, &path).await.unwrap();
+    let output = std::fs::read_to_string(&path).unwrap();
+    let mut document = crate::content::markdown::parse(&output, "renamed").unwrap();
+    assert!(document.body().contains("assets/"));
+    let (body, unavailable) = assets.import_markdown_images(&db, document.body(), folder.path()).await.unwrap();
+    assert_eq!(unavailable, 0);
+    document.set_body(body);
+    let imported = document.create(&db, None).unwrap();
+    let before = serde_json::to_value(original).unwrap();
+    let after = serde_json::to_value(imported).unwrap();
+    for field in ["title", "author", "tags", "summary", "customProperties", "contentMd"] {
+        assert_eq!(before[field], after[field], "{field}");
+    }
 }
 
 #[test]

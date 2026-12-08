@@ -26,6 +26,7 @@ const cases = [
   "claim_join_and_reconnect_using_real_service",
   "articles_and_private_images_between_workspaces",
   "canvases_between_workspaces",
+  "analytics_between_workspaces_after_sync_outage",
   "first_join_merges_two_populated_workspaces",
   "blob_group_receipt_survives_response_loss_and_device_reregistration",
   "recover_only_device_into_fresh_workspace",
@@ -51,9 +52,19 @@ for (const testName of selected) {
   let uploadSyncOffline = 0, uploadLegacyServer = false;
   let pauseRegistrationHash = null, registrationWaiting = false, releaseRegistration;
   let staleCheckpoint = false;
-  let pauseDelete=false,deleteWaiting=false,releaseDelete,failNextHead=false;
+  let analyticsFailure = 0;
+  let pauseDelete=false,deleteWaiting=false,releaseDelete,headFailures=0;
   const fetch = async request => {
     const path=new URL(request.url).pathname;
+    if (testName === "analytics_between_workspaces_after_sync_outage") {
+      if (path === "/__test/analytics-outage") {
+        analyticsFailure = Number(new URL(request.url).searchParams.get("status"));
+        return new Response(null, { status: 204 });
+      }
+      if (analyticsFailure && path.startsWith("/v1/")) {
+        return Response.json({ error: "test_outage" }, { status: analyticsFailure });
+      }
+    }
     if(path==='/__test/legacy-public-restoration') {
       legacyRestoreMode=true;loseLegacyReceipt=true;const {jobId}=await request.json();
       await db.batch([["UPDATE image_gc_jobs SET state='retired' WHERE id=?",jobId]]);return new Response(null,{status:204});
@@ -133,7 +144,7 @@ for (const testName of selected) {
       }
       if(path==="/__test/gc-expiry-status") {const [jobs]=await db.batch([["SELECT id,state FROM image_gc_jobs ORDER BY created_at,id"]]);return Response.json(jobs);}
       if(path==="/__test/gc-s3-due") {await db.batch([["UPDATE image_gc_copies SET due_at=0 WHERE state='waiting'"]]);return new Response(null,{status:204});}
-      if(path==="/__test/gc-s3-fail-next-head") {failNextHead=true;return new Response(null,{status:204});}
+      if(path==="/__test/gc-s3-fail-heads") {headFailures=3;return new Response(null,{status:204});}
       if(path==="/__test/gc-s3-pause") {pauseDelete=true;return new Response(null,{status:204});}
       if(path==="/__test/gc-s3-status") return Response.json({deleteWaiting,objects:objects.size});
       if(path==="/__test/gc-s3-release") {releaseDelete?.();return new Response(null,{status:204});}
@@ -142,11 +153,14 @@ for (const testName of selected) {
         if(request.method==="PUT") {
           uploadStats.puts++;
           const bytes=Buffer.from(await request.arrayBuffer());
+          if(request.headers.get("if-none-match")==="*"&&objects.has(key)) {
+            return new Response('<Error><Code>PreconditionFailed</Code></Error>',{status:412});
+          }
           const headers={"Content-Length":String(bytes.length),ETag:'"'+createHash("sha256").update(bytes).digest("hex")+'"',"Content-Type":request.headers.get("content-type")??"application/octet-stream"};
           for(const [name,value] of request.headers) if(name.startsWith("x-amz-meta-")) headers[name]=value;
           objects.set(key,{bytes,headers});return new Response(null,{status:200,headers:{ETag:headers.ETag}});
         }
-        if(request.method==="HEAD"&&failNextHead){failNextHead=false;return new Response(null,{status:503});}
+        if(request.method==="HEAD"&&headFailures>0){headFailures--;return new Response(null,{status:503});}
         const object=objects.get(key);
         if(!object) return new Response(request.method==="HEAD"?null:'<Error><Code>NoSuchKey</Code></Error>',{status:404});
         if(request.method==="DELETE") {

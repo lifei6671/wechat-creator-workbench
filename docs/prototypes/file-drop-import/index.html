@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>文件拖入导入交互原型</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      color-scheme: light;
+      --gray-1:#fcfcfd; --gray-2:#f9f9fb; --gray-3:#f0f0f3; --gray-6:#d9d9e0; --gray-8:#b9bbc6; --gray-11:#60646c; --gray-12:#1c2024;
+      --sand-2:#f9f9f8; --sand-4:#e9e8e6; --indigo-3:#e9edff; --indigo-7:#a7b5f9; --indigo-11:#3a5bc7; --red-11:#ce2c31;
+      --green-3:#e6f6eb; --green-11:#218358;
+    }
+    :root[data-theme="dark"] {
+      color-scheme:dark;
+      --gray-1:#111113; --gray-2:#18191b; --gray-3:#212225; --gray-6:#363a3f; --gray-8:#5a6169; --gray-11:#b0b4ba; --gray-12:#edeef0;
+      --sand-2:#191918; --sand-4:#2a2a28; --indigo-3:#182449; --indigo-7:#3e63dd; --indigo-11:#9eb1ff; --red-11:#ff9592;
+      --green-3:#132d21; --green-11:#3dd68c;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; color:var(--gray-12); background:var(--gray-3); font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif; }
+    button { font:inherit; color:inherit; cursor:pointer; background:none; border:0; }
+    button:focus-visible { outline:2px solid var(--indigo-11); outline-offset:-2px; }
+    svg { width:16px; height:16px; flex:none; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+    [hidden] { display:none!important; }
+    .demo { height:104px; padding:16px 24px; display:flex; align-items:center; gap:24px; }
+    .demo h1 { font-size:16px; margin:0 0 4px; font-weight:600; }
+    .demo p { margin:0; font-size:12px; color:var(--gray-11); }
+    .sources { display:flex; gap:8px; margin-left:auto; }
+    .sample,.demo-control { height:32px; padding:0 12px; display:flex; gap:8px; align-items:center; border:.5px solid var(--gray-8); border-radius:4px; background:var(--gray-1); white-space:nowrap; }
+    .sample { cursor:grab; touch-action:none; user-select:none; }
+    .sample:active { cursor:grabbing; }
+    .demo-control { font-size:12px; }
+    .app { height:calc(100vh - 128px); min-height:520px; margin:0 24px 24px; display:flex; flex-direction:column; background:var(--gray-1); border:.5px solid var(--gray-8); border-radius:6px; overflow:hidden; }
+    .workspace { display:flex; flex:1; min-height:0; }
+    .navigation { width:248px; flex:none; display:flex; flex-direction:column; border-right:.5px solid var(--gray-6); background:var(--sand-2); }
+    .chrome { height:40px; display:flex; align-items:center; gap:4px; flex:none; padding:0 8px; border-bottom:.5px solid var(--gray-6); background:var(--sand-2); }
+    .icon-button { width:30px; height:30px; border-radius:4px; display:grid; place-items:center; color:var(--gray-11); }
+    .icon-button:hover,.icon-button[aria-pressed="true"] { background:var(--sand-4); color:var(--gray-12); }
+    .spacer { flex:1; }
+    .tools { height:40px; display:flex; gap:12px; align-items:center; justify-content:center; }
+    .directory { flex:1; min-height:0; overflow:auto; position:relative; padding:0 8px 40px; }
+    .section-label { height:32px; display:flex; align-items:center; padding:0 8px; font-size:12px; font-weight:600; color:var(--gray-11); }
+    .folder { display:flex; align-items:center; gap:8px; padding:0 8px; height:34px; width:100%; text-align:left; border-radius:4px; position:relative; }
+    .folder:hover { background:var(--sand-4); }
+    .folder[aria-current="true"] { background:var(--sand-4); }
+    .folder .chevron { width:12px; height:12px; }
+    .folder.child { padding-left:28px; }
+    .folder .count { color:var(--gray-11); font-size:12px; margin-left:auto; }
+    .directory-note { display:flex; align-items:center; gap:8px; margin-left:48px; height:32px; font-size:14px; }
+    .directory-note svg { color:var(--gray-11); width:14px; height:14px; }
+    .tag-label { margin-top:24px; }
+    .tag { display:flex; gap:8px; align-items:center; padding:6px 28px; color:var(--gray-11); }
+    .timeline { width:416px; flex:none; min-width:0; display:flex; flex-direction:column; border-right:.5px solid var(--gray-6); position:relative; background:var(--gray-1); }
+    .timeline .chrome { justify-content:flex-end; }
+    .heading { height:40px; display:flex; gap:8px; align-items:center; padding:0 20px; font-weight:600; }
+    .heading .icon-button { margin-left:auto; }
+    .timeline-body { flex:1; min-height:0; overflow:auto; padding:0 8px 32px; position:relative; }
+    .group-title { padding:12px 12px 4px; font-size:12px; font-weight:600; color:var(--gray-11); }
+    .entry { margin:4px 0; padding:12px; border-radius:4px; }
+    .entry.selected { background:var(--gray-3); }
+    .entry strong { display:block; font-weight:600; }
+    .entry p { margin:6px 0 8px; color:var(--gray-11); font-size:12px; line-height:1.7; }
+    .entry .meta { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--gray-11); }
+    .entry .state { border:.5px solid var(--gray-8); border-radius:3px; padding:0 4px; }
+    .error { height:34px; flex:none; margin:0; padding:6px 12px; overflow:auto; color:var(--red-11); font-size:12px; }
+    .editor { flex:1; min-width:0; display:flex; flex-direction:column; }
+    .tab { background:var(--gray-1); padding:0 12px; height:40px; display:flex; align-items:center; gap:8px; border-inline:.5px solid var(--gray-6); margin-left:-8px; }
+    .tab span { max-width:240px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+    .path { height:42px; padding:0 24px; display:flex; align-items:center; color:var(--gray-11); font-size:12px; border-bottom:.5px solid var(--gray-6); }
+    .article { width:100%; max-width:780px; margin:0 auto; padding:40px 48px; overflow:auto; }
+    .article h2 { font-size:16px; font-weight:600; margin:0 0 24px; }
+    .article p { font-size:16px; line-height:1.9; margin:16px 0; white-space:pre-wrap; }
+    .article .subheading { font-weight:600; margin-top:32px; }
+    .status { height:32px; padding:0 12px; display:flex; align-items:center; gap:12px; flex:none; border-top:.5px solid var(--gray-6); font-size:12px; color:var(--gray-11); }
+    .status svg { width:14px; height:14px; }
+    .import-status { display:flex; align-items:center; gap:6px; color:var(--indigo-11); }
+    [data-drop-active] { outline:.5px solid var(--indigo-7); outline-offset:-1px; background:var(--indigo-3)!important; }
+    .folder[data-drop-active] { color:var(--indigo-11); }
+    .ghost { position:fixed; z-index:10; pointer-events:none; top:0; left:0; max-width:272px; min-width:200px; padding:8px 12px; border:.5px solid var(--indigo-7); border-radius:6px; background:var(--gray-1); }
+    .ghost-line { display:flex; align-items:center; gap:8px; }
+    .ghost-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .ghost-target { margin-top:3px; font-size:12px; color:var(--indigo-11); }
+    .ghost[data-valid="false"] { border-color:var(--gray-8); }
+    .ghost[data-valid="false"] .ghost-target { color:var(--gray-11); }
+    .plus { margin-left:auto; width:16px; height:16px; display:grid; place-items:center; border-radius:50%; font-size:14px; color:var(--green-11); background:var(--green-3); }
+    .spinner { animation:spin 800ms linear infinite; }
+    @keyframes spin { to { transform:rotate(360deg); } }
+    @media(prefers-reduced-motion:reduce) { .spinner { animation:none; } }
+    @media(max-width:1120px) { .demo { gap:12px; } .demo p { max-width:300px; } .navigation { width:220px; } .timeline { width:360px; } .article { padding:32px; } .sample { padding:0 8px; } }
+    @media(max-width:900px) { .sources { flex-wrap:wrap; justify-content:flex-end; } .demo { height:128px; } .app { height:calc(100vh - 152px); } .timeline { width:320px; } .article { padding:24px; } }
+  </style>
+</head>
+<body>
+  <svg hidden><defs>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2Z"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="tag" viewBox="0 0 24 24"><path d="m20 13-7 7a2 2 0 0 1-3 0L2 12V2h10l8 8a2 2 0 0 1 0 3Z"/><path d="M7 7h.01"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="panel" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></symbol>
+    <symbol id="loader" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-8-8"/></symbol>
+  </defs></svg>
+  <header class="demo">
+    <div><h1>文件拖入导入</h1><p>拖动示例或电脑里的文件。原型仅在本页展示，不写入工作区。</p></div>
+    <div class="sources" aria-label="原型示例文件">
+      <button class="sample" data-sample="md" aria-label="拖动或点击导入 写作素材.md"><svg><use href="#file"/></svg>写作素材.md</button>
+      <button class="sample" data-sample="txt" aria-label="拖动或点击导入 灵感记录.txt"><svg><use href="#file"/></svg>灵感记录.txt</button>
+      <button class="sample" data-sample="batch" aria-label="拖动或点击导入 两个示例文件"><svg><use href="#layers"/></svg>2 个文件</button>
+      <button class="demo-control" id="theme">深色</button>
+      <button class="demo-control" id="reset">重置</button>
+    </div>
+  </header>
+  <main class="app" aria-label="工作台交互原型">
+    <div class="workspace">
+      <aside class="navigation">
+        <nav class="chrome" aria-label="工作区导航">
+          <button class="icon-button" id="folders-view" aria-label="内容目录" aria-pressed="false"><svg><use href="#folder"/></svg></button>
+          <button class="icon-button" id="timeline-view" aria-label="文章时间流" aria-pressed="true"><svg><use href="#list"/></svg></button>
+          <span class="icon-button" aria-hidden="true"><svg><use href="#search"/></svg></span>
+          <span class="icon-button" aria-hidden="true"><svg><use href="#image"/></svg></span>
+          <span class="spacer"></span><span class="icon-button" aria-hidden="true"><svg><use href="#panel"/></svg></span>
+        </nav>
+        <div class="tools" aria-hidden="true"><span class="icon-button"><svg><use href="#file"/></svg></span><span class="icon-button"><svg><use href="#folder"/></svg></span><span class="icon-button"><svg><use href="#more"/></svg></span></div>
+        <div class="directory" id="directory" data-drop="root">
+          <div class="section-label">目录</div>
+          <button class="folder" data-folder="root" data-drop="root"><svg class="chevron"><use href="#chevron"/></svg><svg><use href="#folder"/></svg>根目录<span class="count">3</span></button>
+          <button class="folder" data-folder="writing" data-drop="writing" aria-current="true"><svg class="chevron"><use href="#chevron"/></svg><svg><use href="#folder"/></svg>写作素材<span class="count">8</span></button>
+          <button class="folder child" data-folder="ideas" data-drop="ideas"><svg class="chevron"><use href="#chevron"/></svg><svg><use href="#folder"/></svg>选题灵感<span class="count">4</span></button>
+          <div class="folder-entries" data-entries="ideas" hidden></div>
+          <div class="folder-entries" data-entries="writing" hidden></div>
+          <button class="folder" data-folder="reference" data-drop="reference"><svg class="chevron"><use href="#chevron"/></svg><svg><use href="#folder"/></svg>参考资料<span class="count">6</span></button>
+          <div class="folder-entries" data-entries="reference" hidden></div>
+          <div id="root-entries" hidden></div>
+          <div class="section-label tag-label">标签</div>
+          <div class="tag" data-drop="invalid"><svg><use href="#tag"/></svg>公众号</div>
+          <div class="tag" data-drop="invalid"><svg><use href="#tag"/></svg>无标签</div>
+        </div>
+        <p class="error" id="directory-error" role="alert"></p>
+      </aside>
+      <section class="timeline" id="timeline">
+        <div class="chrome"><span class="icon-button" aria-hidden="true"><svg><use href="#panel"/></svg></span></div>
+        <div class="heading"><svg><use href="#folder"/></svg><span id="timeline-title">写作素材</span><span class="icon-button" aria-hidden="true"><svg><use href="#layers"/></svg></span></div>
+        <div class="timeline-body" id="timeline-body" data-drop="current">
+          <div class="group-title">今天</div><div id="imported-timeline"></div>
+          <article class="entry selected"><strong>把灵感变成一篇文章</strong><p>先记下问题和观察，再把零散素材整理成一条清晰的写作线索。</p><div class="meta"><span class="state">草稿</span><time>10:24</time></div></article>
+          <article class="entry"><strong>这一周值得继续写的三个选题</strong><p>整理读者留言，留下可以展开的细节。</p><div class="meta"><span class="state">待发布</span><time>09:16</time></div></article>
+          <div class="group-title">昨天</div>
+          <article class="entry"><strong>持续记录的小习惯</strong><p>给每条记录一个能重新找到它的位置。</p><div class="meta"><span class="state">已发布</span><time>12月2日</time></div></article>
+        </div>
+        <p class="error" id="timeline-error" role="alert"></p>
+      </section>
+      <section class="editor" aria-label="文章编辑区">
+        <div class="chrome"><div class="tab"><svg><use href="#file"/></svg><span id="tab-title">把灵感变成一篇文章</span><span aria-hidden="true">×</span></div><span class="spacer"></span><span class="icon-button" aria-hidden="true"><svg><use href="#plus"/></svg></span></div>
+        <div class="path" id="editor-path">写作素材 / 把灵感变成一篇文章</div>
+        <article class="article"><h2 id="article-title">把灵感变成一篇文章</h2><div id="article-body"><p>有时，一篇文章从一句随手记下的话开始。</p><p>把散落在不同地方的想法集中起来，给它们一个合适的位置。下次开始写作时，就能更快找到需要的素材。</p><p class="subheading">给素材留一个入口</p><p>收集之后，继续整理、补充和写作，让记录慢慢长成自己的表达。</p></div></article>
+      </section>
+    </div>
+    <footer class="status"><svg><use href="#search"/></svg><span>命令面板</span><span class="import-status" id="progress" role="status" aria-live="polite"></span><span class="spacer"></span><span>已保存</span><span>142 字</span><span>草稿</span></footer>
+  </main>
+  <div class="ghost" id="ghost" hidden aria-hidden="true"><div class="ghost-line"><svg><use href="#file"/></svg><span class="ghost-name" id="ghost-name"></span><span class="plus" id="ghost-plus">+</span></div><div class="ghost-target" id="ghost-target"></div></div>
+  <script>
+    const $ = selector => document.querySelector(selector);
+    const labels = { root:'根目录', writing:'写作素材', ideas:'选题灵感', reference:'参考资料' };
+    const samples = {
+      md:new File(['# 写作素材\n\n把今天遇到的问题、读者的反馈和一闪而过的念头记下来。\n\n## 可以继续展开\n\n- 一个具体的观察\n- 一个值得回答的问题'], '写作素材.md', {type:'text/markdown'}),
+      txt:new File(['今天的灵感：写一篇关于持续记录的文章。\n\n先写下最想表达的一句话，再补充真实的例子。'], '灵感记录.txt', {type:'text/plain'})
+    };
+    let current = 'writing', view = 'timeline', highlight = null, gesture = null, busy = false, nativeDrag = false;
+    const imported = [];
+    function icon(name) { const svg = document.createElementNS('http://www.w3.org/2000/svg','svg'); const use = document.createElementNS(svg.namespaceURI,'use'); use.setAttribute('href','#'+name); svg.append(use); return svg; }
+    function targetAt(x,y) {
+      const node = document.elementFromPoint(x,y)?.closest('[data-drop]');
+      if (!node || node.dataset.drop === 'invalid') return null;
+      return {node, id:node.dataset.drop === 'current' ? current : node.dataset.drop};
+    }
+    function feedback(x,y,files) {
+      const target = targetAt(x,y);
+      if (highlight !== target?.node) { highlight?.removeAttribute('data-drop-active'); highlight = target?.node; highlight?.setAttribute('data-drop-active',''); }
+      const ghost = $('#ghost'); ghost.hidden = false; ghost.dataset.valid = String(Boolean(target) && !busy);
+      $('#ghost-name').textContent = files?.length === 1 ? files[0].name : files?.length ? files.length+' 个文件' : '文件';
+      $('#ghost-target').textContent = busy ? '正在导入，请稍候' : target ? '导入到 '+labels[target.id] : '此处无法导入';
+      $('#ghost-plus').hidden = !target || busy;
+      ghost.style.transform = `translate(${Math.max(4,Math.min(x+16,innerWidth-ghost.offsetWidth-8))}px,${Math.max(4,Math.min(y+16,innerHeight-ghost.offsetHeight-8))}px)`;
+      return target;
+    }
+    function clearDrag() { highlight?.removeAttribute('data-drop-active'); highlight = null; $('#ghost').hidden = true; nativeDrag = false; }
+    function render() {
+      $('#timeline').hidden = view !== 'timeline';
+      $('#timeline-view').setAttribute('aria-pressed',String(view === 'timeline'));
+      $('#folders-view').setAttribute('aria-pressed',String(view === 'folders'));
+      $('#timeline-title').textContent = labels[current];
+      document.querySelectorAll('[data-folder]').forEach(node => node.setAttribute('aria-current',String(node.dataset.folder === current)));
+      document.querySelectorAll('.folder-entries,#root-entries').forEach(node => node.hidden = view !== 'folders');
+      const containers = {root:$('#root-entries'), writing:$('[data-entries="writing"]'), ideas:$('[data-entries="ideas"]'), reference:$('[data-entries="reference"]')};
+      Object.values(containers).forEach(node => node.replaceChildren());
+      $('#imported-timeline').replaceChildren();
+      for (const item of imported) {
+        const row = document.createElement('div'); row.className = 'directory-note'; row.append(icon('file'),document.createTextNode(item.title));
+        containers[item.target].append(row);
+        if (item.target !== current) continue;
+        const entry = document.createElement('article'); entry.className = 'entry selected';
+        const title = document.createElement('strong'); title.textContent = item.title;
+        const copy = document.createElement('p'); copy.textContent = item.text.slice(0,60);
+        const meta = document.createElement('div'); meta.className = 'meta'; const state = document.createElement('span'); state.className = 'state'; state.textContent = '草稿'; meta.append(state,document.createTextNode('刚刚'));
+        entry.append(title,copy,meta); $('#imported-timeline').prepend(entry);
+      }
+    }
+    async function importFiles(files,target) {
+      if (!target || busy || !files.length) return;
+      busy = true; document.querySelectorAll('.sample,#reset').forEach(node => node.disabled = true);
+      const error = target.node.closest('.timeline') ? $('#timeline-error') : $('#directory-error');
+      error.textContent = ''; const failures = []; let first = null;
+      try {
+        for (const [index,file] of files.entries()) {
+          $('#progress').replaceChildren(icon('loader'),document.createTextNode(`正在导入 ${index+1}/${files.length}`)); $('#progress svg').classList.add('spinner');
+          if (!/\.(md|markdown|txt)$/i.test(file.name)) { failures.push(file.name+'：仅支持 Markdown 和 TXT 文件。'); continue; }
+          try {
+            const text = await file.text();
+            await new Promise(resolve => setTimeout(resolve,350));
+            const heading = /\.(md|markdown)$/i.test(file.name) && text.match(/^#\s+([^\r\n]+)/);
+            const title = heading ? heading[1] : file.name.replace(/\.[^.]+$/,'');
+            const item = {title, text:heading ? text.slice(heading[0].length).trimStart() : text, target:target.id};
+            imported.push(item); first ??= item;
+          } catch { failures.push(file.name+'：无法读取，请检查文件后重新拖入。'); }
+        }
+        if (first) {
+          current = target.id; render(); $('#tab-title').textContent = first.title; $('#article-title').textContent = first.title;
+          $('#editor-path').textContent = labels[current]+' / '+first.title;
+          const paragraph = document.createElement('p'); paragraph.textContent = first.text; $('#article-body').replaceChildren(paragraph);
+        }
+        error.textContent = failures.join(' ');
+      } finally { busy = false; $('#progress').replaceChildren(); document.querySelectorAll('.sample,#reset').forEach(node => node.disabled = false); }
+    }
+    document.querySelectorAll('[data-folder]').forEach(node => node.addEventListener('click',()=>{ current = node.dataset.folder; render(); }));
+    $('#folders-view').onclick = () => { view = 'folders'; render(); };
+    $('#timeline-view').onclick = () => { view = 'timeline'; render(); };
+    $('#theme').onclick = () => { const dark = document.documentElement.dataset.theme !== 'dark'; document.documentElement.dataset.theme = dark ? 'dark' : 'light'; $('#theme').textContent = dark ? '浅色' : '深色'; };
+    $('#reset').onclick = () => location.reload();
+    document.querySelectorAll('.sample').forEach(node => {
+      const files = node.dataset.sample === 'batch' ? Object.values(samples) : [samples[node.dataset.sample]];
+      node.addEventListener('pointerdown',event => { if (event.button !== 0 || busy) return; event.preventDefault(); node.setPointerCapture(event.pointerId); gesture = {files,x:event.clientX,y:event.clientY,moved:false}; });
+      node.addEventListener('pointermove',event => { if (!gesture) return; gesture.moved ||= Math.hypot(event.clientX-gesture.x,event.clientY-gesture.y)>4; if (gesture.moved) feedback(event.clientX,event.clientY,gesture.files); });
+      node.addEventListener('pointerup',event => { if (!gesture) return; const drag = gesture; gesture = null; const target = drag.moved ? targetAt(event.clientX,event.clientY) : {node:$('#directory'),id:current}; clearDrag(); void importFiles(drag.files,target); });
+      node.addEventListener('pointercancel',()=>{ gesture = null; clearDrag(); });
+      node.addEventListener('click',event => { if (event.detail === 0) void importFiles(files,{node:$('#directory'),id:current}); });
+    });
+    window.addEventListener('dragover',event => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); nativeDrag = true; const target = feedback(event.clientX,event.clientY); event.dataTransfer.dropEffect = target && !busy ? 'copy' : 'none'; });
+    window.addEventListener('drop',event => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); const target = targetAt(event.clientX,event.clientY); const files = Array.from(event.dataTransfer.files); clearDrag(); void importFiles(files,target); });
+    window.addEventListener('dragleave',event => { if (!event.relatedTarget && (event.clientX <= 0 || event.clientY <= 0 || event.clientX >= innerWidth || event.clientY >= innerHeight)) clearDrag(); });
+    window.addEventListener('dragend',clearDrag);
+    window.addEventListener('keydown',event => { if (event.key === 'Escape') { gesture = null; clearDrag(); } });
+    window.addEventListener('blur',()=>{ gesture = null; clearDrag(); });
+    window.addEventListener('pointermove',event => { if (nativeDrag && !event.buttons) clearDrag(); });
+    render();
+  </script>
+</body>
+</html>

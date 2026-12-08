@@ -99,14 +99,12 @@ export function ModelSettings({ settings, loadError, saving = false, onSave }: {
   const unavailableHint = preferences.enabled && preferences.defaultTarget ? aiAvailability(settings).hint : undefined;
 
   return <div className="ai-settings">
-    <div className="settings-card ai-settings-card">
+    <div className="settings-card ai-settings-card ai-default-card">
       <SettingRow id="ai-enabled" label="启用 AI 功能" hint="启用 AI 聊天和文档修改建议。">
         {hintId => <Switch id="ai-enabled" aria-describedby={hintId} size="2" checked={preferences.enabled} disabled={disabled}
           onCheckedChange={enabled => void run("preferences", "enabled",
             () => onSave(() => desktop.saveAiPreferences({ ...preferences, enabled })))} />}
       </SettingRow>
-    </div>
-    <div className="settings-card ai-settings-card ai-default-card">
       <SettingRow id="ai-default" label="默认 AI 目标"
         hint={unavailableHint ?? (preferences.defaultAgentModel
           ? `新对话默认使用 ${preferences.defaultAgentModel}。` : "用于 AI 助手默认发起的对话和写作请求。")}>

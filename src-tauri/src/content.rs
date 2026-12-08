@@ -1,4 +1,5 @@
 pub mod collections;
+pub(crate) mod markdown;
 pub mod publication;
 pub mod recovery;
 mod search;
@@ -36,7 +37,7 @@ pub(crate) fn validate_color(color: Option<&str>) -> Result<()> {
 }
 const HEAD: &str = "e.id, e.kind, e.title, e.status, e.updated_at, e.deleted_at, e.created_at, e.category_id, e.purged_at";
 const DIRECTORY_PIN: &str = "e.pinned_order";
-const ENTRY_TAG_NAMES: &str = "SELECT t.name FROM tags t JOIN entry_tags r ON r.tag_id=t.id WHERE r.entry_id=?1 ORDER BY t.normalized";
+pub(crate) const ENTRY_TAG_NAMES: &str = "SELECT t.name FROM tags t JOIN entry_tags r ON r.tag_id=t.id WHERE r.entry_id=?1 ORDER BY t.normalized";
 
 #[derive(Clone, Copy, Deserialize, PartialEq, rmcp::schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -118,6 +119,8 @@ pub struct Fields {
     theme_id: Option<String>,
     tags: Vec<String>,
     summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
     source: Option<Source>,
     published_at: Option<i64>,
     published_url: String,
@@ -149,8 +152,8 @@ pub struct EntryRow {
     search_matches: Option<search::Matches>,
 }
 
-#[derive(Serialize)]
-struct EntryPreview {
+#[derive(Debug, Serialize)]
+pub(crate) struct EntryPreview {
     summary: String,
     image: Option<String>,
     tags: Vec<String>,
@@ -713,6 +716,7 @@ impl Workspace {
         })
     }
 
+    #[cfg(test)]
     pub fn export_text(&self, id: &str) -> Result<(String, String)> {
         self.read(|conn| {
             Ok(conn.query_row(
@@ -744,6 +748,7 @@ impl Fields {
             theme_id: None,
             tags: Vec::new(),
             summary: String::new(),
+            author: None,
             source: None,
             published_at: None,
             published_url: String::new(),
@@ -814,7 +819,7 @@ fn entry_row(row: &Row<'_>) -> rusqlite::Result<EntryRow> {
     })
 }
 
-fn entry_preview(
+pub(crate) fn entry_preview(
     summary: &str,
     cover: Option<String>,
     markdown: &str,
@@ -897,9 +902,9 @@ fn entry_preview(
     }
 }
 
-fn get_entry(conn: &Connection, id: &str) -> Result<Entry> {
+pub(crate) fn get_entry(conn: &Connection, id: &str) -> Result<Entry> {
     let sql = format!("SELECT {HEAD}, {DIRECTORY_PIN} IS NOT NULL AS pinned, e.content_md, e.summary, e.published_at, e.published_url, e.version, e.custom_properties, e.publication_platforms, e.wechat_publication,
-           s.source_url,
+           s.source_url, COALESCE(e.author,e.source_details->>'$.author',s.author,'') AS entry_author,
            COALESCE(e.source_details->>'$.author',s.author) AS author,
            COALESCE(e.source_details->>'$.accountName',s.account_name) AS account_name,
            CASE WHEN e.source_details IS NULL THEN s.original_published_at
@@ -931,6 +936,7 @@ fn get_entry(conn: &Connection, id: &str) -> Result<Entry> {
             theme_id: r.get("theme_id")?,
             tags: vec![],
             summary: r.get("summary")?,
+            author: Some(r.get("entry_author")?),
             source,
             published_at: r.get("published_at")?,
             published_url: r.get("published_url")?,
@@ -997,16 +1003,26 @@ fn insert_entry(
     fields: Fields,
     source_entry_id: Option<&str>,
 ) -> Result<Entry> {
+    insert_entry_with_source_policy(tx, kind, fields, source_entry_id, false)
+}
+
+fn insert_entry_with_source_policy(
+    tx: &Transaction<'_>,
+    kind: Kind,
+    fields: Fields,
+    source_entry_id: Option<&str>,
+    allow_shared_source: bool,
+) -> Result<Entry> {
     let timestamp = now();
     let entry_id = id();
-    let source_id = validate_fields(tx, &entry_id, kind, &fields, timestamp, false)?;
+    let source_id = validate_fields(tx, &entry_id, kind, &fields, timestamp, allow_shared_source)?;
     tx.execute(
         "INSERT INTO entries (id, kind, title, content_md, status, category_id, source_id, summary,
-                              created_at, updated_at, published_at, published_url, cover_asset_id, theme_id, custom_properties, source_details, publication_platforms, wechat_publication)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,COALESCE(?14,'[]'),?15,COALESCE(?16,'[]'),COALESCE(?17,'null'))",
+                              created_at, updated_at, published_at, published_url, cover_asset_id, theme_id, custom_properties, source_details, publication_platforms, wechat_publication, author)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12,?13,COALESCE(?14,'[]'),?15,COALESCE(?16,'[]'),COALESCE(?17,'null'),?18)",
         params![entry_id, kind.key(), fields.title, fields.content_md, fields.status,
                 fields.category_id, source_id, fields.summary, timestamp, fields.published_at, fields.published_url, fields.cover_asset_id, fields.theme_id,
-                fields.encoded_properties()?, source_details(&fields, timestamp), fields.encoded_publications()?, fields.encoded_wechat_publication()?],
+                fields.encoded_properties()?, source_details(&fields, timestamp), fields.encoded_publications()?, fields.encoded_wechat_publication()?, fields.author],
     )?;
     crate::assets::references::sync_entry(tx, &entry_id, &fields.content_md)?;
     taxonomy::replace_tags(tx, &entry_id, &fields.tags)?;
@@ -1121,10 +1137,10 @@ pub(crate) fn save_in_transaction(
                  published_at=?8, published_url=?9, version=version+1, updated_at=?10, cover_asset_id=?11, theme_id=?12,
                  custom_properties=COALESCE(?13, custom_properties), source_details=?14,
                  publication_platforms=COALESCE(?15, publication_platforms),
-                 wechat_publication=COALESCE(?16, wechat_publication) WHERE id=?1",
+                 wechat_publication=COALESCE(?16, wechat_publication), author=COALESCE(?17, author) WHERE id=?1",
                 params![id, fields.title, fields.content_md, fields.status, fields.category_id, source_id,
                         fields.summary, fields.published_at, fields.published_url, timestamp, fields.cover_asset_id,
-                        fields.theme_id, fields.encoded_properties()?, source_details(&fields, timestamp), fields.encoded_publications()?, fields.encoded_wechat_publication()?],
+                        fields.theme_id, fields.encoded_properties()?, source_details(&fields, timestamp), fields.encoded_publications()?, fields.encoded_wechat_publication()?, fields.author],
             )?;
             crate::assets::references::sync_entry(tx, id, &fields.content_md)?;
             taxonomy::replace_tags(tx, id, &fields.tags)?;

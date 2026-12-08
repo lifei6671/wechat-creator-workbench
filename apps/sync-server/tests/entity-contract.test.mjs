@@ -56,13 +56,13 @@ test("coordinator stores opaque Markdown while the client rejects invalid UTF-8"
   const client = { instanceId: state.instance_id, epoch: state.epoch, deviceId: device.deviceId, tokenHash: auth.tokenHash };
   await seed(db, client, "begin");
   const blobs = await localFiles(directory), app = createApp(db, blobs, key);
-  const headers = { Authorization: "Bearer " + token, "X-Sync-Protocol": "3", "X-Sync-Planning":"1", "X-Sync-Instance": state.instance_id, "X-Sync-Epoch": state.epoch };
+  const headers = { Authorization: "Bearer " + token, "X-Sync-Protocol": "4", "X-Sync-Planning":"1", "X-Sync-Instance": state.instance_id, "X-Sync-Epoch": state.epoch };
   const bytes = Buffer.from([0xc3, 0x28]), hash = createHash("sha256").update(bytes).digest("hex");
   assert.equal((await app.request("http://localhost/v1/blobs/" + hash, { method: "PUT", headers: { ...headers, "Content-Length": String(bytes.length) }, body: bytes })).status, 204);
   const input = { operationId: "bad-utf8", mutations: [mutation("entry", "candidate", { kind: "article", title: "正文", contentBlobHash: hash, contentBlobSize: bytes.length })] };
   input.declarations={pins:[],blobs:[{sha256:hash,bytes:bytes.length}]};
   const [[clock]]=await db.batch([["SELECT revision FROM image_gc_state"]]);
-  const response = await app.request("http://localhost/v1/sync/push", { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ protocolVersion: 3, cursor: 0, planning:{expectedHead:0,gcRevision:clock.revision}, operations: [input] }) });
+  const response = await app.request("http://localhost/v1/sync/push", { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ protocolVersion: 4, cursor: 0, planning:{expectedHead:0,gcRevision:clock.revision}, operations: [input] }) });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).results[0].status, "applied");
   assert.throws(()=>new TextDecoder('utf-8',{fatal:true}).decode(bytes));

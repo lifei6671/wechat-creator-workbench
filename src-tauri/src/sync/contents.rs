@@ -56,6 +56,10 @@ pub enum Kind {
     WechatPublicationDefaults,
     ImageProject,
     ImageRender,
+    AnalyticsAccount,
+    AnalyticsPublication,
+    AnalyticsPublicationMonth,
+    AnalyticsAccountMonth,
 }
 
 impl Kind {
@@ -70,7 +74,21 @@ impl Kind {
             Self::WechatPublicationDefaults => "wechat_publication_defaults",
             Self::ImageProject => "image_project",
             Self::ImageRender => "image_render",
+            Self::AnalyticsAccount => "analytics_account",
+            Self::AnalyticsPublication => "analytics_publication",
+            Self::AnalyticsPublicationMonth => "analytics_publication_month",
+            Self::AnalyticsAccountMonth => "analytics_account_month",
         }
+    }
+
+    fn is_analytics(self) -> bool {
+        matches!(
+            self,
+            Self::AnalyticsAccount
+                | Self::AnalyticsPublication
+                | Self::AnalyticsPublicationMonth
+                | Self::AnalyticsAccountMonth
+        )
     }
 
     fn is_canvas(self) -> bool {
@@ -241,7 +259,7 @@ impl<'a> Remote<'a> {
         let route = blob_route(hash)?;
         let head = self
             .request(Method::HEAD, &route)?
-            .header("X-Sync-Protocol", "3")
+            .header("X-Sync-Protocol", "4")
             .send()
             .await
             .map_err(network_error)?;
@@ -470,6 +488,8 @@ fn local_snapshot(conn: &Connection, key: &Key) -> Result<Option<Value>> {
         Kind::Collection => canvas::snapshot_topic(conn,id),
         Kind::CollectionNode => canvas::snapshot_card(conn,id),
         Kind::CollectionEdge => canvas::snapshot_link(conn,id),
+        Kind::AnalyticsAccount | Kind::AnalyticsPublication | Kind::AnalyticsPublicationMonth | Kind::AnalyticsAccountMonth =>
+            crate::analytics::transport::snapshot(conn,key.entity_type.key(),id),
         Kind::Asset => images::snapshot(conn,id)?.map(serde_json::to_value).transpose().map_err(invalid_response),
         Kind::Category => Ok(conn.query_row(
             "SELECT name,parent_id,sort_order,icon,icon_color FROM categories WHERE id=?1",
@@ -504,7 +524,8 @@ fn remember(conn: &Connection, key: &Key, revision: i64, deleted: bool) -> Resul
 }
 
 const DIRTY_ORDER: &str = "CASE d.entity_type WHEN 'asset' THEN 0 WHEN 'category' THEN 1
-    WHEN 'entry' THEN 2 WHEN 'collection' THEN 3 WHEN 'collection_node' THEN 4 ELSE 5 END,
+    WHEN 'entry' THEN 2 WHEN 'collection' THEN 3 WHEN 'collection_node' THEN 4
+    WHEN 'analytics_account' THEN 6 WHEN 'analytics_publication' THEN 7 ELSE 8 END,
     COALESCE((SELECT depth FROM categories WHERE d.entity_type='category' AND id=d.entity_id),3),
     COALESCE((SELECT kind='article' FROM entries WHERE d.entity_type='entry' AND id=d.entity_id),0),
     d.entity_id";
@@ -533,6 +554,7 @@ fn stage_outbox(db: &Workspace) -> Result<Option<(Operation, Vec<i64>)>> {
              WHERE NOT EXISTS(SELECT 1 FROM sync_revisions r WHERE r.entity_type='asset' AND r.entity_id=requested.asset_id)", [],
         )?;
         loop {
+            crate::analytics::transport::stage_pending(tx)?;
             let sql = format!(
                 "SELECT d.entity_type,d.entity_id,d.batch_id FROM sync_dirty d
                  WHERE NOT EXISTS (SELECT 1 FROM sync_issues i WHERE
@@ -544,7 +566,11 @@ fn stage_outbox(db: &Workspace) -> Result<Option<(Operation, Vec<i64>)>> {
             );
             let Some((kind,key,batch)) = tx.query_row(&sql, [], |row| Ok((
                 row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?
-            ))).optional()? else { return Ok(None); };
+            ))).optional()? else {
+                let waiting:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM analytics_sync_pending)",[],|row|row.get(0))?;
+                if waiting { continue; }
+                return Ok(None);
+            };
             let mut group = tx.prepare(
                 "SELECT entity_type,entity_id,generation FROM sync_dirty
                  WHERE (entity_type,entity_id)=(?1,?2) OR (?3 IS NOT NULL AND batch_id=?3)
@@ -751,7 +777,6 @@ pub(super) async fn retry_repaired_assets(db: &Workspace, assets: &Assets) -> Re
     Ok(())
 }
 
-
 async fn push_one(
     db: &Workspace,
     assets: &Assets,
@@ -782,7 +807,7 @@ async fn push_one(
         }
         Err(error) => return Err(error),
     };
-    let encoded = encode(&json!({"protocolVersion":3,"cursor":cursor,"operations":[wire]}))?;
+    let encoded = encode(&json!({"protocolVersion":4,"cursor":cursor,"operations":[wire]}))?;
     if operation.mutations.len() > MAX_GROUP || encoded.len() > 1024 * 1024 {
         reject_outbox(db, &operation, &generations, "变更组超过服务限制")?;
         return Ok(true);
@@ -837,6 +862,15 @@ fn apply_outcome(
                     version.remote_revision,
                     mutation.operation == "delete",
                 )?;
+                if key.entity_type.is_analytics() {
+                    crate::analytics::transport::acknowledged(
+                        tx,
+                        key.entity_type.key(),
+                        &key.entity_id,
+                        mutation.payload.as_ref(),
+                        mutation.operation == "delete",
+                    )?;
+                }
                 tx.execute(
                     "DELETE FROM sync_dirty WHERE (entity_type,entity_id,generation)=(?1,?2,?3)",
                     params![key.entity_type.key(), key.entity_id, generation],
@@ -873,6 +907,11 @@ fn apply_outcome(
                 None => "同步提交被拒绝",
             };
             for (mutation, generation) in operation.mutations.iter().zip(generations) {
+                if mutation.key.entity_type.is_analytics()
+                    && result.reason.as_deref() == Some("revision_conflict")
+                {
+                    continue;
+                }
                 issue(tx, &mutation.key, *generation, reason, None)?;
                 tx.execute("UPDATE sync_issues SET code=?1 WHERE entity_type=?2 AND entity_id=?3 AND remote_json IS NULL",
                     params![result.reason,mutation.key.entity_type.key(),mutation.key.entity_id])?;
@@ -952,7 +991,8 @@ fn queue_local_items(conn: &Connection) -> Result<()> {
          INSERT OR IGNORE INTO sync_dirty SELECT 'collection_edge',id,1,NULL FROM collection_edges;
          INSERT OR IGNORE INTO sync_dirty SELECT 'image_project',id,1,NULL FROM image_projects;
          INSERT OR IGNORE INTO sync_dirty SELECT 'image_render',id,1,NULL FROM image_renders;
-         INSERT OR IGNORE INTO sync_dirty SELECT 'wechat_publication_defaults',id,1,NULL FROM wechat_publication_defaults;",
+         INSERT OR IGNORE INTO sync_dirty SELECT 'wechat_publication_defaults',id,1,NULL FROM wechat_publication_defaults;
+         INSERT OR IGNORE INTO sync_dirty SELECT entity_type,entity_id,1,NULL FROM analytics_sync_outgoing;",
     )?;
     Ok(())
 }
@@ -962,6 +1002,7 @@ fn empty_local(conn: &Connection) -> Result<bool> {
         "SELECT NOT EXISTS (SELECT 1 FROM entries) AND NOT EXISTS (SELECT 1 FROM assets)
          AND NOT EXISTS (SELECT 1 FROM collections)
          AND NOT EXISTS (SELECT 1 FROM wechat_publication_defaults)
+         AND NOT EXISTS (SELECT 1 FROM analytics_accounts)
          AND (SELECT COUNT(*) FROM categories)=3
          AND (SELECT COUNT(*) FROM categories WHERE parent_id IS NULL AND icon_color IS NULL AND
             (id,name,sort_order,icon) IN (
@@ -1281,6 +1322,20 @@ fn apply_entity(conn: &Connection, entity: &Entity, changed: &mut Applied) -> Re
             };
             changed.changed_collections.extend(topic);
         }
+        Kind::AnalyticsAccount
+        | Kind::AnalyticsPublication
+        | Kind::AnalyticsPublicationMonth
+        | Kind::AnalyticsAccountMonth => {
+            crate::analytics::transport::receive(
+                conn,
+                entity.key.entity_type.key(),
+                id,
+                data,
+                entity.deleted_at.is_some(),
+                &mut changed.analytics_affected,
+            )?;
+            changed.analytics_changed = true;
+        }
         Kind::Category if entity.deleted_at.is_some() => {
             conn.execute("DELETE FROM categories WHERE id=?1", [id])?;
         }
@@ -1321,6 +1376,9 @@ fn apply_order(conn: &Connection, entity: &Entity) -> Result<u8> {
         Kind::ImageProject => 1,
         Kind::ImageRender => 2,
         Kind::WechatPublicationDefaults => 11,
+        Kind::AnalyticsAccount => 12,
+        Kind::AnalyticsPublication => 13,
+        Kind::AnalyticsPublicationMonth | Kind::AnalyticsAccountMonth => 14,
         Kind::Collection if entity.deleted_at.is_none() => 6,
         Kind::CollectionNode if entity.deleted_at.is_none() => 7,
         Kind::CollectionEdge => 8,
@@ -1346,6 +1404,9 @@ pub struct Applied {
     changed_entries: Vec<String>,
     changed_image_projects: Vec<String>,
     publication_defaults_changed: bool,
+    analytics_changed: bool,
+    #[serde(skip)]
+    analytics_affected: crate::analytics::transport::Materialize,
     changed_collections: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     merge_archive: Option<String>,
@@ -1358,6 +1419,7 @@ impl Applied {
         self.changed_entries.extend(other.changed_entries);
         self.changed_image_projects.extend(other.changed_image_projects);
         self.publication_defaults_changed |= other.publication_defaults_changed;
+        self.analytics_changed |= other.analytics_changed;
         self.changed_collections.extend(other.changed_collections);
         self.network_ready |= other.network_ready;
         if other.merge_archive.is_some() {
@@ -1389,6 +1451,7 @@ fn apply_group(conn: &Connection, entities: Vec<Entity>) -> Result<Applied> {
     for (_, entity) in &ordered {
         apply_entity(conn, entity, &mut changed)?;
     }
+    crate::analytics::transport::materialize(conn, &mut changed.analytics_affected)?;
     for (_, entity) in ordered {
         if entity.key.entity_type == Kind::Entry {
             entries::apply_links(conn, &entity.key.entity_id, &entity.payload)?;
@@ -1497,6 +1560,7 @@ fn apply_received_transaction(
                 continue;
             }
             if let Some(generation) = generation(tx, &entity.key)?
+                && (!entity.key.entity_type.is_analytics() || in_outbox(tx, &entity.key)?)
                 && !matching_canvas_delete(tx, &entity)?
             {
                 issue(
@@ -1571,6 +1635,9 @@ fn ordered_baseline(conn: &Connection) -> Result<rusqlite::Statement<'_>> {
            WHEN entity_type='collection_node' AND payload_json->>'$.deletedAt' IS NULL THEN 5
            WHEN entity_type='collection_edge' THEN 6
            WHEN entity_type='collection_node' THEN 7
+           WHEN entity_type='analytics_account' THEN 9
+           WHEN entity_type='analytics_publication' THEN 10
+           WHEN entity_type IN ('analytics_publication_month','analytics_account_month') THEN 11
            ELSE 8 END, entity_id",
     )?)
 }
@@ -1582,6 +1649,7 @@ fn apply_baseline(conn: &Connection) -> Result<Applied> {
         let entity: Entity = serde_json::from_str(&row?).map_err(invalid_response)?;
         apply_entity(conn, &entity, &mut changed)?;
     }
+    crate::analytics::transport::materialize(conn, &mut changed.analytics_affected)?;
     let mut entries =
         conn.prepare("SELECT payload_json FROM sync_bootstrap WHERE entity_type='entry'")?;
     for row in entries.query_map([], |row| row.get::<_, String>(0))? {
@@ -1650,13 +1718,14 @@ pub(super) fn activity(db: &Workspace) -> Result<Option<SyncActivity>> {
     db.read(|conn| {
         let mut state = conn.query_row(
             "SELECT initialized,NOT initialized OR EXISTS(SELECT 1 FROM sync_outbox)
+                OR EXISTS(SELECT 1 FROM analytics_sync_pending)
                 OR EXISTS(SELECT 1 FROM sync_dirty d WHERE NOT EXISTS (
                     SELECT 1 FROM sync_issues i WHERE
                        (i.entity_type,i.entity_id,i.generation)=(d.entity_type,d.entity_id,d.generation)
                 )), bootstrap_cursor IS NOT NULL OR EXISTS(SELECT 1 FROM sync_inbox GROUP BY group_id
                     HAVING COUNT(*)=MAX(group_size)) OR EXISTS(SELECT 1 FROM sync_issues WHERE generation=0
                         AND remote_json IS NOT NULL), (SELECT COUNT(*) FROM sync_issues),
-                (SELECT COUNT(*) FROM sync_dirty),
+                (SELECT COUNT(*) FROM sync_dirty)+(SELECT COUNT(*) FROM analytics_sync_pending),
                 (SELECT COUNT(*) FROM sync_issues i JOIN sync_dirty d
                  ON (i.entity_type,i.entity_id,i.generation)=(d.entity_type,d.entity_id,d.generation))
              FROM sync_progress",
@@ -1854,6 +1923,7 @@ pub struct Conflict {
     local_generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     directory_difference: Option<DirectoryDifference>,
+    content_names: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -1891,7 +1961,7 @@ pub async fn sync_run(
 
 #[tauri::command]
 pub async fn sync_apply(app: tauri::AppHandle, sync: State<'_, SyncConnection>) -> Result<Applied> {
-    use tauri::Manager;
+    use tauri::{Emitter, Manager};
     let _guard = sync.gate.lock().await;
     let needs_archive=app.state::<Workspace>().read(|conn|{
         let (initialized,bootstrap):(bool,Option<i64>)=conn.query_row("SELECT initialized,bootstrap_cursor FROM sync_progress WHERE id=1",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
@@ -1910,6 +1980,15 @@ pub async fn sync_apply(app: tauri::AppHandle, sync: State<'_, SyncConnection>) 
     .map_err(|_| AppError::new("SYNC_APPLY", "同步写入任务已中断"))
     .and_then(|result| result);
     super::scheduler::settled(&sync, &app, result.as_ref().err());
+    if result
+        .as_ref()
+        .is_ok_and(|applied| applied.analytics_changed)
+    {
+        let _ = app.emit(
+            "analytics-changed",
+            json!({"accountId":null,"publicationId":null}),
+        );
+    }
     if result.as_ref().is_ok_and(|applied| applied.network_ready)
         && activity(&app.state::<Workspace>())?.is_some_and(|state| state.pending)
     {
@@ -1924,6 +2003,7 @@ pub fn sync_conflicts(db: State<'_, Workspace>) -> Result<Vec<Conflict>> {
 }
 
 fn conflicts(conn: &Connection) -> Result<Vec<Conflict>> {
+    let mut known_names = std::collections::BTreeMap::new();
     let mut query = conn.prepare("SELECT entity_type,entity_id,reason,remote_json FROM sync_issues ORDER BY entity_type,entity_id")?;
     query
         .query_map([], |row| {
@@ -1986,12 +2066,29 @@ fn conflicts(conn: &Connection) -> Result<Vec<Conflict>> {
                 .is_some_and(|difference| difference.only_difference)
             {
                 "目录归属不同，请选择要保留的目录".into()
-            } else {
-                reason
-            };
+            } else { reason };
             let reason = if remote.is_none() {
                 format!("{reason}（{} {}）", key.entity_type.key(), key.entity_id)
             } else { reason };
+            let mut content_names = std::collections::BTreeMap::new();
+            for version in local.iter().chain(remote.iter().map(|entity| &entity.payload)) {
+                for (field, sql) in [
+                    ("entryId", "SELECT title FROM entries WHERE id=?1"),
+                    ("assetId", "SELECT name FROM assets WHERE id=?1"),
+                    ("sourceNodeId", "SELECT COALESCE(NULLIF(e.title,''),NULLIF(a.name,''),NULLIF(n.content_md,''),NULLIF(n.external_url,''),'未命名卡片') FROM collection_nodes n LEFT JOIN entries e ON e.id=n.entry_id LEFT JOIN assets a ON a.id=n.asset_id WHERE n.id=?1"),
+                    ("targetNodeId", "SELECT COALESCE(NULLIF(e.title,''),NULLIF(a.name,''),NULLIF(n.content_md,''),NULLIF(n.external_url,''),'未命名卡片') FROM collection_nodes n LEFT JOIN entries e ON e.id=n.entry_id LEFT JOIN assets a ON a.id=n.asset_id WHERE n.id=?1"),
+                ] {
+                    let Some(id) = version[field].as_str() else { continue };
+                    let cache_key = (field, id.to_owned());
+                    if !known_names.contains_key(&cache_key) {
+                        let name = conn.query_row(sql, [id], |row| row.get::<_, String>(0)).optional()?;
+                        known_names.insert(cache_key.clone(), name);
+                    }
+                    if let Some(name) = &known_names[&cache_key] {
+                        content_names.insert(id.to_owned(), name.chars().take(100).collect());
+                    }
+                }
+            }
             Ok(Conflict {
                 key,
                 reason,
@@ -2003,6 +2100,7 @@ fn conflicts(conn: &Connection) -> Result<Vec<Conflict>> {
                 remote_revision,
                 local_generation,
                 directory_difference,
+                content_names,
             })
         })
         .collect()
@@ -2184,6 +2282,29 @@ mod tests {
     };
     use super::*;
     use crate::backup::Backups;
+
+    #[test]
+    fn conflict_reference_names_are_resolved_locally_without_changing_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Workspace::open(&root.path().join("workspace.sqlite")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch("INSERT INTO entries(id,kind,title,content_md,status,created_at,updated_at)
+                VALUES('article','article','选题参考','正文','draft',1,1);
+                INSERT INTO collections(id,title,created_at,updated_at) VALUES('topic','专题',1,1);
+                INSERT INTO collection_nodes(id,collection_id,kind,entry_id,created_at,updated_at)
+                VALUES('card','topic','entry','article',1,1);
+                INSERT INTO sync_issues(entity_type,entity_id,generation,reason)
+                VALUES('collection_node','card',1,'待处理');")?;
+            Ok(())
+        }).unwrap();
+        db.read(|conn| {
+            let before = local_snapshot(conn, &Key { entity_type: Kind::CollectionNode, entity_id: "card".into() })?;
+            let issues = conflicts(conn)?;
+            assert_eq!(issues[0].content_names.get("article").map(String::as_str), Some("选题参考"));
+            assert_eq!(issues[0].local, before);
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn publication_defaults_bootstrap_replay_and_conflict_resolution_preserve_versions() {
@@ -2374,6 +2495,67 @@ mod tests {
             [], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,Option<String>>(3)?)),
         )?)).unwrap();
         assert_eq!(state, (1, 256, 0, None));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated v4 service and a native system keyring"]
+    async fn analytics_between_workspaces_after_sync_outage() {
+        let url = std::env::var("WCB_SYNC_TEST_URL").unwrap();
+        let setup = std::env::var("WCB_SYNC_TEST_SETUP").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let a = Workspace::open(&root.path().join("a.sqlite")).unwrap();
+        let b = Workspace::open(&root.path().join("b.sqlite")).unwrap();
+        let a_assets = Assets::new(root.path().join("a-assets"), &a).unwrap();
+        let b_assets = Assets::new(root.path().join("b-assets"), &b).unwrap();
+        let sync = SyncConnection::new().unwrap();
+        let first = connect(&a, &sync, &url, "运营分析 A", ConnectWith::Claim, &setup)
+            .await
+            .unwrap();
+        exchange(&a, &a_assets, &sync).await.unwrap();
+        apply_received(&a).unwrap();
+        let http = reqwest::Client::new();
+        for (status, day) in [(429, "2026-10-01"), (503, "2026-10-02")] {
+            http.post(format!("{url}__test/analytics-outage?status={status}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(exchange(&a, &a_assets, &sync).await.is_err());
+            a.write_analytics(|tx| {
+                tx.execute("INSERT INTO analytics_accounts(id,name,created_at) VALUES('acct','公众号',0) ON CONFLICT DO NOTHING",[])?;
+                tx.execute("INSERT INTO analytics_sync_pending VALUES('account','acct',NULL) ON CONFLICT DO NOTHING",[])?;
+                tx.execute("INSERT INTO analytics_account_daily(account_id,stat_date,followers_total,source,provenance)
+                    VALUES('acct',?1,250,'manual',json_object('followers_total',json_object('fileSha256','manual:'||?1||':250','parserVersion',0)))",[day])?;
+                Ok(())
+            }).unwrap();
+            assert_eq!(
+                a.read(|conn| Ok(conn.query_row(
+                    "SELECT followers_total FROM analytics_account_daily WHERE stat_date=?1",
+                    [day],
+                    |row| row.get::<_, i64>(0)
+                )?))
+                .unwrap(),
+                250
+            );
+        }
+        http.post(format!("{url}__test/analytics-outage?status=0"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        exchange(&a, &a_assets, &sync).await.unwrap();
+        apply_received(&a).unwrap();
+        let key = create_access_key(&a, &sync).await.unwrap();
+        let second = connect(&b, &sync, &url, "运营分析 B", ConnectWith::Join, &key)
+            .await
+            .unwrap();
+        exchange(&b, &b_assets, &sync).await.unwrap();
+        assert!(apply_received(&b).unwrap().analytics_changed);
+        assert_eq!(b.read(|conn|Ok(conn.query_row("SELECT COUNT(*) FROM analytics_account_daily WHERE account_id='acct' AND followers_total=250",[],|row|row.get::<_,i64>(0))?)).unwrap(),2);
+        first.key(&a).unwrap().delete_credential().unwrap();
+        second.key(&b).unwrap().delete_credential().unwrap();
     }
 
     #[tokio::test]
@@ -3530,7 +3712,7 @@ mod tests {
         let revoked = remote_a
             .request(Method::DELETE, &format!("v1/devices/{}", second.device_id))
             .unwrap()
-            .header("X-Sync-Protocol", "3")
+            .header("X-Sync-Protocol", "4")
             .send()
             .await
             .unwrap();

@@ -33,7 +33,7 @@ test("legacy frozen receipts survive while new writes require client planning", 
   t.after(() => rm(directory, { recursive: true, force: true }));
   const app = createApp(db, await localFiles(join(directory, "blobs")), undefined);
   const identity = fixture.rows.sync_identity[0];
-  const headers = { Authorization: "Bearer " + fixture.token, "X-Sync-Protocol": "3", "X-Sync-Planning":"1",
+  const headers = { Authorization: "Bearer " + fixture.token, "X-Sync-Protocol": "4", "X-Sync-Planning":"1",
     "X-Sync-Instance": identity.instance_id, "X-Sync-Epoch": identity.epoch, "Content-Type": "application/json" };
   const request = async (path, body, overrides = {}) => {
     const response = await app.request("http://localhost/v1/" + path, { method: body === undefined ? "GET" : "POST",
@@ -41,10 +41,11 @@ test("legacy frozen receipts survive while new writes require client planning", 
     return { status: response.status, body: await response.json() };
   };
   const meta = await request("meta");
-  assert.equal(meta.body.protocolVersion, 3);
+  assert.equal(meta.body.protocolVersion, 4);
   assert.equal(meta.body.serverInstanceId, identity.instance_id);
   assert.equal(meta.body.syncEpoch, identity.epoch);
   assert.equal((await request("devices", undefined, { "X-Sync-Protocol": "2" })).status, 426);
+  assert.equal((await request("devices", undefined, { "X-Sync-Protocol": "3" })).status, 426);
   for (const [table, rows] of Object.entries(fixture.rows)) {
     const [current] = await db.batch([["SELECT * FROM " + table]]);
     assert.deepEqual(current, rows, table + " must survive migration unchanged");
@@ -59,8 +60,8 @@ test("legacy frozen receipts survive while new writes require client planning", 
   assert.equal(oldReceipt.body.status, "applied");
   assert.equal(oldReceipt.body.cursor, receipt.cursor);
   assert.deepEqual(oldReceipt.body.versions, JSON.parse(receipt.versions_json));
-  const push=async operation=>{const clock=await request("sync/state");return request("sync/push",{protocolVersion:3,cursor:receipt.cursor,planning:{expectedHead:clock.body.headCursor,gcRevision:clock.body.gcRevision},operations:[operation]});};
-  assert.equal((await request("sync/push",{protocolVersion:3,cursor:receipt.cursor,operations:[frozen]})).status,426);
+  const push=async operation=>{const clock=await request("sync/state");return request("sync/push",{protocolVersion:4,cursor:receipt.cursor,planning:{expectedHead:clock.body.headCursor,gcRevision:clock.body.gcRevision},operations:[operation]});};
+  assert.equal((await request("sync/push",{protocolVersion:4,cursor:receipt.cursor,operations:[frozen]})).status,426);
   assert.equal((await lookup(fixture.notSubmitted)).body.status, "not_found");
   fixture.notSubmitted.declarations={pins:[],blobs:[]};
   assert.equal((await push(fixture.notSubmitted)).body.results[0].status, "applied");

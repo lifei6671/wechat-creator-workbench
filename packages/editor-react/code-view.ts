@@ -74,7 +74,7 @@ export function codeView(initial: ProseNode, view: EditorView, getPos: () => num
   header.className = "rich-code-header";
   header.contentEditable = "false";
   header.append(label, passiveLabel);
-  pre.append(header, open, contentDOM, close);
+  pre.append(open, contentDOM, close);
   const diagram = document.createElement("div");
   diagram.className = "rich-mermaid rich-graphic-preview";
   diagram.contentEditable = "false";
@@ -82,7 +82,7 @@ export function codeView(initial: ProseNode, view: EditorView, getPos: () => num
   const editDiagram = editorIconButton("编辑 Mermaid 源码", "source");
   editDiagram.classList.add("rich-graphic-edit");
   diagram.append(diagramContent, editDiagram);
-  dom.append(pre, diagram);
+  dom.append(header, pre, diagram);
   let diagramUrl: string | undefined;
   let source: string | null | undefined;
   let drawing: number | undefined;

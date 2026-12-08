@@ -12,8 +12,10 @@ use tauri::{
     ipc::{InvokeBody, Request, Response},
 };
 
+mod annotations;
+
 const MAX_SCENE: usize = 384 * 1024;
-const RENDERER: &str = "konva-2";
+const RENDERER: &str = "konva-3";
 
 fn invalid() -> AppError {
     AppError::invalid("图片工程内容无效")
@@ -74,9 +76,10 @@ pub(crate) fn scene_assets(scene: &Value) -> Result<BTreeSet<String>> {
     if encode(scene)?.len() > MAX_SCENE {
         return Err(AppError::invalid("图片工程不能超过 384 KiB"));
     }
-    object(scene, &["schemaVersion", "artboard", "layers", "layout"])?;
-    if scene["schemaVersion"] != 1 {
-        return Err(invalid());
+    match scene["schemaVersion"].as_u64() {
+        Some(1) => object(scene, &["schemaVersion", "artboard", "layers", "layout"])?,
+        Some(2) => object(scene, &["schemaVersion", "artboard", "layers", "layout", "annotations"])?,
+        _ => return Err(invalid()),
     }
     if let Some(radius) = scene["artboard"].get("cornerRadius") {
         object(&scene["artboard"], &["width", "height", "background", "cornerRadius"])?;
@@ -172,6 +175,7 @@ pub(crate) fn scene_assets(scene: &Value) -> Result<BTreeSet<String>> {
             number(&shadow[field], -1000., 1000.)?;
         }
     }
+    if scene["schemaVersion"] == 2 { annotations::validate(&scene["annotations"], &mut layer_ids)?; }
     let layout = &scene["layout"];
     object(
         layout,

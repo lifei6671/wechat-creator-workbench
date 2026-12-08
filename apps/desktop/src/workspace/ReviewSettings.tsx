@@ -40,8 +40,8 @@ export function ReviewSettings({ onSaved }: { onSaved(): void }) {
     <SettingRow id="review-enabled" label="朱雀文本检测" hint="仅主动检测时将正文或选区发送给腾讯。结果仅供参考。">
       {hintId => <Switch id="review-enabled" radius="full" aria-describedby={hintId} checked={enabled} disabled={!settings || blocked} onCheckedChange={setEnabled} />}
     </SettingRow>
-    <SettingRow id="review-key" label="API Key" hint={settings ? settings.hasKey ? "已配置" : "未配置" : "正在读取设置…"}>
-      {hintId => <TextField.Root id="review-key" type="password" autoComplete="off" placeholder="输入新密钥以替换" aria-describedby={hintId}
+    <SettingRow id="review-key" label="API 密钥" hint={settings ? settings.hasKey ? "已配置" : "未配置" : "正在读取设置…"}>
+      {hintId => <TextField.Root id="review-key" type="password" autoComplete="off" placeholder={settings?.hasKey ? "输入新密钥以替换" : "输入 API 密钥"} aria-describedby={hintId}
         disabled={!settings || blocked} value={key} onChange={event => setKey(event.target.value)} />}
     </SettingRow>
     <div className="setting-description" data-error={error ? true : undefined}>
@@ -51,7 +51,7 @@ export function ReviewSettings({ onSaved }: { onSaved(): void }) {
     <div className="settings-footer">
       <Button type="button" color="red" variant="soft" loading={buttons.status("delete") === "pending"}
         {...buttons.props("delete", blocked || !settings?.hasKey)} onClick={() => void run("delete", () => save(""))}>
-        {buttons.label("delete", "删除", "已删除", "删除失败")}</Button>
+        {buttons.label("delete", "删除密钥", "已删除密钥", "删除失败")}</Button>
       <Button type="button" color="gray" variant="soft" loading={buttons.status("test") === "pending"}
         {...buttons.props("test", blocked || !settings || (!key.trim() && !settings.hasKey))} onClick={() => void run("test", async () => {
           const result = await desktop.reviewTestConnection(key.trim() || undefined);
@@ -61,10 +61,11 @@ export function ReviewSettings({ onSaved }: { onSaved(): void }) {
       <Button type="submit" loading={buttons.status("save") === "pending"} {...buttons.props("save", !settings || blocked)}>
         {buttons.label("save", "保存设置", "已保存", "保存失败")}</Button>
     </div>
-    {usage && <div className="setting-row"><div className="setting-copy"><span>本机用量</span>
-      <span className="setting-hint review-usage">{usage.month}（UTC 月）已观测扣减 {usage.knownTokens.toLocaleString()} token<br />
-      成功调用 {usage.successfulCalls.toLocaleString()} 次，其中 {usage.unknownCalls.toLocaleString()} 次用量未知<br />
-      缓存命中 {usage.cacheHits.toLocaleString()} 次</span></div></div>}
+    {usage && <div className="setting-row"><div className="setting-copy"><span>本机记录用量</span>
+      <span className="setting-hint review-usage" title={`统计月份：${usage.month}，按 UTC 月计。仅包含本机已记录的检测，不代表账号全部用量。`}>
+        {usage.month}：{usage.knownTokens.toLocaleString()} token<br />
+        检测次数 {usage.successfulCalls.toLocaleString()}，用量未知的检测次数 {usage.unknownCalls.toLocaleString()}<br />
+        使用历史结果次数 {usage.cacheHits.toLocaleString()}</span></div></div>}
     <SettingRow label="结果缓存" hint="保留 30 天，仅此工作区可用。">
       {() => <Button type="button" color="gray" variant="soft" loading={buttons.status("clear") === "pending"}
         {...buttons.props("clear", blocked || !settings)} onClick={() => void run("clear", () => desktop.reviewClearCache())}>

@@ -26,6 +26,58 @@ async function mockNativeWindow(page: Page, platform: string) {
   }, platform);
 }
 
+for (const platform of ["Win32", "MacIntel"]) test(`prioritizes writing width and restores auxiliary panels after resizing on ${platform}`, async ({ page }) => {
+  await mockNativeWindow(page, platform);
+  await page.setViewportSize({ width: 1360, height: 840 });
+  await page.goto("/tests/workspace-resize.html?edit=1&folder=1&timeline=1");
+  const writing = page.locator('[data-panel][id="writing"]');
+  const navigation = page.locator('[data-panel][id="navigation"]');
+  await expect.poll(async () => (await writing.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(479);
+  await page.setViewportSize({ width: 1000, height: 640 });
+  await expect.poll(async () => (await navigation.boundingBox())?.width ?? 0).toBeLessThan(1);
+  await expect.poll(async () => (await writing.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(479);
+  const compactNavigation = page.locator(".compact-workspace-navigation");
+  await expect(compactNavigation.getByRole("button")).toHaveCount(7);
+  await expect(compactNavigation.getByRole("button", { name: "运营分析", exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await expect.poll(async () => (await navigation.boundingBox())?.width ?? 0).toBeGreaterThan(600);
+  await expect.poll(async () => (await page.locator("#timeline-directory").boundingBox())?.width ?? 0).toBeGreaterThan(150);
+  await page.setViewportSize({ width: 1000, height: 640 });
+  await page.locator("#show-sidebar").click();
+  await expect.poll(async () => (await page.locator('[data-panel][id="ai-sidebar"]').boundingBox())?.width ?? 0).toBeLessThan(1);
+  await expect.poll(async () => (await navigation.boundingBox())?.width ?? 0).toBeGreaterThan(400);
+});
+
+test("keeps editor drag overlays in viewport coordinates inside an offset writing panel", async ({ page }) => {
+  await mockNativeWindow(page, "Win32");
+  await page.setViewportSize({ width: 1360, height: 840 });
+  await page.goto("/tests/workspace-resize.html?edit=1");
+  await expect(page.locator("#workspace-panels")).not.toHaveAttribute("data-sidebar-restoring", "true");
+  const paragraphs = page.locator('.document-editor:not([hidden]) .ProseMirror > p');
+  await expect(paragraphs.first()).toBeVisible();
+  await paragraphs.first().hover({ position: { x: 12, y: 12 } });
+  const grip = page.getByRole("img", { name: "拖动区块", exact: true });
+  await expect(grip).toBeVisible();
+  await grip.hover();
+  const handle = (await grip.boundingBox())!;
+  const destination = (await paragraphs.nth(3).boundingBox())!;
+  const pointer = { x: Math.round(destination.x + 20), y: Math.round(destination.y + 12) };
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(pointer.x, pointer.y, { steps: 5 });
+  const preview = page.locator('.document-editor:not([hidden]) .rich-block-drag-preview');
+  await expect(preview).toBeVisible();
+  const position = await preview.evaluate(element => {
+    const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+    return { x: rect.x, y: rect.y, left: parseFloat(style.left), top: parseFloat(style.top) };
+  });
+  expect(position.x).toBeCloseTo(pointer.x + position.left, 0);
+  expect(position.y).toBeCloseTo(pointer.y + position.top, 0);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(preview).toBeHidden();
+});
+
 for (const platform of ["Win32", "MacIntel"]) test(`retains every sidebar icon frame at normal and maximized widths on ${platform}`, async ({ page }) => {
   await mockNativeWindow(page, platform);
   await page.goto("/tests/workspace-resize.html?edit=1");
@@ -147,7 +199,7 @@ for (const region of ["right", "directory"] as const) test(`takes over a partial
   await page.clock.install();
   await page.goto(`/tests/workspace-resize.html?edit=1${region === "right" ? "&priority=1" : ""}`);
   const group = page.locator("#workspace-panels");
-  await expect.poll(() => page.locator("#ai-sidebar").evaluate(element => Math.round(element.getBoundingClientRect().width))).toBe(region === "right" ? 420 : 350);
+  await expect.poll(() => page.locator("#ai-sidebar").evaluate(element => Math.round(element.getBoundingClientRect().width))).toBe(region === "right" ? 420 : 378);
   await expect(group).not.toHaveAttribute("data-ai-sidebar-moving", "true");
   if (region === "right") {
     await page.locator("#ai-panel-trigger").click();
@@ -387,7 +439,53 @@ test("bounds Windows control space when the workspace temporarily has no width",
   })).toBe(true);
 });
 
-for (const platform of ["Win32", "MacIntel"]) test(`keeps panel widths stable through diagonal window resize on ${platform}`, async ({ page }) => {
+for (const platform of ["Win32", "MacIntel"]) test(`preserves right toolbar spacing and window control clearance at its minimum width on ${platform}`, async ({ page }) => {
+  await mockNativeWindow(page, platform);
+  await page.addInitScript(() => { if (!localStorage.getItem("ai-sidebar-width")) localStorage.setItem("ai-sidebar-width", "420"); });
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await page.goto("/tests/workspace-resize.html?edit=1&analytics&collapsed=1");
+  const right = page.locator('#ai-sidebar[data-panel]');
+  const tools = page.getByRole("toolbar", { name: "右侧栏工具", exact: true });
+  await expect(tools.locator("button")).toHaveCount(6);
+  await expect.poll(async () => Math.round((await right.boundingBox())!.width)).toBe(420);
+  await expect(page.locator("#workspace-panels")).not.toHaveAttribute("data-ai-sidebar-moving", "true");
+  const handle = page.getByRole("separator", { name: "调整右侧栏宽度", exact: true });
+  const bounds = (await handle.boundingBox())!;
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width / 2 + 100, bounds.y + 200, { steps: 8 });
+  await page.mouse.up();
+  const minimum = platform === "Win32" ? 378 : 300;
+  for (const width of [1200, 1000, 1600]) {
+    await page.setViewportSize({ width, height: 840 });
+    await expect.poll(async () => (await right.boundingBox())!.width).toBeGreaterThanOrEqual(minimum - 1);
+    const layout = await tools.evaluate(element => {
+      const buttons = [...element.querySelectorAll("button")];
+      const bounds = buttons.map(button => button.getBoundingClientRect());
+      const controls = document.querySelector(".window-controls")?.getBoundingClientRect();
+      return {
+        widths: bounds.map(bound => bound.width),
+        gaps: bounds.slice(1).map((bound, index) => bound.left - bounds[index].right),
+        clearance: controls ? controls.left - bounds.at(-1)!.right : null,
+        exposed: buttons.every(button => {
+          const rect = button.getBoundingClientRect();
+          return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.closest("button") === button;
+        }),
+      };
+    });
+    expect(layout.widths).toEqual(Array(6).fill(28));
+    expect(layout.gaps).toEqual(Array(5).fill(12));
+    if (platform === "Win32") expect(layout.clearance).toBeGreaterThanOrEqual(6);
+    expect(layout.exposed).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+  }
+  await page.evaluate(() => localStorage.setItem("ai-sidebar-width", "300"));
+  await page.reload();
+  await expect(tools.locator("button")).toHaveCount(6);
+  await expect.poll(async () => Math.round((await right.boundingBox())!.width)).toBe(minimum);
+});
+
+for (const platform of ["Win32", "MacIntel"]) test(`preserves panel preferences while reserving writing width through diagonal resize on ${platform}`, async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", message => { if (message.type() === "error" && message.text().includes("flushSync")) errors.push(message.text()); });
@@ -414,7 +512,8 @@ for (const platform of ["Win32", "MacIntel"]) test(`keeps panel widths stable th
     await expect.poll(() => page.evaluate(width => (window as unknown as {
       resizeSamples: { group: number }[];
     }).resizeSamples.some(sample => sample.group === width), width)).toBe(true);
-    await expect.poll(async () => Math.round((await right.boundingBox())!.width)).toBe(420);
+    await expect.poll(async () => Math.round((await right.boundingBox())!.width)).toBe(Math.min(420, width - 2 - 480 - 480));
+    await expect.poll(async () => Math.round((await page.locator('#writing[data-panel]').boundingBox())!.width)).toBeGreaterThanOrEqual(480);
   }
   const samples = await page.evaluate(() => (window as unknown as {
     resizeSamples: { group: number; navigation: number; right: number }[];
@@ -422,7 +521,7 @@ for (const platform of ["Win32", "MacIntel"]) test(`keeps panel widths stable th
   expect(samples.length).toBeGreaterThan(0);
   for (const sample of samples) {
     expect(sample.navigation, JSON.stringify(samples)).toBeCloseTo(480, 0);
-    expect(sample.right, JSON.stringify(samples)).toBeCloseTo(420, 0);
+    expect(sample.right, JSON.stringify(samples)).toBeCloseTo(Math.min(420, sample.group - 2 - 480 - 480), 0);
   }
   await test.info().attach("diagonal-resize-samples", { body: JSON.stringify(samples), contentType: "application/json" });
   expect(errors).toEqual([]);
@@ -450,7 +549,7 @@ for (const platform of ["Win32", "MacIntel"]) test(`collapses the right sidebar 
       await page.mouse.move(bounds.x + expandedWidth - 200, bounds.y + bounds.height / 2, { steps: 4 });
       await expect(toggle).toHaveAttribute("aria-expanded", "true");
       await expect(separator).toBeVisible();
-      await expect.poll(async () => Math.round((await right.boundingBox())!.width)).toBe(300);
+      await expect.poll(async () => Math.round((await right.boundingBox())!.width)).toBe(platform === "Win32" ? 378 : 300);
       await page.mouse.move(bounds.x + expandedWidth - 100, bounds.y + bounds.height / 2, { steps: 4 });
       await expect.poll(async () => (await right.boundingBox())!.width).toBe(0);
       await expect(separator).toHaveCount(1);
@@ -671,7 +770,7 @@ for (const platform of ["Win32", "MacIntel"]) test(`uses the shared sidebar for 
   expect(errors).toEqual([]);
 });
 
-for (const platform of ["Win32", "MacIntel"]) test(`preserves the left column and shrinks center before right on ${platform}`, async ({ page }) => {
+for (const platform of ["Win32", "MacIntel"]) test(`keeps writing usable and restores manually resized sidebars on ${platform}`, async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   await mockNativeWindow(page, platform);
@@ -682,8 +781,11 @@ for (const platform of ["Win32", "MacIntel"]) test(`preserves the left column an
   const writing = page.locator('#writing[data-panel]');
   const right = page.locator('#ai-sidebar[data-panel]');
   const widths = async () => Promise.all([navigation, writing, right].map(async panel => (await panel.boundingBox())!.width));
+  const compact = platform === "Win32"
+    ? [[1320, [460, 480, 378]], [1240, [0, 819, 420]]]
+    : [[1320, [480, 480, 358]], [1240, [458, 480, 300]]];
   await expect.poll(async () => (await widths()).map(Math.round)).toEqual([480, 698, 420]);
-  for (const [width, expected] of [[1320, [480, 418, 420]], [1240, [480, 360, 398]], [1140, [480, 358, 300]], [1000, [480, 218, 300]], [1600, [480, 698, 420]]] as const) {
+  for (const [width, expected] of [...compact, [1140, [0, 719, 420]], [1000, [0, 579, 420]], [1600, [480, 698, 420]]] as [number, number[]][]) {
     await page.setViewportSize({ width, height: 840 });
     await expect.poll(async () => (await widths()).map(Math.round)).toEqual([...expected]);
     await expect(page.locator(".ai-panel")).toBeVisible();
@@ -700,17 +802,17 @@ for (const platform of ["Win32", "MacIntel"]) test(`preserves the left column an
   await expect.poll(async () => Number(await page.evaluate(() => localStorage.getItem("ai-sidebar-width")))).toBeGreaterThan(440);
   const preferred = Number(await page.evaluate(() => localStorage.getItem("ai-sidebar-width")));
   await page.setViewportSize({ width: 1000, height: 840 });
-  await expect.poll(async () => (await widths()).map(Math.round)).toEqual([480, 218, 300]);
+  await expect.poll(async () => (await widths()).map(Math.round)).toEqual([0, 999 - preferred, preferred]);
+  await expect(page.locator(".compact-workspace-navigation").getByRole("button")).toHaveCount(7);
   await page.setViewportSize({ width: 1600, height: 840 });
   await expect.poll(async () => Math.round((await widths())[2])).toBe(preferred);
-  await page.setViewportSize({ width: 1000, height: 840 });
-  await expect.poll(async () => (await widths()).map(Math.round)).toEqual([480, 218, 300]);
   const leftSeparator = page.getByRole("separator", { name: "调整文章时间流宽度", exact: true });
   await leftSeparator.press("ArrowRight");
   await expect.poll(async () => Number(await page.evaluate(() => localStorage.getItem("timeline-article-width")))).toBeGreaterThan(480);
   const leftPreferred = Number(await page.evaluate(() => localStorage.getItem("timeline-article-width")));
   await page.setViewportSize({ width: 1000, height: 840 });
-  await expect.poll(async () => Math.round((await widths())[0])).toBe(leftPreferred);
+  await expect.poll(async () => Math.round((await widths())[0])).toBe(0);
+  expect(await page.evaluate(() => Number(localStorage.getItem("timeline-article-width")))).toBe(leftPreferred);
   await page.setViewportSize({ width: 1600, height: 840 });
   await expect.poll(async () => Math.round((await widths())[0])).toBe(leftPreferred);
   await expect.poll(async () => Math.round((await widths())[2])).toBe(preferred);

@@ -1,4 +1,5 @@
 export type * from "./image-canvas";
+export type * from "./analytics";
 export type EntryKind = "idea" | "reference" | "article";
 export type EntryStatus = "inbox" | "planned" | "used" | "archived" | "unread" | "reviewed" | "draft" | "ready" | "published";
 export const statuses: Record<EntryKind, readonly EntryStatus[]> = {
@@ -72,6 +73,7 @@ export interface EntryFields {
   themeId?: string | null;
   tags: string[];
   summary: string;
+  author?: string;
   source: Source | null;
   publishedAt: number | null;
   publishedUrl: string;
@@ -102,6 +104,7 @@ export const entrySortOrders = ["name", "nameDesc", "updated", "updatedAsc", "cr
 export type EntrySortOrder = typeof entrySortOrders[number];
 export type TimelineSelection = { kind: "folder" | "tag"; id: string } | { kind: "root" | "untagged" };
 export interface EntryFilter {
+  status?: EntryStatus;
   sort?: EntrySortOrder | "relevance";
   pinned?: boolean;
   timelineScope?: TimelineSelection;

@@ -89,7 +89,7 @@ impl SyncConnection {
                 .get(url.join("v1/meta").map_err(invalid_response)?),
         )
         .await?;
-        if meta.protocol_version != 3
+        if meta.protocol_version != 4
             || !valid_id(&meta.server_instance_id)
             || !valid_id(&meta.sync_epoch)
         {
@@ -297,7 +297,7 @@ fn invalid_response(_: impl std::fmt::Display) -> AppError {
 }
 
 async fn send(request: RequestBuilder) -> Result<reqwest::Response> {
-    let response = request.header("X-Sync-Protocol", "3").send().await.map_err(network_error)?;
+    let response = request.header("X-Sync-Protocol", "4").send().await.map_err(network_error)?;
     received(response).await
 }
 
@@ -988,7 +988,7 @@ mod tests {
                     "/v1/meta",
                     get(move || async move {
                         Json(json!({
-                            "protocolVersion":3, "canvasSync":true, "unifiedConnect":true,
+                            "protocolVersion":4, "canvasSync":true, "unifiedConnect":true,
                             "operationReceiptLookup":true, "serverInstanceId":instance,
                             "syncEpoch":epoch,"seedStatus":"ready"
                         }))

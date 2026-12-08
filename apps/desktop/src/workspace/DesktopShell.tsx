@@ -1,6 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent } from "react";
 import { Button, Theme } from "@radix-ui/themes";
-import { FilePenLine, Folder, Globe, Image, List, Search, Workflow } from "lucide-react";
+import { ChartNoAxesColumnIncreasing, FilePenLine, Folder, Globe, Image, List, Search, Workflow } from "lucide-react";
 import { Group, Panel, Separator, useGroupRef, usePanelRef } from "react-resizable-panels";
 import type { CanvasCardColor, Category, CategoryIcon, CategoryPlacement, Collection, Entry, EntryFields, EntryFilter, EntryPage, EntryRow, Library, SaveMode, SaveResult, TimelineSelection, WorkspaceSearchHit } from "../../../../packages/shared-types";
 import type { ClipboardAction, ClipboardIO, ImageContext, MarkdownEditorHandle } from "../../../../packages/editor-react";
@@ -9,6 +9,7 @@ import { desktop, errorMessage, macTitleBar, windowsTitleBar, type ActiveImageSt
 import { useButtonFeedback } from "../button-feedback";
 import { installInputContextMenu } from "../input-context-menu";
 import { EditorRecovery } from "./EditorRecovery";
+import { StorageSettings } from "./StorageSettings";
 import { SaveQueue, isConflict } from "../editor/save-queue";
 import { attachClipboard, writeClipboard } from "../editor/clipboard";
 import { editHistory } from "../editor/history";
@@ -32,7 +33,7 @@ import { startSyncApplication } from "./sync-scheduler";
 import { defaultViewShortcut, matchesViewShortcut } from "./view-shortcut";
 import { readWorkspaceShortcuts, workspaceShortcutForEvent, workspaceShortcutLabel, type WorkspaceShortcutId } from "./workspace-shortcuts";
 import { flushSync } from "react-dom";
-import { flushSaveBarriers, hasActiveSaveBarriers } from "../editor/save-barriers";
+import { flushSaveBarriers, hasActiveSaveBarriers, registerSaveBarrier } from "../editor/save-barriers";
 import { aiAvailability, ModelSettings } from "./AiSettings";
 import { AiTargetPicker } from "./AiTargetPicker";
 import { BackupPanel, backupDate, backupProgress, type PreparedBackup } from "./Backup";
@@ -50,17 +51,23 @@ import { RightSidebarToolbar, type RightSidebarMode } from "./RightSidebar";
 import { ReviewPanel } from "./ReviewPanel";
 import { ReviewSettings } from "./ReviewSettings";
 import { useReducedMotion } from "../../../../packages/ui-react/motion";
+import { useFileDropImport, type FileImportTarget } from "./file-drop-import";
 import "../styles/right-sidebar.css";
 import "../styles/wechat-publication.css";
 import "./collection-canvas.css";
+import type { AnalyticsRoute } from "../features/analytics/AnalyticsWorkspace";
+import { fitAnalyticsNavigation, readAnalyticsNavigation, readAnalyticsWidths } from "../features/analytics/analytics-layout";
 
 const AiPanel = lazy(() => import("./AiPanel").then(module => ({ default: module.AiPanel })));
 const CollectionCanvas = lazy(() => import("./CollectionCanvas").then(module => ({ default: module.CollectionCanvas })));
+const AnalyticsWorkspace = lazy(() => import("../features/analytics/AnalyticsWorkspace").then(module => ({ default: module.AnalyticsWorkspace })));
+const ArticleAnalyticsSidebar = lazy(() => import("../features/analytics/ArticleAnalytics").then(module => ({ default: module.ArticleAnalyticsSidebar })));
 const minimumDirectoryWidth = macTitleBar ? 300 : 192;
 const minimumTimelineWidth = 416;
-const minimumWritingWidth = 360;
-const minimumNavigationWidth = 337;
-const minimumAiWidth = 300;
+const minimumWritingWidth = 480;
+const minimumNavigationWidth = macTitleBar ? 362 : 337;
+// Windows: 12px inset + six 28px tools + five 12px gaps + 132px controls + 6px clearance.
+const minimumAiWidth = windowsTitleBar ? 378 : 300;
 const dividerWidth = 1;
 const dividerHitTarget = { fine: 16, coarse: 24 };
 const directoryTransitionMs = 250;
@@ -83,13 +90,27 @@ type Modal =
 const destinations = [
   ["folders", Folder, "内容目录"], ["timeline", List, "文章时间流"], ["search", Search, "全文搜索"], ["assets", Image, "素材库"],
   ["imports", Globe, "导入的外部文章"], ["collections", Workflow, "专题"],
+  ["analytics", ChartNoAxesColumnIncreasing, "运营分析"],
 ] as const;
+
+function hasPublishedWechat(entry: Entry | undefined) {
+  if (entry?.kind !== "article" || entry.status !== "published" || entry.deletedAt !== null) return false;
+  const value = entry.publicationPlatforms?.find(platform => platform.platform.trim() === "微信公众号")?.url ?? entry.publishedUrl;
+  try {
+    const url = new URL(value);
+    if (url.host !== "mp.weixin.qq.com" || url.username || url.password || !["http:", "https:"].includes(url.protocol)) return false;
+    const identity = new Map(url.searchParams);
+    return /^\/s\/[^/]+$/u.test(url.pathname) || url.pathname === "/s" &&
+      ["__biz", "mid", "idx"].every(key => Boolean(identity.get(key)));
+  } catch { return false; }
+}
 
 function useMedia(query: string) {
   const [matches, setMatches] = useState(() => matchMedia(query).matches);
   useEffect(() => {
     const media = matchMedia(query);
     const update = () => setMatches(media.matches);
+    update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, [query]);
@@ -105,6 +126,17 @@ export function DesktopShell() {
   const [library, setLibrary] = useState<Library | null>(null);
   const workspaceId = library?.workspaceId;
   const collectionMode = section === "collections";
+  const analyticsMode = section === "analytics";
+  const [initialAnalyticsWidths] = useState(readAnalyticsWidths);
+  const [analyticsAccountShown, setAnalyticsAccountShown] = useState(() => useStoredInitial<string>("analytics-account-mode", "shown") !== "manual");
+  const analyticsAccountWidth = useRef(analyticsAccountShown ? initialAnalyticsWidths.account : 0);
+  const analyticsArticleWidth = useRef(initialAnalyticsWidths.article + 1);
+  const [analyticsLocation, setAnalyticsLocation] = useState<{ workspaceId?: string; route: AnalyticsRoute }>();
+  const [retainedAnalyticsWorkspace, setRetainedAnalyticsWorkspace] = useState<string>();
+  const [analyticsLayoutReady, setAnalyticsLayoutReady] = useState(false);
+  const analyticsRoute = analyticsLocation?.workspaceId === workspaceId && analyticsLocation
+    ? analyticsLocation.route : { tab: "articles" } as const;
+  function setAnalyticsRoute(route: AnalyticsRoute) { setAnalyticsLocation({ workspaceId, route }); }
   const [collections, setCollections] = useState<Collection[] | null>(null);
   const [collectionTabs, setCollectionTabs] = useState<CollectionTabsPreference | null>(null);
   const activeCollectionId = collectionTabs?.activeId;
@@ -147,9 +179,19 @@ export function DesktopShell() {
     if (workspaceId && collectionTabs && collections) saveCollectionTabs(workspaceId, collectionTabs);
   }, [workspaceId, collectionTabs, collections]);
   const [navigationWorkspace, setNavigationWorkspace] = useState<string>();
-  const [page, setPage] = useState<EntryPage | null>(null);
+  const [otherPage, setOtherPage] = useState<EntryPage | null>(null);
+  const [searchPage, setSearchPage] = useState<EntryPage | null>(null);
+  const page = section === "search" ? searchPage : otherPage;
+  const setPage = section === "search" ? setSearchPage : setOtherPage;
+  const [retainedExplorers, setRetainedExplorers] = useState<{ workspaceId: string; sections: Section[] }>();
+  useLayoutEffect(() => {
+    if (!workspaceId || (section !== "folders" && section !== "search")) return;
+    setRetainedExplorers(current => current?.workspaceId === workspaceId && current.sections.includes(section) ? current
+      : { workspaceId, sections: [...(current?.workspaceId === workspaceId ? current.sections : []), section] });
+  }, [section, workspaceId]);
   const [categoryId, setCategoryId] = useState<string>();
   const [timelineSelection, setTimelineSelection] = useState<TimelineSelection>({ kind: "root" });
+  const [timelineStatus, setTimelineStatus] = useState<EntryFilter["status"]>();
   const [timelineDirectory, setTimelineDirectory] = useState<TimelineDirectory>(initialLayout.timelineDirectory);
   const directoryMode = useRef(timelineDirectory);
   const [includeTimelineChildren, setIncludeTimelineChildren] = useState(true);
@@ -158,6 +200,10 @@ export function DesktopShell() {
   const timelineTag = timelineSelection.kind === "tag"
     ? library?.tags.find(tag => tag.id === timelineSelection.id) ?? null : null;
   const timelineMode = section === "timeline";
+  const [retainedTimelineWorkspace, setRetainedTimelineWorkspace] = useState<string>();
+  useLayoutEffect(() => {
+    if (timelineMode && workspaceId) setRetainedTimelineWorkspace(workspaceId);
+  }, [timelineMode, workspaceId]);
   const timelineRoot = timelineSelection.kind === "root";
   const [expandedFolders, setExpandedFolders] = useState(() => useStoredInitial<string[]>("expanded-folders", []));
   const [query, setQuery] = useState("");
@@ -166,9 +212,13 @@ export function DesktopShell() {
   const [searchJump, setSearchJump] = useState<{ entryId: string; hit: WorkspaceSearchHit; version: number; showContext: boolean }>();
   const [selectedSearchHit, setSelectedSearchHit] = useState<{ entryId: string; start: number }>();
   const searchIntent = useRef(0);
-  const [listError, setListError] = useState("");
+  const [otherListError, setOtherListError] = useState("");
+  const [searchListError, setSearchListError] = useState("");
+  const setListError = section === "search" ? setSearchListError : setOtherListError;
+  useLayoutEffect(() => { setSearchPage(null); setSearchListError(""); }, [workspaceId]);
   const [refreshCount, setRefreshCount] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const exportNoticeSequence = useRef(0);
   const [imageTarget, setImageTarget] = useState<ActiveImageStorage | null>(null);
   const [imageUpload, setImageUpload] = useState<(UploadProgress & { sessionId: number; src?: string }) | null>(null);
   const [assetsRevision, setAssetsRevision] = useState(0);
@@ -208,6 +258,7 @@ export function DesktopShell() {
   const [locked, setLocked] = useState<string[]>([]);
   const [globalLock, setGlobalLock] = useState(false);
   const [exitMessage, setExitMessage] = useState("");
+  const [storageMigrating, setStorageMigrating] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const documentButtons = useButtonFeedback();
   const [exportedPath, setExportedPath] = useState("");
@@ -265,7 +316,7 @@ export function DesktopShell() {
   }
   const lastRightPanel = useRef<RightSidebarMode>("ai");
   const showWechatPanel = rightPanel === "wechat" && activeId !== null && sessions.some(session => session.entry.id === activeId && session.entry.kind === "article" && session.entry.deletedAt === null) && !collectionMode && !focusMode && !reading;
-  const showAiPanel = aiOpen && !showWechatPanel && !collectionMode && !focusMode && !reading && (rightPanelOverride !== undefined || tabsRestored || tabSessions !== null);
+  const showAiPanel = aiOpen && !showWechatPanel && !collectionMode && !analyticsMode && !focusMode && !reading && (rightPanelOverride !== undefined || tabsRestored || tabSessions !== null);
   const loadAgentModels = showAiPanel && aiSettings?.preferences.enabled === true && aiSettings.agents.some(agent => agent.installed);
   useEffect(() => {
     if (!loadAgentModels) return;
@@ -282,7 +333,9 @@ export function DesktopShell() {
   const showOutlinePanel = rightPanel === "outline" && activeId !== null && !collectionMode && !focusMode;
   const showReviewPanel = rightPanel === "review" && activeId !== null && !collectionMode && !focusMode && !reading
     && sessions.some(session => session.entry.id === activeId && session.entry.kind === "article" && session.entry.deletedAt === null);
-  const showRightPanel = showAiPanel || showWechatPanel || showPropertiesPanel || showOutlinePanel || showReviewPanel;
+  const canShowAnalytics = hasPublishedWechat(sessions.find(session => session.entry.id === activeId)?.entry);
+  const showAnalyticsPanel = rightPanel === "analytics" && canShowAnalytics && !collectionMode && !analyticsMode && !focusMode && !reading;
+  const showRightPanel = !analyticsMode && (showAiPanel || showWechatPanel || showPropertiesPanel || showOutlinePanel || showReviewPanel || showAnalyticsPanel);
   useEffect(() => () => wechatPublishing.dispose(), [wechatPublishing]);
   const propertiesFlush = useRef<((closing?: boolean) => Promise<boolean>) | null>(null);
   const propertiesQueue = useRef<SaveQueue | null>(null);
@@ -319,6 +372,18 @@ export function DesktopShell() {
   const timelineWidth = useRef(initialTimelineWidth);
   const sidebarGroup = useRef<HTMLDivElement>(null);
   const writingChrome = useRef<HTMLElement>(null);
+  const analyticsAccountState = useRef<{ workspaceId: string | undefined; hasAccounts: boolean } | null>(null);
+  const updateAnalyticsAccounts = useCallback((hasAccounts: boolean) => {
+    analyticsAccountState.current = { workspaceId, hasAccounts };
+  }, [workspaceId]);
+  const updateAnalyticsAccountWidth = useCallback((width: number) => {
+    analyticsAccountWidth.current = width;
+    writingChrome.current?.style.setProperty("--analytics-account-width", `${width}px`);
+  }, []);
+  const updateAnalyticsArticleWidth = useCallback((width: number) => {
+    analyticsArticleWidth.current = width > 0 ? width + 1 : 0;
+    writingChrome.current?.style.setProperty("--analytics-article-width", `${analyticsArticleWidth.current}px`);
+  }, []);
   const navigationElement = useRef<HTMLDivElement>(null);
   const layoutSuspended = useRef(false);
   const layoutWidth = useRef(0);
@@ -327,7 +392,16 @@ export function DesktopShell() {
   const directoryDrag = useRef<{ pointerId: number; startX: number; width: number; articleWidth: number; currentWidth: number }>(null);
   const directoryTransition = useRef(0);
   const [initialAiWidth] = useState(() => useStoredInitial("ai-sidebar-width", 350));
-  const explorerTree = useRef<ExplorerHandle>(null);
+  const transientExplorerTree = useRef<ExplorerHandle>(null);
+  const directoryTree = useRef<ExplorerHandle>(null);
+  const explorerTree = section === "folders" ? directoryTree : transientExplorerTree;
+  const pendingDirectoryReveal = useRef(false);
+  useLayoutEffect(() => {
+    if (section === "folders" && pendingDirectoryReveal.current && directoryTree.current) {
+      pendingDirectoryReveal.current = false;
+      directoryTree.current.revealDirectory();
+    }
+  }, [section, workspaceId]);
   const sidebarPanel = usePanelRef();
   const workspacePanels = useGroupRef();
   const aiSidebarWidth = useRef(initialAiWidth);
@@ -461,7 +535,7 @@ export function DesktopShell() {
     return true;
   });
   useEffect(() => {
-    if (!workspaceId) return;
+    if (!workspaceId || storageMigrating) return;
     let live = true;
     let request = 0;
     setSyncState(undefined);
@@ -477,25 +551,26 @@ export function DesktopShell() {
     const scheduler = startSyncApplication({
       read: readSyncStatus,
       apply: () => applyAutomaticSync(),
-      report: error => setAutomaticSyncError(error ? errorMessage(error) : ""),
+      report: error => { if (live) setAutomaticSyncError(error ? errorMessage(error) : ""); },
     });
     wakeAutomaticSync.current = scheduler.wake;
     const statusChanged = desktop.onSyncStatusChanged(() => {
+      if (!live) return;
       scheduler.wake();
       // Phase updates must remain visible while local replay holds the application loop.
       void readSyncStatus().catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
     });
-    void statusChanged.catch(error => setAutomaticSyncError(errorMessage(error)));
+    void statusChanged.catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
     let foreground = document.visibilityState === "visible" && document.hasFocus();
     const foregroundChanged = () => {
       const next = document.visibilityState === "visible" && document.hasFocus();
       const restored = next && !foreground;
       foreground = next;
-      if (restored) void desktop.syncWake("foreground").catch(error => setAutomaticSyncError(errorMessage(error)));
+      if (restored) void desktop.syncWake("foreground").catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
       scheduler.wake();
     };
     const online = () => {
-      void desktop.syncWake().catch(error => setAutomaticSyncError(errorMessage(error)));
+      void desktop.syncWake().catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
       scheduler.wake();
     };
     window.addEventListener("focus", foregroundChanged);
@@ -516,7 +591,7 @@ export function DesktopShell() {
       document.removeEventListener("focusin", scheduler.wake);
       document.removeEventListener("focusout", scheduler.wake);
     };
-  }, [workspaceId]);
+  }, [workspaceId, storageMigrating]);
   useEffect(() => { wakeAutomaticSync.current?.(); }, [modal, tabsRestored]);
   const showError = useCallback((error: unknown) => setNotice({ type: "error", text: errorMessage(error) }), []);
   useEffect(() => installInputContextMenu(showError), [showError]);
@@ -534,23 +609,32 @@ export function DesktopShell() {
   const filter: EntryFilter = {
     workspaceSearch: section === "search" ? { text: searchText, caseSensitive } : undefined,
     sort: section === "search" ? searchSort : undefined,
-    limit: section === "search" ? 30 : undefined,
+    limit: section === "search" ? Math.max(30, searchPage?.items.length ?? 0) : undefined,
     deleted: section === "trash", externalImported: section === "imports", offset: 0,
   };
   const liveFilter = useEffectEvent(() => filter);
   const filterEpoch = useRef(0);
+  const searchHomepagePending = useRef(false);
+  const [searchRefreshing, setSearchRefreshing] = useState(false);
   useEffect(() => {
     const epoch = ++filterEpoch.current;
-    if (!filteredSection || (section === "search" && !searchText.trim())) return;
+    if (!workspaceId || navigationWorkspace !== workspaceId || !filteredSection || (section === "search" && !searchText.trim())) return;
+    if (section === "search") { searchHomepagePending.current = true; setSearchRefreshing(true); }
     const timer = setTimeout(() => {
       void desktop.entries(liveFilter()).then(result => {
         if (filterEpoch.current === epoch) { setPage(result); setListError(""); }
       }, error => {
         if (filterEpoch.current === epoch) setListError(errorMessage(error));
+      }).finally(() => {
+        if (filterEpoch.current === epoch && section === "search") { searchHomepagePending.current = false; setSearchRefreshing(false); }
       });
     }, searchText.length > 0 ? 160 : 0);
-    return () => { ++filterEpoch.current; clearTimeout(timer); };
-  }, [caseSensitive, section, searchText, searchSort, filteredSection, refreshCount]);
+    return () => {
+      ++filterEpoch.current;
+      clearTimeout(timer);
+      if (section === "search") { searchHomepagePending.current = false; setSearchRefreshing(false); }
+    };
+  }, [caseSensitive, section, searchText, searchSort, filteredSection, refreshCount, workspaceId, navigationWorkspace]);
 
   useLayoutEffect(() => {
     if (!searchJump || activeId !== searchJump.entryId || viewMode !== "edit" || collectionMode) return;
@@ -593,16 +677,17 @@ export function DesktopShell() {
       || (selection.kind === "tag" && !library.tags.some(tag => tag.id === selection.id))
         ? { kind: "root" } : selection,
     );
-    setQuery(saved.query);
+    setQuery("");
     setCaseSensitive(saved.caseSensitive);
     setIncludeTimelineChildren(saved.includeTimelineChildren);
+    setTimelineStatus(saved.timelineStatus);
     setNavigationWorkspace(library.workspaceId);
   }, [library, navigationWorkspace]);
   useEffect(() => {
     if (workspaceId && navigationWorkspace === workspaceId) {
-      saveWorkspaceNavigation(workspaceId, { categoryId, timelineSelection, includeTimelineChildren, query, caseSensitive });
+      saveWorkspaceNavigation(workspaceId, { categoryId, timelineSelection, timelineStatus, includeTimelineChildren, caseSensitive });
     }
-  }, [workspaceId, navigationWorkspace, categoryId, timelineSelection, includeTimelineChildren, query, caseSensitive]);
+  }, [workspaceId, navigationWorkspace, categoryId, timelineSelection, timelineStatus, includeTimelineChildren, caseSensitive]);
 
   const restoreTabs = useEffectEvent(async (workspaceId: string, isCurrent: () => boolean) => {
     try {
@@ -652,10 +737,11 @@ export function DesktopShell() {
   }, [workspaceId, tabSessions, activeId, readingIds, documentOptions]);
 
   function more() {
+    if (section === "search" && searchHomepagePending.current) return;
     const offset = page?.nextOffset;
     if (offset == null) return;
     const epoch = filterEpoch.current;
-    void desktop.entries({ ...filter, offset }).then(result => {
+    void desktop.entries({ ...filter, offset, ...(section === "search" ? { limit: 30 } : {}) }).then(result => {
       if (epoch === filterEpoch.current && section === "search"
         && page?.search?.indexGeneration !== result.search?.indexGeneration) {
         setRefreshCount(count => count + 1);
@@ -782,7 +868,7 @@ export function DesktopShell() {
     return queue;
   }
 
-  async function open(id: string, mode = documentOpenMode) {
+  async function open(id: string, mode = documentOpenMode, showData = false) {
     const ticket = ++selecting.current;
     const view = ++viewIntent.current;
     const superseded = () => ticket !== selecting.current || view !== viewIntent.current || exit.current;
@@ -822,10 +908,11 @@ export function DesktopShell() {
         if (superseded()) return;
       }
     }
-    if (collectionMode) switchSection("folders");
+    if (collectionMode || analyticsMode) switchSection("folders");
     revealFolder(queues.current.get(id)!.snapshot().fields.categoryId);
     if (active.current === id) document.getElementById(`tab-${id}`)?.closest(".tab")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     select(id);
+    if (showData && active.current === id && hasPublishedWechat(queues.current.get(id)?.entry)) await showSidebar("analytics", id);
   }
 
   function switchTab(id: string, onSwitched?: () => void) {
@@ -833,7 +920,7 @@ export function DesktopShell() {
     afterCanvasSaved(() => {
       if (view !== viewIntent.current) return;
       ++selecting.current;
-      if (collectionMode) switchSection("folders");
+      if (collectionMode || analyticsMode) switchSection("folders");
       select(id);
       onSwitched?.();
     });
@@ -928,7 +1015,7 @@ export function DesktopShell() {
   }
 
   function switchSection(next: Section) {
-    if (next === "collections" && !collectionMode) {
+    if ((next === "collections" || next === "analytics") && next !== section) {
       commitBreadcrumb();
       if (active.current) void queues.current.get(active.current)?.flush();
     }
@@ -941,7 +1028,7 @@ export function DesktopShell() {
     setFocusMode(false);
     if (!explorer) setExplorerOverride(true);
     if (next !== section) {
-      setPage(null); setListError("");
+      setOtherPage(null); setOtherListError("");
     }
   }
 
@@ -1003,14 +1090,15 @@ export function DesktopShell() {
     setReadingIds(current => reading ? current.filter(id => id !== activeId) : [...current, activeId]);
   }
 
-  function openSearch() {
-    navigate("search", () => requestAnimationFrame(() => searchInput.current?.focus()));
+  function openSearch(focusInput = true) {
+    const retained = retainedExplorers && retainedExplorers.workspaceId === workspaceId && retainedExplorers.sections.includes("search");
+    navigate("search", focusInput || !retained ? () => requestAnimationFrame(() => searchInput.current?.focus()) : undefined);
   }
 
   function invalidateSearch(clearHighlight: boolean) {
     ++filterEpoch.current;
-    setPage(null);
-    setListError("");
+    setSearchPage(null);
+    setSearchListError("");
     if (clearHighlight) {
       ++searchIntent.current;
       if (selectedSearchHit) handles.current.get(selectedSearchHit.entryId)?.clearSearchHit();
@@ -1045,6 +1133,10 @@ export function DesktopShell() {
   }
 
   function toggleExplorer(event: MouseEvent<HTMLButtonElement>) {
+    if (explorer && showRightPanel && narrowForBothSidebars) {
+      void run(async () => { if (await showSidebar(null)) setExplorerOverride(true); });
+      return;
+    }
     setExplorerOverride(!explorer);
     if (event.detail === 0) requestAnimationFrame(() => {
       document.getElementById(explorer ? "show-sidebar" : "hide-sidebar")?.focus({ preventScroll: true });
@@ -1089,7 +1181,7 @@ export function DesktopShell() {
 
   function preferredNavigationWidth() {
     return timelineMode
-      ? timelineWidth.current + (directoryMode.current === "shown" ? preferredDirectoryWidth.current + dividerWidth : 0)
+      ? timelineWidth.current + (directoryMode.current !== "manual" ? preferredDirectoryWidth.current + dividerWidth : 0)
       : navigationWidth.current;
   }
 
@@ -1177,9 +1269,10 @@ export function DesktopShell() {
     return width;
   }
 
-  function revealDirectory() {
-    if (explorerTree.current) explorerTree.current.revealDirectory();
-    else persist("directory-collapsed", false);
+  function revealDirectory(target: Section = section) {
+    const tree = target === "timeline" ? transientExplorerTree.current : directoryTree.current;
+    if (tree) tree.revealDirectory();
+    else { pendingDirectoryReveal.current = true; persist("directory-collapsed", false); }
   }
 
   function revealFolder(id: string | null, parentId = library?.categories.find(category => category.id === id)?.parentId) {
@@ -1195,6 +1288,7 @@ export function DesktopShell() {
   }
 
   function toggleFolder(id: string) {
+    ++viewIntent.current;
     setCategoryId(id);
     toggleFolderExpanded(id);
   }
@@ -1324,6 +1418,41 @@ export function DesktopShell() {
     }));
   }
 
+  function importDroppedFiles(files: File[], target: FileImportTarget, progress: (value: UploadProgress) => void) {
+    const intent = viewIntent.current;
+    const selectionIntent = selecting.current;
+    const job = (async () => {
+      const errors: string[] = [];
+      let first: Entry | undefined;
+      for (const [index, file] of files.entries()) {
+        progress({ completed: index + 1, total: files.length });
+        try {
+          if (!/\.(md|markdown|txt)$/i.test(file.name)) throw new Error("仅支持 Markdown 和 TXT 文件");
+          const result = await desktop.importDocument(file, target.categoryId);
+          first ??= result.entry;
+          if (result.unavailableImages) errors.push(`${file.name}：${result.unavailableImages} 张图片未能导入，已保留原引用。本地配图请通过「导入 Markdown」选择原文件。`);
+        } catch (error) { errors.push(`${file.name}：${errorMessage(error)}`); }
+      }
+      if (first) {
+        if (!exit.current && intent === viewIntent.current && selectionIntent === selecting.current) {
+          if (section === "timeline") setTimelineSelection(first.categoryId ? { kind: "folder", id: first.categoryId } : { kind: "root" });
+          activateCreated(first);
+        }
+        else refresh();
+      }
+      return errors;
+    })();
+    const unregister = registerSaveBarrier(async () => {
+      const errors = await job;
+      if (errors.length) throw new Error(errors.join("；"));
+    });
+    return trackAssetTask(job).finally(unregister);
+  }
+  const fileImport = useFileDropImport({
+    enabled: Boolean(library) && !globalLock && !modal && !exitMessage && (section === "folders" || section === "timeline"),
+    categories: library?.categories ?? [], onImport: importDroppedFiles,
+  });
+
   function pasteWebClipping(text: string) {
     const parsed = parseWebClipping(text);
     if (!parsed) return false;
@@ -1410,12 +1539,18 @@ export function DesktopShell() {
     if (queue && !await queue.flush()) { select(id); return; }
     return documentButtons.run("export", async () => {
       const path = await desktop.exportMarkdown(id);
-      if (path) setExportedPath(path);
+      if (path) {
+        setExportedPath(path);
+        setNotice({ type: "success", text: "Markdown 已导出", path, id: ++exportNoticeSequence.current });
+      }
       return path || false;
     });
   }
 
-  function entryAction(row: EntryRow, action: EntryRowAction, trigger = document.getElementById(`entry-row-${row.id}`)) {
+  function explorerElement(id: string, view = section) {
+    return document.getElementById((view === "folders" || view === "search" ? `${view}-` : "") + id);
+  }
+  function entryAction(row: EntryRow, action: EntryRowAction, trigger = explorerElement(`entry-row-${row.id}`)) {
     if ((action === "copyTitle" || action === "copyPath")
       && ["copyTitle", "copyPath"].some(copy => documentButtons.isLocked(`${copy}:${row.id}`))) return;
     run(() => documentButtons.run(`${action}:${row.id}`, async () => {
@@ -1550,7 +1685,7 @@ export function DesktopShell() {
       const hasChildren = library?.categories.some(category => category.parentId === target.id);
       const contents = await desktop.entries({ categoryId: target.id, exactCategory: true, deleted: false, offset: 0, limit: 1 });
       if (!hasChildren && !contents.items.length) await deleteCategory(target, false);
-      else showModal({ type: "deleteCategory", target }, document.getElementById(`folder-row-${target.id}`));
+      else showModal({ type: "deleteCategory", target }, explorerElement(`folder-row-${target.id}`));
     });
   }
 
@@ -1740,7 +1875,8 @@ export function DesktopShell() {
 
   function toggleRightPanel() {
     const mode = lastRightPanel.current;
-    run(() => showSidebar(showRightPanel ? null : mode === "wechat" && !canShowWechat ? "ai" : mode));
+    const supported = mode === "wechat" ? canShowWechat : mode !== "analytics" || canShowAnalytics;
+    run(() => showSidebar(showRightPanel ? null : supported ? mode : "ai"));
   }
 
   function toggleFocusMode() {
@@ -1853,7 +1989,12 @@ export function DesktopShell() {
     onExportAssets: () => {
       if (selected) run(() => documentButtons.run("exportAssets", async () => {
         if (!await selected.flush()) return false;
-        return desktop.assetExport(selected.entry.id);
+        const path = await desktop.assetExport(selected.entry.id);
+        if (path) {
+          setExportedPath(path);
+          setNotice({ type: "success", text: "Markdown 和图片已导出", path, id: ++exportNoticeSequence.current });
+        }
+        return path || false;
       }));
     },
     onExportWechat: () => publication("html"),
@@ -1883,13 +2024,13 @@ export function DesktopShell() {
     { name: "MCP 服务设置", run: () => openSettings("mcp") },
     { name: "AI 代理设置", run: showModel },
     { name: "数据库备份", run: openBackups },
-    ...(!reading && !collectionMode ? [{ name: "切换 AI 助手", run: toggleAi }] : []),
+    ...(!reading && !collectionMode && !analyticsMode ? [{ name: "切换 AI 助手", run: toggleAi }] : []),
     { name: "全文搜索", keys: workspaceShortcutLabel(workspaceShortcuts, "searchAll"), run: openSearch },
     { name: "打开内容目录", run: () => navigate("folders") },
     { name: "打开专题", run: () => navigate("collections") },
     { name: "打开回收站", run: () => navigate("trash") },
   ];
-  if (selected && !collectionMode) commands.push(
+  if (selected && !collectionMode && !analyticsMode) commands.push(
     { name: reading ? "退出阅读模式" : "进入阅读模式", run: toggleReading },
     { name: "切换编辑视图", run: cycleView },
     { name: "查找与替换", keys: workspaceShortcutLabel(workspaceShortcuts, "search"), run: actions.onSearch },
@@ -1901,14 +2042,14 @@ export function DesktopShell() {
   const workspaceShortcutEvent = useEffectEvent((event: KeyboardEvent) => {
     if (event.target instanceof Element && event.target.closest(".image-canvas-dialog, .image-canvas-small-dialog")) return;
     if (event.isComposing || event.keyCode === 229 || event.getModifierState("AltGraph") || exit.current || modal || globalLock || event.defaultPrevented) return;
-    if (selected && !collectionMode && matchesViewShortcut(shortcut, event)) {
+    if (selected && !collectionMode && !analyticsMode && matchesViewShortcut(shortcut, event)) {
       event.preventDefault(); event.stopPropagation();
       if (!event.repeat) cycleView();
       return;
     }
     const id = workspaceShortcutForEvent(workspaceShortcuts, event);
     if (!id) return;
-    if (["save", "search", "reading", "copyMarkdown", "copyWechat"].includes(id) && (!selected || collectionMode)) return;
+    if (["save", "search", "reading", "copyMarkdown", "copyWechat"].includes(id) && (!selected || collectionMode || analyticsMode)) return;
     if (["copyMarkdown", "copyWechat", "reading"].includes(id) && selected?.entry.deletedAt !== null) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1920,13 +2061,20 @@ export function DesktopShell() {
     commands[id]();
   });
 
-  async function finishWorkspace(ticket?: string, updating = false) {
-    if (exit.current) return;
+  async function finishWorkspace(ticket?: string, updating = false, storageDirectory?: string) {
+    if (exit.current) {
+      if (storageDirectory !== undefined) throw new Error("工作区正在处理其他操作，请完成后重试");
+      return;
+    }
+    if (storageDirectory !== undefined && (globalLock || syncing.current || syncSettingsBusy.current || backupWorking !== null || migrationWorking !== null)) {
+      throw new Error("工作区正在处理其他操作，请完成后重试");
+    }
     const attempt = { cancelled: false, restoring: ticket !== undefined };
     exit.current = attempt;
+    if (storageDirectory !== undefined) setStorageMigrating(true);
     let committed = false;
     (document.activeElement as HTMLElement | null)?.blur();
-    setExitMessage(updating ? "正在保存并准备更新…" : attempt.restoring ? "正在保存并停止工作区…" : "正在保存并退出…");
+    setExitMessage(storageDirectory !== undefined ? "正在保存并准备迁移…" : updating ? "正在保存并准备更新…" : attempt.restoring ? "正在保存并停止工作区…" : "正在保存并退出…");
     try {
       if (propertiesFlush.current && !await propertiesFlush.current()) throw new Error("有内容属性未保存，请处理后重试");
       if (!await wechatPublishing.flush()) throw new Error("有公众号配置未保存，请处理后重试");
@@ -1941,7 +2089,11 @@ export function DesktopShell() {
       // An accepted proposal records its status after the associated draft save completes.
       await Promise.allSettled(writing.current);
       if (!attempt.cancelled && results.every(Boolean)) {
-        if (ticket !== undefined) {
+        if (storageDirectory !== undefined) {
+          setRestoreRestarting(true);
+          await desktop.commitStorageMigration(storageDirectory);
+          committed = true;
+        } else if (ticket !== undefined) {
           setRestoreRestarting(true);
           setExitMessage("正在等待任务结束并重启…");
           await desktop.commitRestore(ticket);
@@ -1960,12 +2112,14 @@ export function DesktopShell() {
         return;
       }
       if (!attempt.cancelled) {
+        if (storageDirectory !== undefined) throw new Error("有内容未保存，迁移已停止，请保存后重试");
         select(all[results.indexOf(false)].entry.id);
         setNotice({ type: "error", text: attempt.restoring ? "有内容未保存，恢复已停止" : "有内容未保存，工作台仍保持打开" });
       }
       await desktop.cancelExit();
     } catch (error) {
       if (!committed) await desktop.cancelExit();
+      if (storageDirectory !== undefined) throw error;
       setNotice({ type: "error", text: errorMessage(error) });
     } finally {
       if (!committed) {
@@ -1973,6 +2127,7 @@ export function DesktopShell() {
         exit.current = null;
         setExitMessage("");
         setRestoreRestarting(false);
+        setStorageMigrating(false);
       }
     }
   }
@@ -2080,12 +2235,40 @@ export function DesktopShell() {
   }, []);
 
   const queue = selected;
-  const showExplorer = explorer && !focusMode;
+  const narrowForBothSidebars = useMedia(`(max-width: ${(timelineMode ? minimumTimelineWidth : minimumNavigationWidth) + minimumWritingWidth + minimumAiWidth + 1}px)`);
+  const automaticNavigationHidden = explorer && !focusMode && !analyticsMode && showRightPanel && narrowForBothSidebars;
+  const showExplorer = explorer && !focusMode && !analyticsMode && !automaticNavigationHidden;
+  const showAnalyticsNavigation = analyticsMode && explorer && !focusMode;
+  useLayoutEffect(() => {
+    if (analyticsMode && workspaceId) setRetainedAnalyticsWorkspace(workspaceId);
+    if (!analyticsMode) setAnalyticsLayoutReady(false);
+  }, [analyticsMode, workspaceId]);
+  useLayoutEffect(() => {
+    if (!analyticsMode) return;
+    const group = sidebarGroup.current!;
+    const saved = readAnalyticsNavigation();
+    const project = () => {
+      // Once mounted, the analytics panels report their rendered widths throughout drags and folds.
+      if (!hasWorkspaceSize(group) || writingChrome.current!.parentElement!.querySelector<HTMLElement>(".analytics-panels")?.clientWidth) return;
+      const knownEmpty = analyticsAccountState.current?.workspaceId === workspaceId && analyticsAccountState.current?.hasAccounts === false;
+      const fitted = knownEmpty ? { account: Math.min(saved.account, group.clientWidth - 1), article: 0 }
+        : fitAnalyticsNavigation(group.clientWidth, saved.account, saved.requestedWidth, saved.mode === "manual");
+      updateAnalyticsAccountWidth(showAnalyticsNavigation ? fitted.account : 0);
+      updateAnalyticsArticleWidth(showAnalyticsNavigation ? fitted.article : 0);
+      setAnalyticsAccountShown(fitted.account > 0);
+    };
+    project();
+    const observer = new ResizeObserver(project);
+    observer.observe(group);
+    return () => observer.disconnect();
+  }, [analyticsMode, showAnalyticsNavigation, workspaceId, updateAnalyticsAccountWidth, updateAnalyticsArticleWidth]);
+  const navigationLayoutSection = useRef(section);
+  const rightLayoutSection = useRef(section);
   const showTimelineDirectory = showExplorer && timelineMode && timelineDirectory === "shown";
-  const restorePanelSizes = useEffectEvent((group: HTMLDivElement) => {
+  const restorePanelSizes = useEffectEvent((group: HTMLDivElement, revealAnalytics = false) => {
     layoutWidth.current = group.clientWidth;
     const available = group.clientWidth - dividerWidth * (Number(showExplorer) + Number(showRightPanel));
-    const navigationLimit = available - (showRightPanel ? minimumAiWidth : 0);
+    const navigationLimit = Math.max(0, available - (showRightPanel ? minimumAiWidth : 0) - minimumWritingWidth);
     const navigation = showExplorer ? Math.min(preferredNavigationWidth(), navigationLimit) : 0;
     const aiLimit = Math.min(available / 2, available - minimumWritingWidth - navigation);
     const ai = showRightPanel ? Math.max(minimumAiWidth, Math.min(aiSidebarWidth.current, aiLimit)) : 0;
@@ -2094,6 +2277,8 @@ export function DesktopShell() {
       writing: (available - navigation - ai) / available * 100,
       "ai-sidebar": ai / available * 100,
     });
+    if (timelineMode && showExplorer) fitTimelineDirectory(navigation);
+    if (revealAnalytics && analyticsMode) setAnalyticsLayoutReady(true);
   });
   useLayoutEffect(() => {
     const group = sidebarGroup.current!;
@@ -2105,7 +2290,7 @@ export function DesktopShell() {
       } else if (layoutSuspended.current && !frame) frame = requestAnimationFrame(() => {
         frame = 0;
         if (!hasWorkspaceSize(group)) return;
-        restorePanelSizes(group);
+        flushSync(() => restorePanelSizes(group, true));
         layoutSuspended.current = false;
       });
     });
@@ -2143,15 +2328,45 @@ export function DesktopShell() {
     const panel = sidebarPanel.current!;
     const group = sidebarGroup.current!;
     const target = preferredNavigationWidth();
+    const switchingSection = navigationLayoutSection.current !== section;
+    navigationLayoutSection.current = section;
     timelineLayoutReady.current = false;
     if (!hasWorkspaceSize(group)) return;
+    if (analyticsMode) {
+      delete group.dataset.sidebarMoving;
+      delete group.dataset.aiSidebarMoving;
+      stopDirectoryTransition();
+      navigationInitialized.current = true;
+      let cancelled = false;
+      // Allocate the outer writing panel before reconnecting the retained inner panel group.
+      queueMicrotask(() => {
+        if (cancelled) return;
+        flushSync(() => restorePanelSizes(group, true));
+      });
+      return () => { cancelled = true; };
+    }
+    if (switchingSection) {
+      delete group.dataset.sidebarMoving;
+      delete group.dataset.aiSidebarMoving;
+      stopDirectoryTransition();
+      navigationInitialized.current = true;
+      let cancelled = false;
+      // Panel constraints register during child layout updates; finish before the browser paints.
+      queueMicrotask(() => {
+        if (cancelled) return;
+        restorePanelSizes(group);
+        timelineLayoutReady.current = timelineMode && showExplorer;
+        if (timelineLayoutReady.current) fitTimelineDirectory(timelineNavigationWidth());
+      });
+      return () => { cancelled = true; };
+    }
     if (!showExplorer && panel.isCollapsed()) return;
 
     let frame = 0;
     let resize = 0;
     let settled = 0;
     group.dataset.sidebarRestoring = "true";
-    const animate = navigationInitialized.current && showExplorer === panel.isCollapsed();
+    const animate = navigationInitialized.current && layoutWidth.current === group.clientWidth && showExplorer === panel.isCollapsed();
     navigationInitialized.current = true;
     if (animate && !reducedMotion) group.dataset.sidebarMoving = "true";
     const timer = animate && !reducedMotion ? window.setTimeout(() => { delete group.dataset.sidebarMoving; }, 300) : 0;
@@ -2182,17 +2397,20 @@ export function DesktopShell() {
       cancelAnimationFrame(settled);
       clear();
     };
-  }, [showExplorer, timelineMode, sidebarPanel, reducedMotion]);
+  }, [section, showExplorer, timelineMode, sidebarPanel, reducedMotion]);
   useLayoutEffect(() => {
     const group = sidebarGroup.current!;
+    const switchingSection = rightLayoutSection.current !== section;
+    rightLayoutSection.current = section;
     if (!hasWorkspaceSize(group)) return;
-    if (rightSidebarInitialized.current && !reducedMotion) group.dataset.aiSidebarMoving = "true";
+    if (rightSidebarInitialized.current && !reducedMotion && !switchingSection && layoutWidth.current === group.clientWidth) group.dataset.aiSidebarMoving = "true";
+    else delete group.dataset.aiSidebarMoving;
     rightSidebarInitialized.current = true;
     restorePanelSizes(group);
     const clear = () => { delete group.dataset.aiSidebarMoving; };
     const timer = window.setTimeout(clear, reducedMotion ? 0 : 270);
     return () => { window.clearTimeout(timer); clear(); };
-  }, [showRightPanel, showExplorer, workspacePanels, reducedMotion]);
+  }, [section, showRightPanel, showExplorer, workspacePanels, reducedMotion]);
   const aiDefaultTarget = aiSettings?.preferences.defaultTarget;
   const aiTarget = aiSettings ? aiAvailability(aiSettings) : { hint: aiSettingsError || "正在读取 AI 设置…" };
   const aiSelection = aiDefaultTarget && aiTarget.label
@@ -2214,9 +2432,10 @@ export function DesktopShell() {
   }
   function selectAiTarget({ target, agentModel }: AiSelection) {
     if (!aiSettings) return;
+    setAiSettingsError("");
     void saveAiSettings(() => desktop.saveAiPreferences({
       ...aiSettings.preferences, defaultTarget: target, defaultAgentModel: agentModel,
-    })).catch(showError);
+    })).catch(error => setAiSettingsError(errorMessage(error)));
   }
   function addSelectionToChat(session: SaveQueue, selection: ChatSelection) {
     if (exit.current || active.current !== session.entry.id || locking.current.has(session.entry.id)) return;
@@ -2226,7 +2445,7 @@ export function DesktopShell() {
   function closeRightPanel() {
     run(() => showSidebar(null, undefined, true));
   }
-  const aiPanel = <AiPanel open={showAiPanel} queue={queue} editor={aiEditor} target={aiTarget} selection={aiSelection}
+  const aiPanel = <AiPanel open={showAiPanel} queue={queue} editor={aiEditor} target={aiTarget} selection={aiSelection} targetError={aiSettingsError}
     targetPicker={<AiTargetPicker settings={aiSettings} catalog={agentCatalog} selection={aiSelection}
       label={aiTarget.label ?? aiTarget.hint ?? "选择 AI 目标"} saving={savingAiSettings}
       onSelect={selectAiTarget} />}
@@ -2236,7 +2455,7 @@ export function DesktopShell() {
     selectionRequest={aiChatSelection?.sessionId === queue?.sessionId ? aiChatSelection?.selection : undefined}
     canWrite={(origin, editor) => !exit.current && !reading && active.current === origin.entry.id
       && queues.current.get(origin.entry.id) === origin && handles.current.get(origin.entry.id) === editor && !locking.current.has(origin.entry.id)} />;
-  const toast = notice && <WorkspaceToast notice={notice} onReveal={path => run(() => desktop.revealFile(path))}
+  const toast = notice && <WorkspaceToast key={notice.id} notice={notice} onReveal={path => desktop.revealFile(path)}
     onDismiss={target => setNotice(current => current === target ? null : current)} />;
   const workspaceNotice = modal?.type !== "settings" && toast;
   const rowActions: RowActions = {
@@ -2256,21 +2475,28 @@ export function DesktopShell() {
   </Tool>;
   const navigationButtons = destinations.map(([target, Icon, label]) => <Tool key={target} label={label} className="chrome-icon"
     aria-current={target === section ? "page" : undefined} onClick={() => {
-      if (target === "search") { openSearch(); return; }
+      if (target === "search") { openSearch(false); return; }
       if (target === "folders" && section === "folders") revealFolder(null);
       navigate(target);
     }}>
     <Icon size={18} strokeWidth={1.8} />
   </Tool>);
-  const sidebar = (
-    <div className="sidebar-workspace" inert={!showExplorer || (timelineMode && !showTimelineDirectory)}>
-      <nav className="sidebar-chrome chrome-band" aria-label="工作区导航">
-        {(!timelineMode || showTimelineDirectory) && <>
-          <div className="button-strip">{navigationButtons}</div>
+  const activeSection = section;
+  function renderSidebar(section: Section) {
+    const timelineMode = section === "timeline";
+    const analyticsMode = section === "analytics";
+    const isActive = section === activeSection;
+    const retained = section === "folders" || section === "search";
+    return (
+    <div className="sidebar-workspace" style={retained ? { height: "calc(100% - var(--chrome-height))" } : undefined}
+      inert={!showExplorer || (timelineMode && !showTimelineDirectory)}>
+      {!retained && <div className="sidebar-chrome chrome-band" role={timelineMode ? undefined : "navigation"} aria-label={timelineMode ? undefined : "工作区导航"}>
+        {isActive && !analyticsMode && <>
+          {!timelineMode && <div className="button-strip">{navigationButtons}</div>}
           <WindowDragRegion onError={showError} />
           {!timelineMode && hideSidebarButton}
         </>}
-      </nav>
+      </div>}
       {section === "collections" ? <CollectionExplorer items={collections} activeId={activeCollectionId} error={collectionsError}
         locked={globalLock} collapsed={collectionsCollapsed} draft={collectionDraft} onToggle={() => collapseCollections(!collectionsCollapsed)}
         onSelect={id => { if (id !== activeCollectionId) openCollection(id); }} onCreate={createCollection} onRename={id => setCollectionDraft({ id })}
@@ -2278,6 +2504,7 @@ export function DesktopShell() {
         onSave={(collection, title) => saveCollection(collection, title, collection?.description ?? "")}
         onCloseEditor={() => setCollectionDraft(current => current === collectionDraft ? undefined : current)} onError={showError}
         onRetry={() => setCollectionsRetry(value => value + 1)} />
+      : analyticsMode ? null
       : section === "assets" ? <AssetPanel onImport={files => importImages(files, "library")} onConfigure={() => openSettings("images")}
       canInsert={!reading && queue?.entry.deletedAt === null && !globalLock && !locked.includes(queue.entry.id)}
       canCover={!reading && Boolean(queue && queue.entry.deletedAt === null && !globalLock && !locked.includes(queue.entry.id))}
@@ -2291,17 +2518,20 @@ export function DesktopShell() {
           return queue.flush();
         }
       }} />
-      : <Explorer {...rowActions} ref={explorerTree} section={section} library={library} page={page}
+      : <Explorer {...rowActions} ref={section === "folders" ? directoryTree : section === "search" ? undefined : transientExplorerTree}
+        idPrefix={section === "folders" || section === "search" ? `${section}-` : undefined}
+        section={section} library={library} page={section === "search" ? searchPage : otherPage}
+        refreshing={section === "search" && searchRefreshing}
         onEmptyTrash={() => showModal({ type: "emptyTrash" }, document.getElementById("empty-trash"))}
         activeFolder={queue?.entry.deletedAt === null ? queue.snapshot().fields.categoryId : undefined}
-        timelineSelection={timelineSelection} onTimelineSelect={setTimelineSelection} includeTimelineChildren={includeTimelineChildren}
+        timelineSelection={timelineSelection} onTimelineSelect={selection => { ++viewIntent.current; setTimelineSelection(selection); }} includeTimelineChildren={includeTimelineChildren}
         directoryTrailingAction={showTimelineDirectory ? timelineDirectoryToggle : undefined}
         preserveActiveFolder={tabSelection?.restored}
-        onCreateCurrent={() => create()}
+        onCreateCurrent={() => create()} fileImportError={fileImport.errors.directory}
         onToggleAll={expand => setExpandedFolders(expand ? (library?.categories ?? []).map(folder => folder.id) : [])}
         onLocateCurrent={() => {
           if (queue?.entry.deletedAt !== null) return;
-          const pinned = document.getElementById(`entry-row-${queue.entry.id}`);
+          const pinned = explorerElement(`entry-row-${queue.entry.id}`, section);
           if (pinned?.hasAttribute("data-tree-pinned")) pinned.scrollIntoView({ block: "nearest" });
           else {
             revealDirectory();
@@ -2309,7 +2539,7 @@ export function DesktopShell() {
           }
         }}
         expanded={expandedFolders} revision={refreshCount} loading={folderLoading} pageSize={folderPageSize} caseSensitive={caseSensitive}
-        query={query} searchInputRef={searchInput} listError={listError} onRetry={refresh}
+        query={query} searchInputRef={searchInput} listError={section === "search" ? searchListError : otherListError} onRetry={refresh}
         searchSort={searchSort} selectedSearchHit={selectedSearchHit} onSearchHit={openSearchHit}
         onSearchSort={sort => { setSearchSort(sort); persist("workspace-search-sort", sort); invalidateSearch(false); }}
         onQuery={value => { if (value !== query) { setQuery(value); invalidateSearch(true); } }}
@@ -2320,7 +2550,8 @@ export function DesktopShell() {
         onReorderFolder={reorderFolder} onReorderEntry={reorderEntry}
         onCategoryAction={categoryAction} onMore={more} />}
     </div>
-  );
+    );
+  }
   return <Theme appearance={dark ? "dark" : "light"} accentColor="indigo"
     grayColor="slate" radius="small" scaling="95%" panelBackground="solid" className="theme-root">
     <div className="workspace-shell" data-mac-titlebar={macTitleBar || undefined} data-windows-titlebar={windowsTitleBar || undefined}
@@ -2359,7 +2590,7 @@ export function DesktopShell() {
         onKeyUpCapture={event => { manualLayout.current = null; delete event.currentTarget.dataset.resizing; }}
         onLayoutChange={layout => {
           const group = sidebarGroup.current;
-          // Wait for the group to record its size, then commit every panel before paint.
+          // Reserve writing width after the group records its size and before the browser paints.
           if (hasWorkspaceSize(group) && (layoutSuspended.current || layoutWidth.current !== group.clientWidth)) {
             delete group.dataset.sidebarMoving;
             delete group.dataset.aiSidebarMoving;
@@ -2405,9 +2636,12 @@ export function DesktopShell() {
                 && !layoutSuspended.current && hasWorkspaceSize(sidebarGroup.current)
                 && !sidebarGroup.current.dataset.sidebarRestoring) setExplorerOverride(false);
             }}>
-            {timelineMode ? <div className="timeline-navigation">
+            {(timelineMode || workspaceId && retainedTimelineWorkspace === workspaceId) && <Activity key={workspaceId} mode={timelineMode ? "visible" : "hidden"}><div className="timeline-navigation">
+              {timelineMode && <><nav className="sidebar-chrome chrome-band timeline-fixed-navigation" aria-label="工作区导航" inert={!showExplorer}>
+                <div className="button-strip">{navigationButtons}</div>
+              </nav>
               <div id="timeline-directory" style={{ flexBasis: showTimelineDirectory ? directoryWidth : 0 }}>
-                {sidebar}
+                {renderSidebar("timeline")}
               </div>
               {showTimelineDirectory && <div id="resize-timeline-directory" role="separator" tabIndex={0}
                 className="divider sidebar-divider navigation-divider timeline-directory-divider"
@@ -2454,21 +2688,24 @@ export function DesktopShell() {
                   const width = resizeTimelineDirectory(directoryWidth + (event.key === "ArrowLeft" ? -step : step), articleWidth);
                   persist("timeline-directory-width", width);
                 }} />}
+              </>}
               <div id="explorer" className="timeline-workspace" inert={!showExplorer}>
                   <Timeline root={timelineRoot} folder={timelineFolder} tag={timelineTag} untagged={timelineSelection.kind === "untagged"} tags={library?.tags ?? []}
                     workspaceId={navigationWorkspace === workspaceId ? workspaceId : undefined}
                     onSelectTag={(id, keyboard) => {
+                      ++viewIntent.current;
                       setTimelineSelection({ kind: "tag", id });
                       explorerTree.current?.revealTimelineTag(id, keyboard && timelineTag?.id !== id);
                     }}
                     includeChildren={includeTimelineChildren} onIncludeChildren={setIncludeTimelineChildren}
+                    status={timelineStatus} onStatusChange={status => { ++viewIntent.current; setTimelineStatus(status); }}
                     onPin={(id, pinned, scope) => run(async () => {
                       await desktop.setEntryPinned(id, pinned, scope);
                       refresh();
                     })}
-                    revision={refreshCount} actions={rowActions} sidebarToggle={hideSidebarButton}
-                    navigation={showTimelineDirectory ? undefined : <div className="button-strip">{navigationButtons}</div>}
-                    directoryToggle={showTimelineDirectory ? undefined : timelineDirectoryToggle}
+                    revision={refreshCount} actions={rowActions} sidebarToggle={timelineMode ? hideSidebarButton : null}
+                    fileImportError={fileImport.errors.timeline}
+                    directoryToggle={!timelineMode || showTimelineDirectory ? undefined : timelineDirectoryToggle}
                     blankMenu={timelineFolder || timelineRoot ? {
                       disabled: globalLock || !library,
                       onCreate: () => create(currentFolder),
@@ -2477,27 +2714,45 @@ export function DesktopShell() {
                       onAddFolder: timelineFolder?.parentId ? undefined : () => explorerTree.current?.addFolder(currentFolder),
                     } : null} />
               </div>
-            </div> : sidebar}
+            </div></Activity>}
+            {(section === "folders" || section === "search") && <nav className="sidebar-chrome chrome-band" style={{ height: "var(--chrome-height)" }} aria-label="工作区导航" inert={!showExplorer}>
+              <div className="button-strip">{navigationButtons}</div><WindowDragRegion onError={showError} />{hideSidebarButton}
+            </nav>}
+            {(["folders", "search"] as const).map(view => (section === view || workspaceId && retainedExplorers?.workspaceId === workspaceId && retainedExplorers.sections.includes(view)) &&
+              <Activity key={`${view}:${workspaceId}`} mode={section === view ? "visible" : "hidden"}>{renderSidebar(view)}</Activity>)}
+            {!timelineMode && section !== "folders" && section !== "search" && renderSidebar(section)}
           </Panel>
           {showExplorer && <Separator className={`divider sidebar-divider${timelineMode ? " navigation-divider" : ""}`}
             disableDoubleClick aria-label={timelineMode ? "调整文章时间流宽度" : "调整资源导航宽度"}
             onPointerDown={timelineMode ? stopDirectoryTransition : undefined} />}
         <Panel id="writing" minSize="0px" style={{ overflow: "hidden" }}>
-          <main className="main-workspace" aria-label="写作工作区">
-            <header className="workbench-chrome chrome-band" ref={writingChrome}>
-              {!showExplorer && <Tool id="show-sidebar" className="chrome-icon sidebar-toggle restore-sidebar" label={focusMode ? "退出专注写作" : "显示左侧栏"}
+          <main className="main-workspace" aria-label={analyticsMode ? "运营分析工作区" : "写作工作区"}>
+            <header className={analyticsMode ? "workbench-chrome chrome-band analytics-workbench-chrome" : "workbench-chrome chrome-band"} ref={writingChrome}
+              data-navigation-visible={analyticsMode ? showAnalyticsNavigation : undefined}
+              style={analyticsMode ? { "--analytics-account-width": `${analyticsAccountWidth.current}px`, "--analytics-article-width": `${analyticsArticleWidth.current}px` } as CSSProperties : undefined}>
+              {analyticsMode && <><nav className="sidebar-chrome chrome-band analytics-fixed-navigation" aria-label="工作区导航"
+                inert={!showAnalyticsNavigation}>
+                <div className="button-strip">{navigationButtons}</div>
+              </nav><div className="analytics-chrome-clip analytics-account-chrome-clip" inert={!showAnalyticsNavigation || !analyticsAccountShown}>
+              <div className="chrome-band analytics-navigation-chrome"><WindowDragRegion onError={showError} /></div>
+              </div><div className="analytics-chrome-clip analytics-article-chrome-clip" inert={!showAnalyticsNavigation}>
+              <div className="chrome-band timeline-chrome analytics-article-chrome">
+                <WindowDragRegion onError={showError} />{hideSidebarButton}
+              </div></div></>}
+              {automaticNavigationHidden && <nav className="compact-workspace-navigation" aria-label="工作区导航"><div className="button-strip">{navigationButtons}</div></nav>}
+              {!(analyticsMode ? showAnalyticsNavigation : showExplorer) && <Tool id="show-sidebar" className="chrome-icon sidebar-toggle restore-sidebar" label={focusMode ? "退出专注写作" : "显示左侧栏"}
                 onClick={focusMode ? actions.onFocusMode : toggleExplorer}><SidebarToggleIcon /></Tool>}
-              {(sessions.length > 0 || openCollections.length > 0) && <DocumentTabs sessions={sessions} replacement={tabReplacement} feedback={documentButtons} activeId={collectionMode ? null : activeId}
+              {!analyticsMode && (sessions.length > 0 || openCollections.length > 0) && <DocumentTabs sessions={sessions} replacement={tabReplacement} feedback={documentButtons} activeId={collectionMode ? null : activeId}
                 collections={openCollections} activeCollectionId={collectionMode ? activeCollectionId : undefined}
                 onSwitchCollection={openCollection} onCloseCollection={closeCollectionTab} collectionOptions={collections ?? []}
                 onAddToCollection={addToCollection} readingIds={readingIds} lockedIds={locked}
                 categories={library?.categories ?? []} onMove={moveTreeEntry} onSwitch={switchTab} onClose={closeTab} onAction={tabAction}
                 onReorder={reorderTab} onRename={renameEntry} onError={showError} />}
-              {!focusMode && <CreateMenu onCreate={() => create()} onImportLink={() => showLinkImport()}
+              {!analyticsMode && !focusMode && <CreateMenu onCreate={() => create()} onImportLink={() => showLinkImport()}
                 onImportMarkdown={() => importMarkdown()}
                 onCreateCollection={createCollection} disabled={globalLock} />}
               <WindowDragRegion onError={showError} />
-              {!focusMode && (showRightPanel || !reading && !collectionMode) && <Tool id="ai-panel-trigger" className="chrome-icon sidebar-toggle ai-panel-trigger"
+              {!analyticsMode && !focusMode && (showRightPanel || !reading && !collectionMode) && <Tool id="ai-panel-trigger" className="chrome-icon sidebar-toggle ai-panel-trigger"
                 label={showRightPanel ? "隐藏右侧栏" : "显示右侧栏"} aria-expanded={showRightPanel}
                 aria-controls="ai-sidebar" onClick={toggleRightPanel}><SidebarToggleIcon side="right" expanded={showRightPanel} /></Tool>}
             </header>
@@ -2522,17 +2777,28 @@ export function DesktopShell() {
               </div>}
               {workspaceNotice}
             </>}
-            <div className="workbench-document" hidden={collectionMode}>
+            {workspaceId && (analyticsMode || retainedAnalyticsWorkspace === workspaceId) && <Activity key={workspaceId} mode={analyticsMode && analyticsLayoutReady ? "visible" : "hidden"}>
+            <Suspense fallback={<div className="analytics-query-state" role="status">正在打开运营分析…</div>}>
+              <AnalyticsWorkspace key={workspaceId} route={analyticsRoute} onRoute={setAnalyticsRoute}
+                onAccountsLoaded={updateAnalyticsAccounts}
+                onAccountWidth={updateAnalyticsAccountWidth}
+                onAccountVisibility={setAnalyticsAccountShown} onWarning={text => setNotice({ type: "warning", text })}
+                onArticleWidth={updateAnalyticsArticleWidth} navigationVisible={showAnalyticsNavigation}
+                contentRevision={refreshCount}
+                categories={library?.categories ?? []} tags={library?.tags ?? []}
+                onOpenEntry={id => run(() => open(id, documentOpenMode, true))} />
+            </Suspense></Activity>}
+            <div className="workbench-document" hidden={collectionMode || analyticsMode}>
             {queue ? <>
               <DocumentToolbar queue={queue} categories={library?.categories ?? []} actions={actions}
                 locked={globalLock || locked.includes(queue.entry.id)}
                 display={display} onDisplayChange={(option, checked) => updateEditorDisplay(queue.entry.id, option, checked)}
-                onReveal={id => { navigate("folders"); revealDirectory(); revealFolder(id); }} />
+                onReveal={id => { navigate("folders"); revealDirectory("folders"); revealFolder(id); }} />
               <div className="document-body" data-view={viewMode}
                 id="document-body" role="tabpanel" aria-labelledby={`tab-${activeId}`}>
                 <div className="editor-stack" hidden={viewMode === "preview"}>
                   {sessions.map(session => <DocumentEditor key={session.sessionId}
-                    queue={session} active={!collectionMode && activeId === session.entry.id} reading={readingIds.includes(session.entry.id)}
+                    queue={session} active={!collectionMode && !analyticsMode && activeId === session.entry.id} reading={readingIds.includes(session.entry.id)}
                     display={displayFor(session.entry.id)} onDisplayChange={(option, checked) => updateEditorDisplay(session.entry.id, option, checked)}
                     locked={Boolean(exitMessage) || globalLock || locked.includes(session.entry.id)} clipboard={editorClipboard}
                     handle={handle => registerEditor(session.entry.id, handle)}
@@ -2569,14 +2835,24 @@ export function DesktopShell() {
         <Panel id="ai-sidebar" defaultSize="0px" minSize={minimumAiWidth} maxSize="50%" collapsible collapsedSize="0px"
           groupResizeBehavior="preserve-pixel-size" style={{ overflow: "hidden" }}>
           <aside className="right-sidebar" aria-label="右侧栏">
-            {showRightPanel && <RightSidebarToolbar value={rightPanel!} working={sidebarWorking} onError={showError} disabled={{
+            {showRightPanel && <RightSidebarToolbar value={rightPanel!} working={sidebarWorking} analyticsAvailable={canShowAnalytics} onError={showError} disabled={{
               wechat: globalLock || !canShowWechat || reading || collectionMode,
               ai: globalLock || reading || collectionMode,
               properties: globalLock || !(activeId || propertiesId),
               outline: globalLock || !queue || collectionMode,
               review: globalLock || !canShowWechat || reading || collectionMode,
+              analytics: globalLock || reading || collectionMode,
             }} onChange={mode => run(() => showSidebar(mode))} />}
             <div className="right-sidebar-content">
+              <div role="region" id="right-sidebar-analytics-panel" aria-labelledby="right-sidebar-analytics-button" hidden={!showAnalyticsPanel}>
+                {showAnalyticsPanel && activeId && workspaceId && <Suspense fallback={null}>
+                  <ArticleAnalyticsSidebar key={`${workspaceId}:${activeId}`} entryId={activeId}
+                    onFull={publication => navigate("analytics", () => setAnalyticsRoute({
+                      tab: "articles", detailId: publication.id, entryId: publication.entryId ?? undefined, accountId: publication.accountId,
+                    }))}
+ />
+                </Suspense>}
+              </div>
               <div role="region" id="right-sidebar-review-panel" aria-labelledby="right-sidebar-review-button" hidden={!showReviewPanel}>
                 {showReviewPanel && queue && workspaceId && <ReviewPanel key={`${workspaceId}:${queue.sessionId}`}
                   articleId={queue.entry.id} articleTitle={queue.entry.title || untitled}
@@ -2626,17 +2902,18 @@ export function DesktopShell() {
         </Panel>
       </Group>
       {windowsTitleBar && <WindowControls onError={showError} />}
-      <StatusBar queue={collectionMode ? undefined : queue} actions={actions} trashActive={showExplorer && section === "trash"} settingsOpen={modal?.type === "settings"}
-        syncBinding={syncState?.binding} syncActivity={syncState?.activity} syncError={automaticSyncError} syncWaitingReason={syncWaitingReason}
+      <StatusBar queue={collectionMode || analyticsMode ? undefined : queue} actions={actions} trashActive={showExplorer && section === "trash"} settingsOpen={modal?.type === "settings"}
+        syncBinding={syncState?.binding} syncActivity={syncState?.activity} syncError={automaticSyncError} syncWaitingReason={syncWaitingReason} syncSuspended={storageMigrating}
         onSync={trigger => openSettings("sync", trigger)}
-        mcpRunning={mcpStatus?.running} mcpError={mcpLoadError || mcpStatus?.error || undefined} onMcp={trigger => openSettings("mcp", trigger)} backupProgress={backupWorking}
-        migrationProgress={migrationWorking} assetRevision={assetsRevision} imageStorageEnabled={Boolean(imageTarget)}
+        mcpRunning={mcpStatus?.running} mcpEnabled={mcpStatus?.config.enabled} mcpError={mcpLoadError || mcpStatus?.error || undefined} onMcp={trigger => openSettings("mcp", trigger)} backupProgress={backupWorking}
+        migrationProgress={migrationWorking} fileImportProgress={fileImport.progress} assetRevision={assetsRevision} imageStorageEnabled={Boolean(imageTarget)}
         imageUpload={imageUpload?.sessionId === queue?.sessionId ? imageUpload : null} onError={showError}
         onPalette={trigger => showModal({ type: "palette" }, trigger)}
         onTrash={() => navigate("trash")}
         onSettings={trigger => openSettings("appearance", trigger)} />
     </div>
-    {exitMessage && <div className="exit-banner" role="status"><span>{exitMessage}</span>{!restoreRestarting && <Button size="1" variant="soft" onClick={() => {
+    {fileImport.ghost}
+    {exitMessage && !storageMigrating && <div className="exit-banner" role="status"><span>{exitMessage}</span>{!restoreRestarting && <Button size="1" variant="soft" onClick={() => {
       if (cleaning) {
         void desktop.cancelCleanup().catch(showError);
         setExitMessage("正在结束清理…");
@@ -2645,19 +2922,21 @@ export function DesktopShell() {
       exit.current!.cancelled = true;
       setExitMessage(exit.current!.restoring ? "正在取消恢复…" : "正在取消退出…");
     }}>{cleaning ? "停止清理并退出" : exit.current?.restoring ? "取消恢复" : "继续编辑"}</Button>}</div>}
-    {!exitMessage && <>
+    {(!exitMessage || storageMigrating) && <>
       {modal?.type === "settings" && <>
-        <SettingsDialog initialPage={modal.page} onPageChange={page => {
+        <SettingsDialog initialPage={modal.page} locked={storageMigrating} onPageChange={page => {
           if (settingsPage.current !== page) { settingsPage.current = page; wakeAutomaticSync.current?.(); }
         }}
           status={backupWorking ?? undefined} toast={notice?.type === "error" ? toast : undefined} key={modal!.instance} onClose={() => closeModal(modal!)} renderPage={page => {
           if (page === "about") return <AboutPage onInstall={() => finishWorkspace(undefined, true)} />;
+          if (page === "storage") return <StorageSettings blocked={globalLock || backupWorking !== null || migrationWorking !== null}
+            onMigrate={directory => finishWorkspace(undefined, false, directory)} />;
           if (page === "review") return <ReviewSettings key={workspaceId} onSaved={() => setReviewConfigurationRevision(value => value + 1)} />;
           if (page === "model") return <ModelSettings settings={aiSettings} loadError={aiSettingsError}
             saving={savingAiSettings} onSave={saveAiSettings} />;
           if (page === "mcp") return <McpSettings status={mcpStatus} loadError={mcpLoadError} onStatus={setMcpStatus} />;
           if (page === "sync") return <SyncSettings onSync={runSync} onRebuild={rebuildSync} automaticError={automaticSyncError}
-            waitingReason={syncWaitingReason} applicationBusy={globalLock} onBusyChange={busy => {
+            waitingReason={syncWaitingReason} applicationBusy={globalLock} suspended={storageMigrating} onBusyChange={busy => {
               syncSettingsBusy.current = busy; wakeAutomaticSync.current?.();
             }}
             onResolve={async (entityType, entityId, choice, remoteRevision, localGeneration) => {

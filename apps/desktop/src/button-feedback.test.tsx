@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, StrictMode } from "react";
+import { act, Activity, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ afterEach(() => vi.useRealTimers());
 
 function mount() {
   let feedback!: ReturnType<typeof useButtonFeedback>;
+  let visible = true;
   function Harness() {
     feedback = useButtonFeedback();
     return <><button {...feedback.props("copy")}>{feedback.icon("copy", <svg />)}{feedback.label("copy", "复制", "已复制")}</button>
@@ -16,9 +17,71 @@ function mount() {
   }
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
-  flushSync(() => root.render(<StrictMode><Harness /></StrictMode>));
-  return { get feedback() { return feedback; }, container, rerender() { flushSync(() => root.render(<StrictMode><Harness /></StrictMode>)); }, close() { flushSync(() => root.unmount()); container.remove(); } };
+  const render = () => flushSync(() => root.render(<StrictMode><Activity mode={visible ? "visible" : "hidden"}><Harness /></Activity></StrictMode>));
+  render();
+  return { get feedback() { return feedback; }, container, rerender: render,
+    show(value: boolean) { visible = value; render(); }, close() { flushSync(() => root.unmount()); container.remove(); } };
 }
+
+it.each(["success", "error", "cancel"])("settles a %s result completed while its page is hidden", async outcome => {
+  vi.useFakeTimers();
+  const view = mount();
+  let resolve!: (value?: boolean) => void;
+  let reject!: (error: Error) => void;
+  const request = new Promise<boolean | undefined>((done, failed) => { resolve = done; reject = failed; });
+  let task!: Promise<unknown>;
+  try {
+    flushSync(() => { task = view.feedback.run("copy", () => request); });
+    view.show(false);
+    await act(async () => {
+      if (outcome === "error") reject(new Error("隐藏期间操作失败"));
+      else resolve(outcome === "cancel" ? false : true);
+      await task;
+    });
+    flushSync(() => vi.advanceTimersByTime(1200));
+    view.show(true);
+    expect(view.container.querySelector("button")?.hasAttribute("aria-busy")).toBe(false);
+    expect(view.container.querySelector("button")?.disabled).toBe(false);
+    expect(view.feedback.status("copy")).toBeUndefined();
+    expect(view.feedback.error("copy")).toBe(outcome === "error" ? "隐藏期间操作失败" : "");
+  } finally { view.close(); }
+});
+
+it("keeps a real pending request locked after hiding and revealing its page", async () => {
+  const view = mount();
+  let resolve!: () => void;
+  const request = new Promise<void>(done => { resolve = done; });
+  let task!: Promise<unknown>;
+  try {
+    flushSync(() => { task = view.feedback.run("copy", () => request); });
+    view.show(false);
+    view.show(true);
+    expect(view.container.querySelector("button")?.getAttribute("aria-busy")).toBe("true");
+    expect(view.container.querySelector("button")?.disabled).toBe(true);
+    await act(async () => { resolve(); await task; });
+    expect(view.feedback.status("copy")).toBe("success");
+  } finally { view.close(); }
+});
+
+it("uses the remaining feedback deadline when revealing a recently completed operation", async () => {
+  vi.useFakeTimers();
+  const view = mount();
+  let resolve!: () => void;
+  const request = new Promise<void>(done => { resolve = done; });
+  let task!: Promise<unknown>;
+  try {
+    flushSync(() => { task = view.feedback.run("copy", () => request); });
+    view.show(false);
+    await act(async () => { resolve(); await task; });
+    flushSync(() => vi.advanceTimersByTime(100));
+    view.show(true);
+    expect(view.feedback.status("copy")).toBe("success");
+    flushSync(() => vi.advanceTimersByTime(899));
+    expect(view.feedback.isLocked("copy")).toBe(true);
+    flushSync(() => vi.advanceTimersByTime(1));
+    expect(view.feedback.status("copy")).toBeUndefined();
+  } finally { view.close(); }
+});
 
 it("locks duplicate entry points synchronously through the real request and one second result", async () => {
   vi.useFakeTimers();

@@ -19,7 +19,10 @@ export function releaseOptions(tag) {
 }
 export function releaseNotes(root, tag) {
   releaseVersion(tag);
-  const text = readFileSync(join(root, "docs/releases", `${tag}.md`), "utf8").trim();
+  const directory = join(root, "docs/releases");
+  const files = readdirSync(directory).filter(file => /^\d{4}-\d{2}-\d{2}-/.test(file) && file.slice(11) === `${tag}.md`);
+  if (files.length !== 1) throw new Error(`发行更新记录须为 YYYY-MM-DD-${tag}.md，且同一标签只能有一份`);
+  const text = readFileSync(join(directory, files[0]), "utf8").trim();
   if (text.length < 160 || !/[\u4e00-\u9fff]/.test(text) || /\bTODO\b|\bTBD\b|待填写|占位内容|<填写/i.test(text)) {
     throw new Error("请提交本次发行的详细中文更新记录，移除占位内容");
   }

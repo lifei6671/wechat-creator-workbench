@@ -28,7 +28,7 @@ import "@milkdown/kit/prose/view/style/prosemirror.css";
 import "@milkdown/kit/prose/tables/style/tables.css";
 import "@milkdown/kit/prose/gapcursor/style/gapcursor.css";
 import "./editor.css";
-import { inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairInlineStrong } from "./inline-changes";
+import { completeInlineLink, inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairImageOpeningBracket, repairInlineStrong } from "./inline-changes";
 import type { WorkspaceSearchHit } from "../shared-types";
 import { locateSearchHit } from "./search-location";
 import { projectReviewText, reviewRanges, type ReviewSnapshot, type ReviewMark, type ReviewRange } from "./review-projection";
@@ -797,7 +797,11 @@ export function MarkdownEditor(props: Props) {
                 if (!isWritable(view) || view.composing) return;
                 const changes = fenceComposition;
                 fenceComposition = [];
-                const tr = promoteCodeFence(view.state, changes);
+                const lastEdit = changes.filter(change => change.docChanged).at(-1);
+                const tr = promoteCodeFence(view.state, changes)
+                  ?? (lastEdit?.doc === view.state.doc
+                    ? repairImageOpeningBracket(lastEdit, view.state, source => ctx.get(remarkCtx).parse(source))
+                      ?.setMeta("composition", lastEdit.getMeta("composition")) : null);
                 if (tr) view.dispatch(tr);
               }, 0);
               return false;
@@ -976,7 +980,9 @@ export function MarkdownEditor(props: Props) {
               if (fence) return fence;
             }
           }
-          return repairInlineStrong(transaction, state, source => ctx.get(parserCtx)(source));
+          return (ctx.get(editorViewCtx).composing ? null : repairImageOpeningBracket(transaction, state, source => ctx.get(remarkCtx).parse(source)))
+            ?? completeInlineLink(transaction, state, source => ctx.get(remarkCtx).parse(source))
+            ?? repairInlineStrong(transaction, state, source => ctx.get(parserCtx)(source));
         },
       })))
       .use($prose(() => new Plugin<DecorationSet>({

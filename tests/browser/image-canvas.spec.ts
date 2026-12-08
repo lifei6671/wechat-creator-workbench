@@ -21,6 +21,61 @@ async function withoutNativeWebp(page: Page) {
   });
 }
 
+for (const [width, height, expectedScale] of [[1360, 840, .95], [1000, 640, .59]])
+for (const reducedMotion of ["no-preference", "reduce"] as const) test(`opens directly at the fitted image position at ${width}x${height} with ${reducedMotion} motion`, async ({ page }) => {
+  await page.setViewportSize({ width, height });
+  await page.emulateMedia({ reducedMotion });
+  await page.addInitScript(() => {
+    const frames: { x: number; y: number; scale: number; transforms: string[] }[] = [];
+    Reflect.set(window, "imageOpeningFrames", frames);
+    function sample() {
+      const caption = document.querySelector<HTMLElement>(".image-canvas-board-caption");
+      const canvas = document.querySelector<HTMLCanvasElement>(".image-canvas-workspace canvas");
+      const app = document.querySelector<HTMLElement>(".image-canvas-app");
+      if (caption && canvas && canvas.getBoundingClientRect().width > 1 && app) {
+        const box = caption.getBoundingClientRect();
+        const transforms: string[] = [];
+        for (let parent = app.parentElement; parent; parent = parent.parentElement) transforms.push(getComputedStyle(parent).transform);
+        frames.push({ x: box.x, y: box.y, scale: Number(app.style.getPropertyValue("--ic-view-scale")), transforms });
+      }
+      if (frames.length < 16) requestAnimationFrame(sample);
+    }
+    requestAnimationFrame(sample);
+  });
+  await open(page);
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "imageOpeningFrames").length)).toBe(16);
+  const frames = await page.evaluate(() => Reflect.get(window, "imageOpeningFrames") as { x: number; y: number; scale: number; transforms: string[] }[]);
+  const final = frames.at(-1)!;
+  expect(final.scale).toBeCloseTo(expectedScale, 4);
+  for (const frame of frames) {
+    expect(frame.x, JSON.stringify(frames)).toBeCloseTo(final.x, 1);
+    expect(frame.y, JSON.stringify(frames)).toBeCloseTo(final.y, 1);
+    expect(frame.scale, JSON.stringify(frames)).toBeCloseTo(final.scale, 4);
+    expect(frame.transforms, JSON.stringify(frames)).toEqual(final.transforms);
+  }
+});
+
+test("keeps crop preview proportional and completion visible at 1000x640", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 640 });
+  await open(page);
+  await page.getByRole("button", { name: "裁剪", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "裁剪图片", exact: true });
+  const done = dialog.getByRole("button", { name: "完成裁剪" });
+  await expect(done).toBeEnabled();
+  const bounds = (await dialog.boundingBox())!;
+  const button = (await done.boundingBox())!;
+  expect(bounds.y).toBeGreaterThanOrEqual(0);
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual(640);
+  expect(button.y + button.height).toBeLessThanOrEqual(640);
+  const preview = await dialog.locator(".ic-crop-area canvas").evaluate(canvas => {
+    const image = canvas as HTMLCanvasElement, box = image.getBoundingClientRect();
+    return { displayed: box.width / box.height, original: image.width / image.height };
+  });
+  expect(preview.displayed).toBeCloseTo(preview.original, 2);
+  await done.click();
+  await expect(dialog).toBeHidden();
+});
+
 test("encodes actual WebP with transparency when native canvas encoding is unavailable", async ({ page }) => {
   await withoutNativeWebp(page);
   await open(page);
@@ -300,7 +355,7 @@ for (const background of ["纯色", "渐变", "壁纸"]) test(`rounded backgroun
   await expect.poll(async () => (await snapshot(page)).scene.artboard.cornerRadius).toBe(100);
   await page.getByRole("button", { name: "适应画板", exact: true }).click();
   await expect.poll(async () => page.evaluate(() => {
-    const canvas = document.querySelector<HTMLCanvasElement>(".image-canvas-workspace canvas")!;
+    const canvas = [...document.querySelectorAll<HTMLCanvasElement>(".image-canvas-workspace canvas")].at(-1)!;
     const bounds = canvas.getBoundingClientRect();
     const caption = document.querySelector(".image-canvas-board-caption")!.getBoundingClientRect();
     const scale = parseFloat(document.querySelector<HTMLElement>(".image-canvas-app")!.style.getPropertyValue("--ic-view-scale"));
@@ -340,10 +395,49 @@ test("crops original pixels and undoes the result without flattening the image",
   await page.getByRole("spinbutton", { name: "裁剪高度" }).fill("300");
   await page.getByRole("button", { name: "完成裁剪" }).click();
   await expect.poll(async () => (await snapshot(page)).scene.layers[0].crop).toEqual({ x: 100, y: 80, width: 400, height: 300 });
+  await page.getByRole("button", { name: "PNG", exact: true }).click();
+  await page.getByRole("button", { name: "另存为图片", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).saved).toBe(1);
+  const output = (await snapshot(page)).output!;
+  expect(output).toMatchObject({ width: 400, height: 300, mime: "png" });
+  expect(output.cornerPixel![3]).toBe(255);
+  expect(output.bottomPixel![3]).toBe(255);
   await page.getByRole("button", { name: "撤销", exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).scene.layers[0].crop).toEqual({ x: 0, y: 0, width: 1000, height: 650 });
+  expect((await snapshot(page)).scene.artboard).toMatchObject({ width: 1000, height: 650 });
   await page.getByRole("button", { name: "重做", exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).scene.layers[0].width).toBe(400);
+  expect((await snapshot(page)).scene.artboard).toMatchObject({ width: 400, height: 300 });
+});
+
+test("keeps the valid crop and reports an oversized restore without an uncaught error", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await open(page);
+  await page.getByRole("button", { name: "裁剪", exact: true }).click();
+  await expect(page.getByRole("button", { name: "完成裁剪" })).toBeEnabled();
+  await page.getByRole("spinbutton", { name: "裁剪宽度" }).fill("100");
+  await page.getByRole("spinbutton", { name: "裁剪高度" }).fill("65");
+  await page.getByRole("button", { name: "完成裁剪" }).click();
+  await page.getByRole("spinbutton", { name: "图片宽度", exact: true }).fill("1000");
+  await page.getByRole("slider", { name: "四周留白", exact: true }).fill("1");
+  await page.getByRole("slider", { name: "四周留白", exact: true }).fill("0");
+  await expect.poll(async () => (await snapshot(page)).scene).toMatchObject({
+    artboard: { width: 1000, height: 650 }, layers: [{ width: 1000, height: 650, crop: { width: 100, height: 65 } }],
+  });
+  const before = (await snapshot(page)).scene;
+  await page.getByRole("button", { name: "裁剪", exact: true }).click();
+  await expect(page.getByRole("button", { name: "恢复原图" })).toBeEnabled();
+  await page.getByRole("button", { name: "恢复原图" }).click();
+  await page.getByRole("button", { name: "完成裁剪" }).click();
+  await expect(page.getByRole("heading", { name: "裁剪图片", exact: true })).toBeHidden();
+  await expect(page.locator(".ic-error")).toContainText("4000 万像素");
+  expect((await snapshot(page)).scene).toEqual(before);
+  expect(errors).toEqual([]);
+  await page.getByRole("button", { name: "PNG", exact: true }).click();
+  await page.getByRole("button", { name: "复制成品", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).completed).toBe(1);
+  expect((await snapshot(page)).output).toMatchObject({ width: 1000, height: 650 });
 });
 
 test("adds images and switches selection-driven layouts while keeping all layers editable", async ({ page }) => {

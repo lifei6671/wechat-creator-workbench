@@ -1,0 +1,18 @@
+.storage-settings { padding: 18px 20px; }
+.storage-current-row { display: flex; align-items: flex-start; gap: 20px; }
+.storage-current-row > div { flex: 1; min-width: 0; }
+.storage-current-row > button { flex-shrink: 0; }
+.storage-label { font-weight: 500; margin-bottom: 8px; }
+.storage-path { color: var(--gray-11); overflow-wrap: anywhere; line-height: 1.65; font-size: 13px; }
+.storage-destination { border-top: 0.5px solid var(--gray-6); margin-top: 22px; padding-top: 20px; }
+.storage-destination > .setting-hint { margin: 8px 0 0; }
+.storage-progress-slot { min-height: 92px; padding-top: 18px; }
+.storage-progress-text { display: flex; align-items: center; gap: 8px; }
+.storage-progress-slot .setting-hint { margin: 10px 0 0; }
+.storage-progress-track { height: 3px; overflow: hidden; background: var(--accent-4); margin-top: 10px; }
+.storage-progress-track::after { content: ""; display: block; width: 35%; height: 100%; background: var(--accent-9); animation: storage-progress 1.6s ease-out infinite; }
+.storage-spinner { animation: storage-spin 1s linear infinite; flex-shrink: 0; }
+.storage-actions { display: flex; justify-content: flex-end; gap: 10px; }
+@keyframes storage-spin { to { transform: rotate(360deg); } }
+@keyframes storage-progress { from { transform: translateX(-100%); } to { transform: translateX(385%); } }
+@media (prefers-reduced-motion: reduce) { .storage-spinner, .storage-progress-track::after { animation: none; } }

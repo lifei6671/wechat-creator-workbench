@@ -117,8 +117,7 @@ export function ReviewPanel({ editor, articleId, articleTitle, configurationRevi
     <ActionError error={error} />
     {!settings && !error && <p className="review-hint" role="status">正在读取设置…</p>}
     {settings && !enabled && <div className="review-empty"><p>请先配置朱雀文本检测。</p><Button size="1" variant="soft" onClick={onSettings}>前往设置</Button></div>}
-    {enabled && !result && !busy && !stale && !error && <p className="review-hint">主动检测当前正文或选区。</p>}
-    {busy && <p className="review-hint" role="status">正在检测当前快照…</p>}
+    {busy && <p className="review-hint" role="status">{lastScope.current === "selection" ? "正在检测选区…" : "正在检测正文…"}</p>}
     {stale && !busy && <p className="review-stale" role="status">正文已修改，请重新检测。</p>}
     {valid && <>
       <p className="review-hint">检测范围：{result.scope === "document" ? "全文正文" : "选区"}</p>
@@ -138,7 +137,7 @@ export function ReviewPanel({ editor, articleId, articleTitle, configurationRevi
           <span className="review-excerpt">{excerpt.length > 100 ? `${excerpt.slice(0, 100)}…` : excerpt}</span>
         </button>;
       })}</div>
-      <p className="review-metadata">{result.result.cacheHit ? "缓存命中，本次未发起请求" : result.result.chargedTokens === null ? "本次用量未知" : `本次扣减 ${result.result.chargedTokens.toLocaleString()} token`}<br />检测于 {new Date(result.result.checkedAt).toLocaleString()}</p>
+      <p className="review-metadata">{result.result.cacheHit ? "使用上次检测结果，本次不消耗检测额度" : result.result.chargedTokens === null ? "本次用量未知" : `本次用量 ${result.result.chargedTokens.toLocaleString()} token`}<br />检测于 {new Date(result.result.checkedAt).toLocaleString()}</p>
     </>}
     {(result || stale) && <Button size="1" color="gray" variant="soft" title="跳过缓存，会额外消耗检测额度"
       loading={buttons.status("force") === "pending"} {...buttons.props("force", blocked || lastScope.current === "selection" && (!selectionEnabled || !hasSelection))}

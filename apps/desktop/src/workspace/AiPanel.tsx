@@ -40,6 +40,7 @@ interface Props {
   target: { label?: string; hint?: string };
   selection?: AiSelection;
   targetPicker: ReactNode;
+  targetError?: string;
   canChat: boolean;
   canEdit: boolean;
   canSend?(): boolean;
@@ -210,7 +211,7 @@ function AiConversation(props: Props & { session: ConversationSession; onIdle: (
 }
 
 function ConversationView({
-  open, queue, editor, target, selection, targetPicker, canChat, canEdit, canSend, tagSuggestions, selectionRequest, onClose, onSettings,
+  open, queue, editor, target, selection, targetPicker, targetError, canChat, canEdit, canSend, tagSuggestions, selectionRequest, onClose, onSettings,
   runtime, session, onIdle, loadHistory, trackWork, error, report, clear, targets, stored, progress, unavailable, apply, applyProperties, reject,
 }: Props & {
   runtime: AssistantRuntime; loadHistory(): Promise<void>; error: string; report(failure: unknown): void;
@@ -405,8 +406,8 @@ function ConversationView({
             </ThreadPrimitive.Messages>
           </div>
         </>}
-      <ActionError error={error} />
     </ThreadPrimitive.Viewport>
+    <ActionError className="ai-operation-feedback" error={targetError || error} />
     <ComposerPrimitive.Root className="ai-composer" autoComplete="off" onSubmit={event => {
       event.preventDefault();
       const text = aui.composer.getState().text.trim();

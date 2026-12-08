@@ -2,7 +2,7 @@
 import { validateImagePayload } from "./reference-image-canvas.mjs";
 import { declarations } from "../dist/client-planning.js";
 export const KiB = 1024;
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 export const MiB = 1024 * KiB;
 export const MAX_PUSH_BYTES = MiB;
 export const MAX_BLOB_BYTES = 25 * MiB;

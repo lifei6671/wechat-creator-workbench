@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod ai;
+mod analytics;
 mod assets;
 mod backup;
 mod canvas_preview_cache;
@@ -9,10 +10,12 @@ mod clipboard;
 mod commands;
 mod content;
 mod db;
+mod file_import;
 mod github_import;
 mod graphics;
 mod image_canvas;
 mod link_import;
+mod local_storage;
 mod mcp;
 mod review;
 mod secrets;
@@ -27,6 +30,7 @@ use ai::{
     AiService, ai_agent_models, ai_cancel, ai_chat_stream, ai_generate, ai_jobs, ai_test_target,
     settings::*,
 };
+use analytics::*;
 use assets::{Assets, commands::*, publishing::*};
 use assets::integrity::{asset_integrity,asset_recover_original};
 use assets::version_cleanup::{image_version_status,image_version_keep,image_version_restore};
@@ -43,9 +47,11 @@ use commands::*;
 use content::recovery::{editor_recovery_put, editor_recovery_list, editor_recovery_get, editor_recovery_discard, editor_recovery_restore};
 use content::trash::{empty_trash, trash_retention};
 use db::Workspace;
+use file_import::import_document;
 use graphics::gpu_acceleration;
 use image_canvas::{image_canvas_import,image_canvas_info,image_canvas_read,image_project_open,image_project_save,image_render_prepare,image_render_commit};
 use link_import::{import_clipping, import_link};
+use local_storage::{LocalStorage, storage_choose_directory, storage_commit_migration, storage_status};
 use mcp::{McpServer, mcp_copy_config, mcp_reset_token, mcp_save, mcp_status};
 use review::{
     ReviewService, review_cache_delete, review_cache_list, review_check, review_clear_cache, review_test_connection, review_usage,
@@ -158,8 +164,19 @@ fn main() {
                 .build(),
         )
         .setup(|app| {
-            let dir = app.path().app_local_data_dir()?.join("workspace");
-            std::fs::create_dir_all(&dir)?;
+            let storage = match LocalStorage::open(&app.path().app_local_data_dir()?) {
+                Ok(storage) => storage,
+                Err(error) => {
+                    use tauri_plugin_dialog::DialogExt;
+                    app.dialog().message(error.to_string())
+                        .title("无法打开本地数据")
+                        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                        .blocking_show();
+                    return Err(error.into());
+                }
+            };
+            let dir = storage.root().to_owned();
+            app.manage(storage);
             let (db, backups) = Backups::open(&dir)?;
             db.prune_completed_editor_recovery()?;
             app.manage(backups);
@@ -176,6 +193,7 @@ fn main() {
                 app.path().app_cache_dir()?.join("article-review"),
             )?);
             app.manage(db);
+            app.manage(AnalyticsJobs::default());
             app.manage(McpServer::default());
             app.manage(AppUpdater::default());
             app.manage(sync::SyncConnection::new()?);
@@ -204,6 +222,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            storage_status,
+            storage_choose_directory,
+            storage_commit_migration,
             review_settings,
             review_save_settings,
             review_check,
@@ -217,6 +238,37 @@ fn main() {
             app_update_check,
             app_update_download,
             app_update_install,
+            analytics_accounts,
+            analytics_create_account,
+            analytics_pick_files,
+            analytics_import_files,
+            analytics_import_article_report,
+            analytics_import_drop,
+            analytics_list_imports,
+            analytics_preview_import,
+            analytics_entry_candidates,
+            analytics_publications_for_entry,
+            analytics_register_publication,
+            analytics_match_publication,
+            analytics_confirm_account_report,
+            analytics_revoke_import,
+            analytics_reparse_import,
+            analytics_reaggregate_import,
+            analytics_confirm_period,
+            analytics_list_conflicts,
+            analytics_resolve_conflict,
+            analytics_article_detail,
+            analytics_overview,
+            analytics_list_articles,
+            analytics_published_articles,
+            analytics_compare_articles,
+            analytics_topic_performance,
+            analytics_collection_tasks,
+            analytics_preview_collection_report,
+            analytics_confirm_collection_report,
+            analytics_account_trends,
+            analytics_record_followers,
+            analytics_import_status,
             library,
             entries,
             get_entry,
@@ -228,6 +280,7 @@ fn main() {
             resolve_wechat_recommendations,
             create_entry,
             import_markdown,
+            import_document,
             list_collections,
             save_collection,
             delete_collection,

@@ -77,12 +77,16 @@ test("selection review preserves its captured scope and forced recheck makes one
 
 test("settings never reveal a saved key and retain usage after cache clearing",async({page})=>{
   await page.getByRole("button",{name:"审查设置",exact:true}).click();
-  await expect(page.getByLabel("API Key",{exact:true})).toHaveValue("");
-  await expect(page.getByText("2026-11（UTC 月）已观测扣减 60 token")).toBeVisible();
-  await expect(page.locator(".review-usage")).toContainText("成功调用 3 次，其中 1 次用量未知");
+  await expect(page.getByLabel("API 密钥",{exact:true})).toHaveValue("");
+  await expect(page.getByText("2026-11：60 token")).toBeVisible();
+  await expect(page.locator(".review-usage")).toContainText("检测次数 3，用量未知的检测次数 1");
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
   await page.getByRole("button",{name:"清理缓存",exact:true}).click();
   await expect(page.getByRole("button",{name:"已清理",exact:true})).toBeDisabled();
-  await expect(page.getByText("2026-11（UTC 月）已观测扣减 60 token")).toBeVisible();
+  await expect(page.getByText("2026-11：60 token")).toBeVisible();
+  await page.clock.runFor(1000);
+  await expect(page.getByRole("button",{name:"清理缓存",exact:true})).toBeEnabled();
 });
 
 test("dark mode long documents build projection and decorations without network requests",async({page},testInfo)=>{

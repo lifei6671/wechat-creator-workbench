@@ -15,6 +15,8 @@ import type {
 } from "../../../packages/shared-types";
 
 export interface ImageTarget { endpoint: string; region: string; bucket: string; prefix: string; publicBase: string }
+export interface StorageStatus { directory: string; busy: boolean }
+export type StorageStage = "wait" | "copy" | "verify" | "restart";
 export interface AppInfo { name: string; version: string; platform: string; arch: string; updatesEnabled: boolean }
 export interface AppUpdateStatus {
   phase: "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing";
@@ -33,6 +35,8 @@ export interface AssetRow {
   uploadStatus: "queued" | "running" | "retrying" | "completed" | "failed" | null;
   uploadError: string | null; cleanupError: string | null; publicUrl: string | null;
   preserveSource?: boolean;
+  createdAt?: number;
+  references?: string[];
 }
 export interface AssetIntegrityItem {
   id: string; name: string; state: "local" | "sync" | "hosted" | "missing" | "corrupt"; canRestore: boolean;
@@ -89,6 +93,7 @@ export interface SyncConflict {
   remoteRevision: number | null;
   localGeneration: number | null;
   directoryDifference?: { localPath: string; remotePath: string; onlyDifference: boolean };
+  contentNames?: Record<string, string>;
 }
 export type AiAgent = "codex" | "claude_code";
 export type AiModelKind = "local" | "custom";
@@ -230,6 +235,12 @@ export const desktop = {
   importClipping: (clipping: Omit<WebClipping, "unavailableAttachments">, categoryId: string | null, downloadImages: boolean) =>
     invoke<Extract<LinkImportResult, { kind: "article" }>["article"]>("import_clipping", { clipping, categoryId, downloadImages }),
   importMarkdown: (categoryId: string | null) => invoke<{ entry: Entry; unavailableImages: number } | null>("import_markdown", { categoryId }),
+  importDocument: async (file: File, categoryId: string | null) => {
+    if (file.size > 8 * 1024 * 1024) throw new Error("单个文档不能超过 8 MB");
+    return invoke<{ entry: Entry; unavailableImages: number }>("import_document", await file.arrayBuffer(), {
+      headers: { "x-document-metadata": encodeURIComponent(JSON.stringify({ name: file.name, categoryId })) },
+    });
+  },
   retryWechatImages: (entry: string) => invoke<WechatImportJob>("wechat_retry_images", { entry }),
   wechatGraphics: (markdown: string) => invoke<SourceFragment[]>("wechat_graphics", { markdown }),
   mcpStatus: () => invoke<McpStatus>("mcp_status"),
@@ -297,6 +308,10 @@ export const desktop = {
   aiProposalStatus: (proposalId: string, status: Exclude<AiProposalStatus, "pending">) =>
     invoke<void>("ai_proposal_status", { proposalId, status }),
   backupSettings: () => invoke<BackupSettings>("backup_settings"),
+  storageStatus: () => invoke<StorageStatus>("storage_status"),
+  chooseStorageDirectory: () => invoke<string | null>("storage_choose_directory"),
+  commitStorageMigration: (directory: string) => invoke<void>("storage_commit_migration", { directory }),
+  onStorageProgress: (callback: (stage: StorageStage) => void) => listen<StorageStage>("storage-progress", event => callback(event.payload)),
   configureBackup: (target: BackupTarget, secret?: ImageSecret) => invoke<void>("backup_configure", { target, secret }),
   backupUseImageStorage: () => invoke<void>("backup_use_image_storage"),
   exportWorkspace: (preferences: Record<string, unknown>) => invoke<string | null>("backup_export_workspace", { preferences }),
@@ -327,7 +342,7 @@ export const desktop = {
   cancelExit: () => invoke<void>("cancel_exit"),
   finishExit: () => invoke<void>("finish_exit"),
   cancelCleanup: () => invoke<void>("cancel_asset_cleanup"),
-  assetLibrary: (page = 0) => invoke<AssetLibrary>("asset_library", { page }),
+  assetLibrary: (page = 0, query = "") => invoke<AssetLibrary>("asset_library", { page, query }),
   assetDetail: (id: string) => invoke<AssetRow | null>("asset_detail", { id }),
   onAssetsChanged: (callback: () => void) => listen("assets-changed", callback),
   assetImport: async (file: File, origin: "attachment" | "library" = "attachment") => {
@@ -358,7 +373,7 @@ export const desktop = {
   assetThumbnail: (id: string) => invoke<ArrayBuffer>("asset_thumbnail", { id }),
   localizeImage: (url: string) => invoke<string>("asset_localize_image", { url }),
   assetUpload: (id: string) => invoke<void>("asset_upload", { id }),
-  assetExport: (id: string) => invoke<boolean>("asset_export", { id }),
+  assetExport: (id: string) => invoke<string | null>("asset_export", { id }),
   imageStorageSave: (target: ImageTarget | null, secret?: ImageSecret, options?: ImageUploadOptions) => invoke<void>("image_storage_save", { target, secret, options }),
   imageStorageSettings: () => invoke<{ target: ImageTarget | null; enabled: boolean; secret: ImageSecret | null; options: ImageUploadOptions }>("image_storage_settings"),
   imageStorageTarget: () => invoke<ActiveImageStorage | null>("image_storage_target"),

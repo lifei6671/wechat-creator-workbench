@@ -65,7 +65,47 @@ it("saves a changed sync address, retains drafts during status refresh and keeps
   } finally { flushSync(() => root.unmount()); container.remove(); }
 });
 
-let enterSection: (section: HTMLElement) => void;
+it("suspends sync reads during migration, ignores late shutdown failures and resumes genuine error reporting afterward", async () => {
+  const binding = { url: "https://sync.example.test/", deviceId: "local", instanceId: "instance", epoch: "epoch", paused: false };
+  const status = vi.spyOn(desktop, "syncStatus").mockResolvedValue(binding);
+  vi.mocked(desktop.syncActivity).mockResolvedValue({ phase: "idle", error: null, lastExchangeAt: 1, hasLocalContent: true, initialized: true, pending: false, incoming: false, issues: 0 });
+  vi.spyOn(desktop, "syncDevices").mockResolvedValue({ currentDeviceId: "local", devices: [] });
+  let changed!: () => void;
+  vi.mocked(desktop.onSyncStatusChanged).mockImplementation(async callback => { changed = callback; return () => {}; });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const render = (suspended: boolean) => flushSync(() => root.render(<Theme><SyncSettings suspended={suspended}
+    onSync={vi.fn()} onResolve={vi.fn()} onRebuild={vi.fn()} /></Theme>));
+  try {
+    render(false);
+    await vi.waitFor(() => expect(container.querySelector(".sync-state")?.textContent).toBe("已同步"));
+    let reject!: (reason: unknown) => void;
+    status.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+    changed();
+    render(true);
+    const readsAtSuspension = status.mock.calls.length;
+    await act(async () => {
+      reject({ code: "EXIT_PENDING", message: "数据库已关闭，应用正在重启" });
+      changed();
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(status).toHaveBeenCalledTimes(readsAtSuspension);
+    expect(container.querySelector(".sync-state")?.textContent).toBe("等待同步");
+    expect(container.querySelector(".sync-state")?.getAttribute("title")).toBe("等待同步");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect([...container.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "立即同步").every(button => button.disabled)).toBe(true);
+
+    render(false);
+    await vi.waitFor(() => expect(container.querySelector(".sync-state")?.textContent).toBe("已同步"));
+    expect(status.mock.calls.length).toBeGreaterThan(readsAtSuspension);
+    status.mockRejectedValueOnce(new Error("同步服务不可用，请稍后重试"));
+    changed();
+    await vi.waitFor(() => expect(container.querySelector(".sync-state")?.textContent).toBe("同步失败"));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("同步服务不可用，请稍后重试");
+  } finally { flushSync(() => root.unmount()); container.remove(); }
+});
+
 it("shows seven-day trash retention and persists changes including disabling automatic cleanup", async () => {
   const preference = vi.spyOn(desktop, "trashRetention").mockImplementation(async days => days ?? 7);
   const container = document.body.appendChild(document.createElement("div"));
@@ -116,14 +156,6 @@ beforeEach(() => {
   vi.spyOn(desktop, "syncActivity").mockResolvedValue(null);
   vi.spyOn(desktop, "syncConflicts").mockResolvedValue([]);
   vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  });
-  vi.stubGlobal("IntersectionObserver", class {
-    constructor(callback: (entries: { isIntersecting: boolean; target: Element }[]) => void) {
-      enterSection = section => callback([{ isIntersecting: true, target: section }]);
-    }
     observe() {}
     unobserve() {}
     disconnect() {}
@@ -503,6 +535,7 @@ it.each(["collection", "collection_edge"] as const)("shows both %s versions and 
   vi.mocked(desktop.syncConflicts).mockResolvedValue([{
     entityType, entityId: "item", reason: "版本不同", local: { title: "本地白板", description: "本地说明", label: "本地连线", sourceNodeId: "a", targetNodeId: "b" },
     remote: { title: "云端白板", description: "云端说明", label: "云端连线", sourceNodeId: "b", targetNodeId: "c" },
+    contentNames: { a: "选题笔记", b: "参考文章", c: "发布计划" },
     remoteDeleted: false, resolvable: true, canKeepLocal: true, remoteRevision: 2, localGeneration: 1,
   }]);
   try {
@@ -511,7 +544,11 @@ it.each(["collection", "collection_edge"] as const)("shows both %s versions and 
     const local = container.querySelector<HTMLTextAreaElement>('[aria-label="本地版本"]')!;
     const remote = container.querySelector<HTMLTextAreaElement>('[aria-label="云端版本"]')!;
     expect(local.value).toContain(entityType === "collection" ? "本地说明" : "本地连线");
-    expect(remote.value).toContain(entityType === "collection" ? "云端说明" : "终点：c");
+    expect(remote.value).toContain(entityType === "collection" ? "云端说明" : "终点：发布计划");
+    if (entityType === "collection_edge") {
+      expect(local.value).toContain("起点：选题笔记");
+      expect(container.querySelector(".sync-conflict-technical")?.textContent).toContain('"sourceNodeId": "a"');
+    }
     expect(local.readOnly && remote.readOnly).toBe(true);
     for (const text of ["保留本地版本", "采用云端版本", "另存副本"]) {
       expect([...container.querySelectorAll("button")].find(button => button.textContent === text)?.disabled).toBe(false);
@@ -717,7 +754,7 @@ it("filters settings by field names and retains entered values while switching c
     flushSync(() => search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     expect(buttons()[0].getAttribute("aria-current")).toBe("location");
     expect(document.activeElement?.id).toBe("settings-mcp");
-    expect(draft.closest("section")?.hidden).toBe(false);
+    expect(draft.closest("section")?.hidden).toBe(true);
     change(search, "");
     flushSync(() => buttons().find(button => button.textContent === "AI 代理")!.click());
     expect(draft.closest("section")?.hidden).toBe(false);
@@ -728,13 +765,7 @@ it("filters settings by field names and retains entered values while switching c
   }
 });
 
-it("opens at the requested section, tracks the scroll position and loads storage sections when reached", async () => {
-  const offsets: Record<string, number> = {
-    appearance: 0, shortcuts: 460, migration: 600, model: 720, mcp: 980, sync: 1180, images: 1250, backups: 1620,
-  };
-  vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
-    return offsets[this.id.replace("settings-section-", "")] ?? 0;
-  });
+it("opens one settings category at a time, loads on selection and retains each category's scroll position", async () => {
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
@@ -743,31 +774,30 @@ it("opens at the requested section, tracks the scroll position and loads storage
   flushSync(() => root.render(<SettingsDialog initialPage="model" renderPage={renderPage} onClose={() => {}} />));
   try {
     const viewport = document.querySelector<HTMLElement>(".settings-pages")!;
-    expect(viewport.scrollTop).toBe(720);
+    expect(viewport.scrollTop).toBe(0);
     expect(active()).toBe("AI 代理");
     expect(document.activeElement?.id).toBe("settings-model");
     expect(renderPage).not.toHaveBeenCalledWith("backups");
     expect(renderPage).not.toHaveBeenCalledWith("sync");
+    viewport.scrollTop = 310;
 
     const backupAnchor = document.querySelector<HTMLButtonElement>('[aria-controls="settings-section-backups"]')!;
     flushSync(() => backupAnchor.click());
-    expect(viewport.scrollTop).toBe(1620);
+    expect(viewport.scrollTop).toBe(0);
     expect(active()).toBe("数据库备份");
     expect(document.activeElement?.id).toBe("settings-backups");
-    flushSync(() => enterSection(document.getElementById("settings-section-backups")!));
     expect(renderPage).toHaveBeenCalledWith("backups");
-
-    viewport.scrollTop = 1120;
+    expect(document.getElementById("settings-section-model")!.hidden).toBe(true);
+    viewport.scrollTop = 120;
     viewport.dispatchEvent(new Event("scroll"));
-    await vi.waitFor(() => expect(active()).toBe("MCP 服务"));
-    viewport.scrollTop = 1200;
-    viewport.dispatchEvent(new Event("scroll"));
-    await vi.waitFor(() => expect(active()).toBe("同步"));
-    flushSync(() => enterSection(document.getElementById("settings-section-sync")!));
-    expect(renderPage).toHaveBeenCalledWith("sync");
-    viewport.scrollTop = 0;
-    viewport.dispatchEvent(new Event("scroll"));
-    await vi.waitFor(() => expect(active()).toBe("通用"));
+    expect(active()).toBe("数据库备份");
+    flushSync(() => document.querySelector<HTMLButtonElement>('[aria-controls="settings-section-model"]')!.click());
+    expect(viewport.scrollTop).toBe(310);
+    expect(active()).toBe("AI 代理");
+    flushSync(() => backupAnchor.click());
+    expect(viewport.scrollTop).toBe(120);
+    expect([...document.querySelectorAll<HTMLElement>(".settings-page")].filter(section => !section.hidden).map(section => section.id))
+      .toEqual(["settings-section-backups"]);
   } finally {
     flushSync(() => root.unmount());
     container.remove();
@@ -1106,6 +1136,21 @@ it("shows migration completion on its button and leaves canceled file selection 
     await vi.waitFor(() => expect(importButton.textContent).toBe("导入失败"));
     flushSync(() => render({ error: true, text: "迁移包校验失败" }));
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("迁移包校验失败");
+  } finally { flushSync(() => root.unmount()); container.remove(); }
+});
+
+it("shows an integrity failure even while backup settings are still loading", async () => {
+  vi.spyOn(desktop, "backupSettings").mockImplementation(() => new Promise(() => {}));
+  vi.spyOn(desktop, "assetIntegrity").mockRejectedValue(new Error("无法读取本地素材"));
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    flushSync(() => root.render(<Theme><BackupPanel busy={false} progress="" feedback={null} listRevision={0} prepared={null}
+      onCreate={vi.fn()} onRestore={vi.fn()} onConfirmRestore={vi.fn()} onDiscardRestore={vi.fn()} /></Theme>));
+    const check = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "检查素材")!;
+    flushSync(() => check.click());
+    await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toBe("无法读取本地素材"));
+    expect(container.querySelector('.backup-feedback [role="status"]')).toBeNull();
   } finally { flushSync(() => root.unmount()); container.remove(); }
 });
 

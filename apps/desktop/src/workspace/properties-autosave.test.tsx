@@ -58,6 +58,37 @@ async function choose(trigger: HTMLElement, text: string) {
   flushSync(() => option.click());
 }
 
+it("saves an original article author independently of missing or invalid source links", async () => {
+  const { commit } = mount();
+  const add = document.querySelector<HTMLElement>(".property-add")!;
+  await choose(add, "作者");
+  expect(document.querySelector('[name="sourceUrl"]')).toBeNull();
+  const author = document.querySelector<HTMLInputElement>('[name="author"]')!;
+  fill(author, "  公众号甲  "); blur(author);
+  await vi.waitFor(() => expect(commit.mock.lastCall?.[2]).toMatchObject({ author: "公众号甲", source: null }));
+  await choose(add, "原文链接");
+  const source = document.querySelector<HTMLInputElement>('[name="sourceUrl"]')!;
+  fill(source, "invalid"); blur(source);
+  await vi.waitFor(() => expect(document.body.textContent).toContain("HTTP 或 HTTPS"));
+  fill(author, "公众号乙"); blur(author);
+  await vi.waitFor(() => expect(commit.mock.lastCall?.[2]).toMatchObject({ author: "公众号乙", source: null }));
+  fill(source, ""); blur(source);
+  await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).toBeNull());
+});
+
+it("preserves the independent author when clearing a source link and reopening the panel", async () => {
+  mountPanel({ author: "公众号甲", source: { url: "https://example.com/original", author: "原作者", accountName: "", originalPublishedAt: null, importedAt: null } });
+  const source = document.querySelector<HTMLInputElement>('[name="sourceUrl"]')!;
+  expect(document.querySelector<HTMLInputElement>('[name="author"]')!.value).toBe("公众号甲");
+  fill(source, ""); blur(source);
+  await vi.waitFor(() => expect(queue.snapshot().fields).toMatchObject({ author: "公众号甲", source: null }));
+  flushSync(() => root.render(<div />));
+  flushSync(() => root.render(<Theme><PropertiesPanel queue={queue} categories={[]} tagSuggestions={[]}
+    locked={false} onOpen={vi.fn()} onClose={vi.fn()} onSave={vi.fn()} /></Theme>));
+  expect(document.querySelector<HTMLInputElement>('[name="author"]')!.value).toBe("公众号甲");
+  expect(document.querySelector('[name="sourceUrl"]')).toBeNull();
+});
+
 it("serializes blur saves and waits for the latest edits before closing without save or cancel buttons", async () => {
   let resolve!: (result: { version: number }) => void;
   const commit = vi.fn<ConstructorParameters<typeof SaveQueue>[1]>()

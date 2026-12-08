@@ -54,6 +54,23 @@ async fn workspace() -> (tempfile::TempDir, Files, Workspace, Assets, Value, Vec
             .unwrap();
     (root, files, db, media, project, bytes)
 }
+
+#[tokio::test]
+async fn migration_restores_annotations_without_changing_their_geometry_or_colors() {
+    let (root, files, db, _media, project, _) = workspace().await;
+    let id = project["id"].as_str().unwrap();
+    let mut scene = project["scene"].clone();
+    scene["schemaVersion"] = json!(2);
+    scene["annotations"] = json!([{"id":"highlight","type":"highlight","x":1.5,"y":2.25,"opacity":0.38,"width":4,"height":3,"color":"#ffe629"}]);
+    crate::image_canvas::save_project(&db, id, 1, &scene).unwrap();
+    let archive = root.path().join("annotations.zip");
+    export(&files.database, &files.stage, &db.read(workspace_id).unwrap(), &archive, &BTreeMap::new()).unwrap();
+    let target = tempfile::tempdir().unwrap(); let dest = Files::new(target.path()).unwrap();
+    let pending = prepare(&archive, &dest.stage, &dest.incoming).unwrap();
+    install_assets(&dest.stage.join(pending.migration.unwrap()), &target.path().join("assets")).unwrap();
+    let restored = Workspace::open_existing(&dest.incoming).unwrap();
+    assert_eq!(restored.read(|conn| crate::image_canvas::project_snapshot(conn, id)).unwrap().unwrap()["scene"], scene);
+}
 fn hosted(db: &Workspace, id: &str, url: &str, content_hash: Option<&str>) {
     let workspace = db.read(workspace_id).unwrap();
     db.write(|tx|{
@@ -316,26 +333,21 @@ async fn every_project_render_and_staging_dependency_is_mandatory_even_when_host
 async fn legacy_migration_package_without_image_canvas_tables_is_still_accepted() {
     let (root, files, db, _media, _project, _bytes) = workspace().await;
     let legacy = root.path().join("legacy.db");
-    File::create(&legacy).unwrap();
     let identity = db.read(workspace_id).unwrap();
-    make_snapshot(&files.database, &legacy, &identity).unwrap();
-    let old = Connection::open(&legacy).unwrap();
-    // Rewind the added client-only planning schema before constructing the v37 fixture.
-    for kind in ["trigger", "view", "table"] {
-        let names=old.prepare("SELECT name FROM sqlite_schema WHERE type=?1 AND (name GLOB 'sync_plan_*' OR name IN ('sync_protection_outbox','image_public_restore_outbox'))").unwrap().query_map([kind],|r|r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        for name in names {
-            old.execute_batch(&format!("DROP {kind} {name}")).unwrap();
-        }
-    }
-    old.execute_batch("ALTER TABLE sync_outbox DROP COLUMN planning_json;")
+    let old = crate::db::legacy_database(&legacy, 37).unwrap();
+    old.execute(
+        "UPDATE app_settings SET value=?1 WHERE key='workspace_id'",
+        [&identity],
+    )
+    .unwrap();
+    old.execute(
+        "ATTACH DATABASE ?1 AS current_db",
+        [files.database.to_str().unwrap()],
+    )
+    .unwrap();
+    old.execute("INSERT INTO assets SELECT * FROM current_db.assets", [])
         .unwrap();
-    old.execute_batch("DROP TABLE image_project_assets;DROP TABLE image_render_receipts;DROP TABLE image_renders;DROP TABLE image_render_staging;DROP TABLE image_editor_state;DROP TABLE image_projects;").unwrap();
-    old.execute_batch("DROP TRIGGER image_published_old;DROP TRIGGER image_published_deleted;DROP TRIGGER image_published_link;DROP TRIGGER image_published_cover;DROP TABLE image_version_cleanup;DROP TABLE image_version_protection;").unwrap();
-    old.execute_batch("DROP TRIGGER protect_public_asset_insert;DROP TRIGGER protect_public_asset_update;DROP TABLE image_public_registration;DROP TABLE image_public_copies;DROP TABLE image_gc_remote;DROP TABLE image_gc_barriers;").unwrap();
-    let lifecycle=include_str!("../../../migrations/0037_asset_lifecycle.sql");
-    old.execute_batch(&lifecycle[lifecycle.find("CREATE TRIGGER protect_public_asset_insert").unwrap()..lifecycle.find("CREATE TABLE backup_asset_manifests").unwrap()]).unwrap();
-    old.pragma_update(None, "user_version", 37)
-        .unwrap();
+    old.execute("DETACH DATABASE current_db", []).unwrap();
     drop(old);
     assert_eq!(
         crate::db::validate_backup_schema(&Connection::open(&legacy).unwrap()).unwrap(),
@@ -361,7 +373,6 @@ async fn legacy_migration_package_without_image_canvas_tables_is_still_accepted(
         crate::db::SCHEMA_VERSION
     );
 }
-
 
 #[tokio::test]
 async fn migration_keeps_locally_referenced_raw_bytes_even_when_cloud_history_is_retired() {

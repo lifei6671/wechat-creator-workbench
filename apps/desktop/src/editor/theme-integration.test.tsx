@@ -31,7 +31,8 @@ it.each(["\n", "\r\n"])("preserves the complete theme sample through reading and
     expect(editor.querySelectorAll('li[data-checked="true"]')).toHaveLength(1);
     expect(editor.querySelector('[data-callout="success"]')?.getAttribute("data-callout-tone")).toBe("success");
     expect(editor.querySelector('[data-callout="danger"]')?.getAttribute("data-callout-tone")).toBe("danger");
-    const code = editor.querySelector(".rich-code-block pre")!;
+    const code = editor.querySelector(".rich-code-block")!;
+    expect(code.querySelector("pre .rich-code-header")).toBeNull();
     expect(code.querySelector(".rich-code-header button")?.getAttribute("aria-label")).toContain("javascript");
     const projected = handle!.linkFootnoteMarkdown(source);
     expect(handle!.linkFootnoteMarkdown(projected)).toBe(projected);

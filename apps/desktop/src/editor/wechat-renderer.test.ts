@@ -6,6 +6,34 @@ import fixture from "../../../../fixtures/wechat-format.json?raw";
 
 const gzhThemes = wechatThemes.filter(theme => theme.id.startsWith("gzh-"));
 
+it.each(wechatThemes)("preserves code spacing and isolates it from publisher text alignment in $label", async theme => {
+  const code = 'sh -c "$(curl -fsSL https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh || wget -qO- https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh)"\n  printf "a  b\\n"\n\tprintf "<tag> & text"\n';
+  const markdown = `正文与 \`inline\`。\n\n\`\`\`shell\n${code}\`\`\``;
+  for (const output of ["preview", "clipboard", "html"] as const) {
+    const result = await renderWechat({ markdown, themeId: theme.id, revision: 1, output }, {
+      sources: async () => [], image: vi.fn(), derive: vi.fn(),
+    });
+    try {
+      const template = document.createElement("template"); template.innerHTML = result.html;
+      const pre = template.content.querySelector("pre")!;
+      const block = pre.querySelector("code")!;
+      expect(block.textContent, output).toBe(code);
+      for (const element of [pre, block]) {
+        expect(element.style.textAlign, output).toBe("left");
+        expect(element.style.whiteSpace, output).toBe("pre-wrap");
+        expect(element.style.wordSpacing, output).toBe("normal");
+        expect(element.style.letterSpacing, output).toBe("normal");
+        expect(element.style.wordBreak, output).toBe("break-all");
+        expect(element.style.overflowWrap, output).toBe("anywhere");
+        expect(element.style.textIndent, output).toBe("0px");
+      }
+      expect(block.style.display, output).toBe("block");
+      expect(block.style.padding, output).toBe("0px");
+      expect(template.content.querySelector<HTMLElement>("p code")?.style.whiteSpace).toBe("");
+    } finally { result.dispose(); }
+  }
+});
+
 it.each(wechatThemes)("renders safe alt captions below ordinary images and respects explicit captions in $label", async theme => {
   const alt = '<script>alert("caption")</script> 软件截图';
   const markdown = `![${alt.replaceAll("<", "&lt;").replaceAll(">", "&gt;")}](asset://caption)\n\n![](asset://empty)\n\n<figure><img src="asset://explicit" alt="无障碍说明"><figcaption>明确图注</figcaption></figure>\n\n<figure><p><a href="https://mp.weixin.qq.com/s/example"><img src="asset://nested" alt="嵌套说明"></a></p><figcaption>嵌套说明</figcaption></figure>`;
@@ -272,7 +300,7 @@ it("preserves highlighted code whitespace and safe disclosure content in GZH the
   const code = template.content.querySelector("pre > code")!;
   expect(code.textContent).toBe(source + "\n");
   expect(code.querySelectorAll("span[style]").length).toBeGreaterThan(0);
-  expect(code.parentElement?.style.whiteSpace).toBe("pre");
+  expect(code.parentElement?.style.whiteSpace).toBe("pre-wrap");
   expect(code.closest("section")?.querySelector("p")?.textContent).toBe("js");
   expect(template.content.querySelector("h2")?.textContent).toBe("01 已有编号");
   expect(template.content.querySelector("details, summary, div, script, [onerror]")).toBeNull();

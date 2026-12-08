@@ -8,9 +8,11 @@ type SyncStatusProps = {
   reconnect?: boolean;
   error?: string;
   waitingReason?: string;
+  suspended?: boolean;
 };
 
-export function getSyncStatus({ binding, activity, reconnect = false, error, waitingReason }: SyncStatusProps) {
+export function getSyncStatus({ binding, activity, reconnect = false, error, waitingReason, suspended = false }: SyncStatusProps) {
+  if (suspended) return { label: "等待同步", detail: "等待同步", tone: "muted" as const, Icon: Clock3, busy: false, dot: "waiting" as const };
   let label: string;
   let tone: "muted" | "busy" | "success" | "warning" | "error" = "muted";
   let Icon = Cloud;
@@ -38,7 +40,7 @@ export function getSyncStatus({ binding, activity, reconnect = false, error, wai
   } else if (activity?.incoming) {
     label = waitingReason ?? "已下载，准备应用"; Icon = Clock3;
   } else if (activity?.pending) {
-    label = "正在处理上传任务"; dot = "busy"; Icon = CloudUpload;
+    label = "等待上传"; Icon = CloudUpload;
   } else if (activity?.initialized && activity.lastExchangeAt !== null) {
     label = "已同步"; tone = "success"; dot = "success"; Icon = CloudCheck;
   } else {
