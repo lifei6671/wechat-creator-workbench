@@ -797,7 +797,11 @@ export function MarkdownEditor(props: Props) {
                 if (!isWritable(view) || view.composing) return;
                 const changes = fenceComposition;
                 fenceComposition = [];
-                const tr = promoteCodeFence(view.state, changes);
+                const lastEdit = changes.filter(change => change.docChanged).at(-1);
+                const tr = promoteCodeFence(view.state, changes)
+                  ?? (lastEdit?.doc === view.state.doc
+                    ? repairImageOpeningBracket(lastEdit, view.state, source => ctx.get(remarkCtx).parse(source))
+                      ?.setMeta("composition", lastEdit.getMeta("composition")) : null);
                 if (tr) view.dispatch(tr);
               }, 0);
               return false;
@@ -976,7 +980,7 @@ export function MarkdownEditor(props: Props) {
               if (fence) return fence;
             }
           }
-          return repairImageOpeningBracket(transaction, state, source => ctx.get(remarkCtx).parse(source))
+          return (ctx.get(editorViewCtx).composing ? null : repairImageOpeningBracket(transaction, state, source => ctx.get(remarkCtx).parse(source)))
             ?? completeInlineLink(transaction, state, source => ctx.get(remarkCtx).parse(source))
             ?? repairInlineStrong(transaction, state, source => ctx.get(parserCtx)(source));
         },

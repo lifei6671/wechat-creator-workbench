@@ -20,7 +20,7 @@ export function repairImageOpeningBracket(transaction: Transaction, state: Edito
   if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep) || step.from !== step.to
     || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
     || step.slice.content.firstChild?.text !== "[" || transaction.getMeta("uiEvent")
-    || transaction.getMeta("composition") != null || isHistoryTransaction(transaction)) return null;
+    || isHistoryTransaction(transaction)) return null;
   if (step.slice.content.firstChild!.marks.some(mark => mark.type.spec.code || mark.type.name === "link")) return null;
   const point = transaction.before.resolve(step.from);
   if (!point.textOffset || point.parent.type.spec.code) return null;

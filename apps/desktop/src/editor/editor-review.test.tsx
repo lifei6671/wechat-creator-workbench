@@ -167,6 +167,44 @@ it("recognizes an existing incomplete image when its opening bracket is typed", 
   } finally { m.dispose(); }
 });
 
+it.each([false, true])("restores a pasted image after deleting and reinserting its opening bracket (composition=%s)", async composition => {
+  const url = "https://static.disign.me/wechat/8866f92c-a2ef-401d-b010-020c1028f3aa/20261208-1da93cec0b3ebef9ad35f5562ed39575f2543874f65325da2b1274393a81e927.webp";
+  const m = await mount("");
+  try {
+    m.handle.clipboard("paste", { read: async () => `![去结算](${url})`, write: async () => {}, onError: error => { throw error; } });
+    await m.handle.pendingEdits();
+    expect(m.container.querySelector(".rich-image")).not.toBeNull();
+    click(m.container, "图片源码");
+    const field = m.container.querySelector<HTMLTextAreaElement>("textarea[aria-label='图片 Markdown 源码']")!;
+    field.value = `!去结算](${url})`;
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(m.view.state.doc.textContent).toBe(`!去结算](${url})`);
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, 2)));
+    m.view.dispatch(closeHistory(m.view.state.tr));
+    if (composition) {
+      m.view.dom.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      const text = m.view.dom.querySelector("p")!.firstChild as Text;
+      text.insertData(1, "[");
+      document.getSelection()!.collapse(text, 2);
+      document.dispatchEvent(new Event("selectionchange"));
+      await vi.waitFor(() => expect(m.view.state.doc.textContent).toBe(`![去结算](${url})`));
+      expect(m.container.querySelector(".rich-image")).toBeNull();
+      await new Promise(resolve => setTimeout(resolve, 550));
+      m.view.dom.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "[" }));
+    } else m.view.dispatch(m.view.state.tr.insertText("["));
+    await vi.waitFor(() => expect(m.view.state.doc.firstChild!.firstChild!.type.name).toBe("image"));
+    const saved = m.handle.captureMarkdown().markdown;
+    expect(saved).toBe(`![去结算](${url})`);
+    m.handle.command("undo");
+    expect(m.view.state.doc.textContent).toBe(`!去结算](${url})`);
+    m.handle.command("redo");
+    expect(m.view.state.doc.firstChild!.firstChild!.type.name).toBe("image");
+    const reopened = await mount(saved);
+    try { expect(reopened.view.state.doc.toJSON()).toEqual(m.view.state.doc.toJSON()); }
+    finally { reopened.dispose(); }
+  } finally { m.dispose(); }
+});
+
 it("recognizes an incomplete image after a DOM edit without replacing surrounding text", async () => {
   const url = "https://images.example.test/a_(b).png?size=large&v=2";
   const m = await mount(`前文 !图片说明](${url} \"图片标题\") 后文`);
