@@ -191,13 +191,16 @@ fn synchronized_summary(
             data,
         })
         .ok_or_else(|| AppError::invalid("缺少报表数据概况"))?;
-    let conversion =
-        effective_block(conn, &publication.id, "conversion", period, "", "")?.map(|(data, _)| {
-            super::importer::Block {
-                period: Some(period),
-                data,
-            }
-        });
+    let conversion = conn
+        .query_row(
+            "SELECT period_start,period_end,metrics FROM analytics_article_facts
+            WHERE publication_id=?1 AND kind='conversion' ORDER BY period_end DESC,period_start LIMIT 1",
+            [&publication.id],
+            |row| Ok((super::importer::Period { start: row.get(0)?, end: row.get(1)? }, row.get::<_, String>(2)?)),
+        )
+        .optional()?
+        .map(|(period, payload)| decode(&payload).map(|data| super::importer::Block { period: Some(period), data }))
+        .transpose()?;
     let bounds:(Option<NaiveDate>,Option<NaiveDate>)=conn.query_row(
         "SELECT MIN(period_end),MAX(period_end) FROM analytics_article_facts WHERE publication_id=?1 AND kind='daily' AND dimension=''",
         [&publication.id],|row|Ok((row.get(0)?,row.get(1)?)))?;

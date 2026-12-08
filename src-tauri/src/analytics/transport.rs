@@ -1317,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn synchronized_article_reconstructs_audience_blocks_without_local_imports() {
+    fn synchronized_article_reconstructs_blocks_with_independent_periods() {
         let dir = tempfile::tempdir().unwrap();
         let source = Workspace::open(&dir.path().join("source.db")).unwrap();
         let target = Workspace::open(&dir.path().join("target.db")).unwrap();
@@ -1325,6 +1325,7 @@ mod tests {
             &source,
             &[
                 (importer::Section::Summary, "2026-10-02"),
+                (importer::Section::Conversion, "2026-10-30"),
                 (importer::Section::Gender, "2026-10-03"),
                 (importer::Section::Age, "2026-10-04"),
                 (importer::Section::Region, "2026-10-05"),
@@ -1339,10 +1340,28 @@ mod tests {
                     0
                 );
                 let compact = query::article_detail(conn, "pub", None, false)?;
-                assert!(compact.report.unwrap().audiences.is_empty());
+                let compact_report = compact.report.unwrap();
+                assert!(compact_report.audiences.is_empty());
+                assert_eq!(
+                    compact_report
+                        .conversion
+                        .unwrap()
+                        .period
+                        .unwrap()
+                        .end
+                        .to_string(),
+                    "2026-10-30"
+                );
                 let report = query::article_detail(conn, "pub", None, true)?
                     .report
                     .unwrap();
+                assert_eq!(report.summary.period.unwrap().end.to_string(), "2026-10-02");
+                let conversion = report.conversion.as_ref().unwrap();
+                assert_eq!(conversion.period.unwrap().end.to_string(), "2026-10-30");
+                assert_eq!(
+                    conversion.data["delivered_users"],
+                    Some(MetricValue::Integer(20))
+                );
                 assert_eq!(report.audiences.len(), 3);
                 for (section, end, bucket, ratio) in [
                     (importer::Section::Gender, "2026-10-03", "男", 0.6),
