@@ -138,6 +138,11 @@ async function openAccountMenu(page: import("@playwright/test").Page, name: "数
   await page.getByRole("menuitem", { name, exact: true }).click();
 }
 
+async function openAnalytics(page: import("@playwright/test").Page) {
+  await expect(page.locator(".right-sidebar")).toBeVisible();
+  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+}
+
 async function selectImportFilter(page: import("@playwright/test").Page, window: number, imported: boolean) {
   const panel = page.getByRole("dialog", { name: "文章筛选" });
   await panel.getByRole("radiogroup", { name: "采集周期" }).getByRole("radio", { name: `D${window}`, exact: true }).click();
@@ -150,7 +155,7 @@ async function selectImportFilter(page: import("@playwright/test").Page, window:
 }
 
 test("exposes account tasks and retains article selection while reports use the main workspace", async ({ page }) => {
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const articles = page.locator("#analytics-articles");
   await expect(articles.getByRole("button", { name: "窗口缩放中的文章", exact: true })).toHaveAttribute("aria-current", "true");
   const navigation = page.getByRole("navigation", { name: "公众号视图" });
@@ -171,7 +176,7 @@ test("exposes account tasks and retains article selection while reports use the 
 test("shows imported, waiting and overdue collection markers before the published date", async ({ page }, info) => {
   await page.clock.setFixedTime(new Date("2026-11-22T15:59:59Z"));
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&markerCover");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const row = page.getByRole("region", { name: "已发布文章" }).getByRole("button", { name: "窗口缩放中的文章", exact: true }).locator("..");
   await expect(row.getByRole("img", { name: "D1 已导入", exact: true })).toHaveAttribute("data-state", "imported");
   await expect(row.getByRole("img", { name: "D7 未导入", exact: true })).toHaveAttribute("data-state", "waiting");
@@ -207,7 +212,7 @@ test("shows imported, waiting and overdue collection markers before the publishe
 
 test("filters all collection windows from a compact panel and can clear the filter", async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const column = page.getByRole("region", { name: "已发布文章" });
   const trigger = column.getByRole("button", { name: /^导入状态：/ });
   await expect(column.locator(".timeline-item")).toHaveCount(2);
@@ -301,7 +306,7 @@ test("filters all collection windows from a compact panel and can clear the filt
 
 test("filters before infinite pagination and keeps the chosen filter on later batches", async ({ page }) => {
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&infinite&importFilter");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const column = page.getByRole("region", { name: "已发布文章" });
   const trigger = column.getByRole("button", { name: /^导入状态：/ });
   await trigger.click();
@@ -327,7 +332,7 @@ test("renders WeChat-style article sections and a local regional map without una
   page.on("request", request => { if (!request.url().startsWith("http://127.0.0.1:1421")) external.push(request.url()); });
   await page.setViewportSize({ width: 1920, height: 1080 });
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&richReport");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const report = page.getByRole("region", { name: "运营报表" });
   await expect(report.getByRole("heading", { name: "阅读分析", exact: true })).toBeVisible();
   if (info.project.name === "chromium") await page.screenshot({ path: info.outputPath("article-overview.png") });
@@ -368,7 +373,7 @@ test("renders WeChat-style article sections and a local regional map without una
 
 test("keeps sparse report source and metric choices and keeps sharing independent from reading", async ({ page }) => {
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&sparseReport");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const report = page.getByRole("region", { name: "运营报表" });
   const reading = report.getByRole("heading", { name: "阅读分析", exact: true }).locator("..");
   await reading.getByRole("button", { name: "推荐", exact: true }).click();
@@ -389,7 +394,7 @@ test("keeps sparse report source and metric choices and keeps sharing independen
 
 test("shows named sharing data and real zeros when aggregate rows only have reading metrics", async ({ page }) => {
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&sourceShares");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const report = page.getByRole("region", { name: "运营报表" });
   const sharing = report.getByRole("heading", { name: "分享分析", exact: true }).locator("..");
   await expect(sharing.getByText("推荐", { exact: true })).toBeVisible();
@@ -401,7 +406,7 @@ test("shows named sharing data and real zeros when aggregate rows only have read
 for (const view of ["analytics", "timeline"] as const) {
   test(`automatically appends ${view} articles at the end without pagination`, async ({ page }) => {
     await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&infinite");
-    if (view === "analytics") await page.getByRole("button", { name: "运营分析", exact: true }).click();
+    if (view === "analytics") await openAnalytics(page);
     const column = view === "analytics" ? page.getByRole("region", { name: "已发布文章" })
       : page.getByRole("complementary", { name: "文章时间流", exact: true });
     const list = column.locator(".timeline-entries");
@@ -430,7 +435,7 @@ for (const view of ["analytics", "timeline"] as const) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&infinite&failNextPage");
 
-    if (view === "analytics") await page.getByRole("button", { name: "运营分析", exact: true }).click();
+    if (view === "analytics") await openAnalytics(page);
     const column = view === "analytics" ? page.getByRole("region", { name: "已发布文章" })
       : page.getByRole("complementary", { name: "文章时间流", exact: true });
     const size = view === "analytics" ? 50 : 60;
@@ -449,7 +454,7 @@ for (const view of ["analytics", "timeline"] as const) {
 
 test("ignores an old account's automatic page after switching accounts", async ({ page }) => {
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&infinite&holdNextPage");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const column = page.getByRole("region", { name: "已发布文章" });
   await expect(column.locator(".timeline-item")).toHaveCount(50);
   await column.locator(".timeline-entries").evaluate(element => { element.scrollTop = element.scrollHeight; });
@@ -492,7 +497,7 @@ test("uses the timeline's directory, inline input and article presentation", asy
   const timelineInput = await styles(folderInput, ["font-size", "padding", "background-color"]);
   await folderInput.press("Escape");
 
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const account = page.getByRole("button", { name: "测试公众号", exact: true });
   await expect(account).toHaveAttribute("aria-current", "true");
   const column = page.getByRole("region", { name: "已发布文章" });
@@ -544,7 +549,7 @@ for (const platform of ["Win32", "MacIntel"]) test(`uses a three-column account 
   await page.addInitScript(platform => Object.defineProperty(navigator, "platform", { value: platform }), platform);
   await page.reload();
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   const column = page.getByRole("region", { name: "已发布文章" });
   const report = page.getByRole("region", { name: "运营报表" });
   await expect(column.getByText("窗口缩放中的文章", { exact: true })).toBeVisible();
@@ -592,7 +597,7 @@ for (const platform of ["Win32", "MacIntel"]) test(`uses a three-column account 
 
 test("aligns article actions and keeps them stable when import fails", async ({ page }, info) => {
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&failArticleImport");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   await page.getByRole("region", { name: "已发布文章" }).getByRole("button", { name: /还没有报表的文章/ }).click();
   const report = page.getByRole("region", { name: "运营报表" });
   const open = report.getByRole("button", { name: "打开原文章", exact: true });
@@ -676,7 +681,7 @@ test("shows direct article import errors beside the action", async ({ page }) =>
 
 test("queues and confirms multiple report bindings", async ({ page }) => {
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&batchFixtures");
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   await openAccountMenu(page, "数据管理");
   for (const index of [0, 1]) {
     await page.getByRole("button", { name: "预览与匹配" }).nth(index).click();
@@ -713,7 +718,7 @@ test("opens the data sidebar on a published article and keeps its editor session
 });
 
 test("opens account coverage and requires an explicit report binding", async ({ page }, info) => {
-  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  await openAnalytics(page);
   await openAccountMenu(page, "总体运营数据");
   await page.getByRole("button", { name: "文章覆盖", exact: true }).click();
   await expect(page.getByText("1 / 2", { exact: true })).toBeVisible();
