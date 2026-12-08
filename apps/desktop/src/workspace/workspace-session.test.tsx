@@ -2765,12 +2765,12 @@ it.each(["visible", "hidden"] as const)("applies downloaded changes without fore
   await vi.waitFor(() => expect(container.querySelector(".status-sync")?.getAttribute("aria-label")).toBe("同步设置：已同步"));
 });
 
-it("reports pending uploads as processing upload tasks", async () => {
+it("reports pending uploads as waiting until processing starts", async () => {
   vi.mocked(desktop.syncStatus).mockResolvedValue({ url: "https://sync.example.test", deviceId: "local", instanceId: "instance", epoch: "epoch", paused: false });
   vi.mocked(desktop.syncActivity).mockResolvedValue({ hasLocalContent: true, initialized: true, pending: true, incoming: false,
     issues: 0, phase: "idle", error: null, lastExchangeAt: 1 });
   flushSync(() => root.render(<DesktopShell />));
-  await vi.waitFor(() => expect(container.querySelector(".status-sync")?.getAttribute("aria-label")).toBe("同步设置：正在处理上传任务"));
+  await vi.waitFor(() => expect(container.querySelector(".status-sync")?.getAttribute("aria-label")).toBe("同步设置：等待上传"));
 });
 
 it.each(["copyMarkdown", "copyWechat"] as const)("runs %s from its shortcut with current text, feedback and no editor formatting", async action => {
@@ -3069,6 +3069,8 @@ it("toggles reading with Mod+R and preview with Mod+W without reloading or closi
 it("records workspace shortcuts in settings and applies them without restarting", async () => {
   flushSync(() => root.render(<DesktopShell />));
   flushSync(() => container.querySelector<HTMLButtonElement>('.status-bar [aria-label="设置"]')!.click());
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="设置分类"]')).not.toBeNull());
+  flushSync(() => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="设置分类"] button')].find(button => button.textContent === "快捷键")!.click());
   const record = await vi.waitFor(() => {
     const button = document.querySelector<HTMLButtonElement>("#shortcut-palette"); expect(button).not.toBeNull(); return button!;
   });

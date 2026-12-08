@@ -12,7 +12,7 @@ for (const platform of ["Win32", "MacIntel"]) {
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
       });
     }, platform);
-    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.setViewportSize({ width: 1680, height: 900 });
     await page.goto("/tests/workspace-resize.html?edit=1&folder=1&statuses=1");
     const trigger = page.locator(".timeline-status-filter");
     const list = page.locator(".timeline-entries");

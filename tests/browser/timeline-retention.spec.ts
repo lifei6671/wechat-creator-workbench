@@ -17,7 +17,7 @@ for (const platform of ["Win32", "MacIntel"]) {
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
       });
     }, platform);
-    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.setViewportSize({ width: 1680, height: 900 });
     await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&infinite");
     const column = page.getByRole("complementary", { name: "文章时间流", exact: true });
     const list = column.locator(".timeline-entries");
@@ -36,7 +36,7 @@ for (const platform of ["Win32", "MacIntel"]) {
       expect(await page.evaluate(() => Reflect.get(window, "retainedTimeline").isConnected)).toBe(true);
       const hiddenRequests = await page.evaluate(() => Reflect.get(window, "timelinePageRequests").length);
       await page.setViewportSize({ width: 1180, height: 740 });
-      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.setViewportSize({ width: 1680, height: 900 });
       expect(await page.evaluate(() => Reflect.get(window, "timelinePageRequests").length)).toBe(hiddenRequests);
       await page.getByRole("button", { name: "文章时间流", exact: true }).click();
       await expect(column).toBeVisible();

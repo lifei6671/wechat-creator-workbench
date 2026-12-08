@@ -94,7 +94,7 @@
 .document-editor .rich-editor figure { margin: 24px 0; text-align: center; }
 .document-editor .rich-editor figure img { display: block; margin-inline: auto; height: auto; border-radius: 6px; background: var(--white-a12); }
 .document-editor .rich-editor :is(figcaption, .rich-image-caption) { margin-block-start: 8px; font: 400 13px/1.6 var(--article-font); color: var(--article-muted); }
-.document-editor .rich-editor .rich-table { margin-block: 24px; }
+.document-editor .rich-editor .rich-table { --default-cell-min-width: 110px; margin-block: 24px; }
 .document-editor .rich-editor .rich-table-scroll { overflow-x: auto; overscroll-behavior-inline: contain; }
 .document-editor .rich-editor .rich-table table { table-layout: auto; width: 100%; }
 .document-editor .rich-editor :is(th, td) {

@@ -22,7 +22,7 @@ test.beforeEach(async ({ page }) => {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     });
   });
-  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.setViewportSize({ width: 1680, height: 900 });
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&importDelay=250");
   await expect(page.locator("#timeline-root-folder")).toBeVisible();
 });

@@ -408,11 +408,11 @@ for (const view of ["analytics", "timeline"] as const) {
     const size = view === "analytics" ? 50 : 60;
     await expect(column.locator(".timeline-item")).toHaveCount(size);
     await expect(column.getByRole("button", { name: /上一页|下一页|加载更多/ })).toHaveCount(0);
-    await list.evaluate(element => { element.scrollTop = element.scrollHeight; });
+    await list.locator(".timeline-more").scrollIntoViewIfNeeded();
     await expect(column.locator(".timeline-item")).toHaveCount(size * 2);
     expect(await list.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
     await expect(column.getByRole("button", { name: "流式文章 1", exact: true })).toHaveCount(1);
-    await list.evaluate(element => { element.scrollTop = element.scrollHeight; });
+    await list.locator(".timeline-more").scrollIntoViewIfNeeded();
     await expect(column.locator(".timeline-item")).toHaveCount(125);
     const offsets = await page.evaluate(view => view === "analytics"
       ? Reflect.get(window, "analyticsRequests").filter(([name]: [string]) => name === "analytics_published_articles")

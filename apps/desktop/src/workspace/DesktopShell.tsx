@@ -387,6 +387,7 @@ export function DesktopShell() {
   const navigationElement = useRef<HTMLDivElement>(null);
   const layoutSuspended = useRef(false);
   const layoutWidth = useRef(0);
+  const layoutRestoreFrame = useRef(0);
   const manualLayout = useRef<{ side: "navigation" | "ai-sidebar"; width: number } | null>(null);
   const timelineLayoutReady = useRef(false);
   const directoryDrag = useRef<{ pointerId: number; startX: number; width: number; articleWidth: number; currentWidth: number }>(null);
@@ -2295,7 +2296,7 @@ export function DesktopShell() {
       });
     });
     observer.observe(group);
-    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); cancelAnimationFrame(layoutRestoreFrame.current); };
   }, []);
   useLayoutEffect(() => {
     if (!macTitleBar) return;
@@ -2366,7 +2367,7 @@ export function DesktopShell() {
     let resize = 0;
     let settled = 0;
     group.dataset.sidebarRestoring = "true";
-    const animate = navigationInitialized.current && showExplorer === panel.isCollapsed();
+    const animate = navigationInitialized.current && layoutWidth.current === group.clientWidth && showExplorer === panel.isCollapsed();
     navigationInitialized.current = true;
     if (animate && !reducedMotion) group.dataset.sidebarMoving = "true";
     const timer = animate && !reducedMotion ? window.setTimeout(() => { delete group.dataset.sidebarMoving; }, 300) : 0;
@@ -2403,7 +2404,7 @@ export function DesktopShell() {
     const switchingSection = rightLayoutSection.current !== section;
     rightLayoutSection.current = section;
     if (!hasWorkspaceSize(group)) return;
-    if (rightSidebarInitialized.current && !reducedMotion && !switchingSection) group.dataset.aiSidebarMoving = "true";
+    if (rightSidebarInitialized.current && !reducedMotion && !switchingSection && layoutWidth.current === group.clientWidth) group.dataset.aiSidebarMoving = "true";
     else delete group.dataset.aiSidebarMoving;
     rightSidebarInitialized.current = true;
     restorePanelSizes(group);
@@ -2590,14 +2591,17 @@ export function DesktopShell() {
         onKeyUpCapture={event => { manualLayout.current = null; delete event.currentTarget.dataset.resizing; }}
         onLayoutChange={layout => {
           const group = sidebarGroup.current;
-          // Wait for the group to record its size, then commit every panel before paint.
+          // Leave the observer delivery before changing panel sizes on a window resize.
           if (hasWorkspaceSize(group) && (layoutSuspended.current || layoutWidth.current !== group.clientWidth)) {
             delete group.dataset.sidebarMoving;
             delete group.dataset.aiSidebarMoving;
             stopDirectoryTransition();
             layoutSuspended.current = false;
-            if (layoutWidth.current) flushSync(() => restorePanelSizes(group));
-            else restorePanelSizes(group);
+            if (!layoutWidth.current) restorePanelSizes(group);
+            else if (!layoutRestoreFrame.current) layoutRestoreFrame.current = requestAnimationFrame(() => {
+              layoutRestoreFrame.current = 0;
+              if (hasWorkspaceSize(group)) flushSync(() => restorePanelSizes(group));
+            });
             return;
           }
           if (manualLayout.current?.side === "navigation" && manualLayout.current.width === group?.clientWidth && timelineLayoutReady.current && !layoutSuspended.current && hasWorkspaceSize(group) && !group.dataset.timelineDirectoryMoving
