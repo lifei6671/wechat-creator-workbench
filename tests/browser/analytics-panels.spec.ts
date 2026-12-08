@@ -880,6 +880,7 @@ for (const platform of ["Win32", "MacIntel"]) test(`keeps analytics navigation a
   await mockAnalytics(page, platform);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics");
+  await expect(page.locator(".timeline-fixed-navigation")).toBeVisible();
   const iconStyle = async () => page.getByRole("button", { name: "运营分析", exact: true }).evaluate(node => {
     const style = getComputedStyle(node);
     return { width: style.width, height: style.height, margin: style.margin, gap: getComputedStyle(node.parentElement!).gap };

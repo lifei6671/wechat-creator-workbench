@@ -35,6 +35,9 @@ for (const platform of ["Win32", "MacIntel"]) {
     await expect(trigger).toHaveAttribute("aria-label", "发布状态：已发布");
     await expect(list.locator(".timeline-entry")).toHaveCount(1);
     await expect(page.locator(".main-workspace .ProseMirror:visible")).toBeVisible();
+    await expect(page.locator("#workspace-panels")).not.toHaveAttribute("data-sidebar-restoring", "true");
+    await expect(page.locator("#workspace-panels")).not.toHaveAttribute("data-ai-sidebar-moving", "true");
+    await expect(trigger).toBeEnabled();
     await trigger.press("ArrowDown");
     await expect(page.getByRole("menu", { name: "发布状态：已发布", exact: true })).toBeVisible();
     await page.getByRole("menuitemradio", { name: "草稿", exact: true }).press("Enter");
