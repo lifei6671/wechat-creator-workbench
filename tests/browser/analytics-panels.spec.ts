@@ -472,11 +472,12 @@ for (const platform of ["Win32", "MacIntel"]) {
     await expect(page.locator(".analytics-panels")).not.toHaveAttribute("data-sidebar-moving", "true");
     const hide = page.locator("#hide-sidebar");
     await expect(hide).toBeVisible();
+    await page.screenshot({ path: info.outputPath("titlebar-accounts-folded.png"), clip: { x: 0, y: 0, width: 1100, height: 130 }, animations: "disabled" });
+    await hide.click({ trial: true });
     const icon = (await hide.locator("svg").boundingBox())!;
     const boundary = (await right.boundingBox())!;
     const background = await page.locator(".analytics-fixed-navigation").evaluate(element => getComputedStyle(element).backgroundColor);
     const actualTop = await paintedTop(right);
-    await page.screenshot({ path: info.outputPath("titlebar-accounts-folded.png"), clip: { x: 0, y: 0, width: 1100, height: 130 }, animations: "disabled" });
     expect(background, JSON.stringify({ background, actualTop, reference, icon, boundary })).toBe("rgba(0, 0, 0, 0)");
     expect(actualTop).toBeCloseTo(reference, 0);
     expect(icon.width).toBe(18);
