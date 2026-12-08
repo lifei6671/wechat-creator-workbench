@@ -355,7 +355,7 @@ for (const background of ["纯色", "渐变", "壁纸"]) test(`rounded backgroun
   await expect.poll(async () => (await snapshot(page)).scene.artboard.cornerRadius).toBe(100);
   await page.getByRole("button", { name: "适应画板", exact: true }).click();
   await expect.poll(async () => page.evaluate(() => {
-    const canvas = document.querySelector<HTMLCanvasElement>(".image-canvas-workspace canvas")!;
+    const canvas = [...document.querySelectorAll<HTMLCanvasElement>(".image-canvas-workspace canvas")].at(-1)!;
     const bounds = canvas.getBoundingClientRect();
     const caption = document.querySelector(".image-canvas-board-caption")!.getBoundingClientRect();
     const scale = parseFloat(document.querySelector<HTMLElement>(".image-canvas-app")!.style.getPropertyValue("--ic-view-scale"));

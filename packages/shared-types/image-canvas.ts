@@ -20,10 +20,19 @@ export interface ImageLayer {
   shadow: { color: string; blur: number; offsetX: number; offsetY: number; opacity: number };
 }
 
+interface AnnotationBase { id: string; x: number; y: number; opacity: number }
+export type ImageAnnotation =
+  | (AnnotationBase & { type: "mosaic"; points: number[]; strokeWidth: number })
+  | (AnnotationBase & { type: "step"; size: number; value: string; mode: "number" | "letter"; color: string; background: string })
+  | (AnnotationBase & { type: "highlight"; width: number; height: number; color: string })
+  | (AnnotationBase & { type: "rectangle"; width: number; height: number; color: string; strokeWidth: number })
+  | (AnnotationBase & { type: "line" | "arrow"; toX: number; toY: number; color: string; strokeWidth: number });
+
 export interface ImageScene {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   artboard: { width: number; height: number; background: ImageBackground; cornerRadius?: number };
   layers: ImageLayer[];
+  annotations?: ImageAnnotation[];
   layout: {
     mode: "free" | "horizontal" | "vertical" | "grid";
     gap: number;

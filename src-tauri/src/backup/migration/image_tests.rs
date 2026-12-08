@@ -54,6 +54,23 @@ async fn workspace() -> (tempfile::TempDir, Files, Workspace, Assets, Value, Vec
             .unwrap();
     (root, files, db, media, project, bytes)
 }
+
+#[tokio::test]
+async fn migration_restores_annotations_without_changing_their_geometry_or_colors() {
+    let (root, files, db, _media, project, _) = workspace().await;
+    let id = project["id"].as_str().unwrap();
+    let mut scene = project["scene"].clone();
+    scene["schemaVersion"] = json!(2);
+    scene["annotations"] = json!([{"id":"highlight","type":"highlight","x":1.5,"y":2.25,"opacity":0.38,"width":4,"height":3,"color":"#ffe629"}]);
+    crate::image_canvas::save_project(&db, id, 1, &scene).unwrap();
+    let archive = root.path().join("annotations.zip");
+    export(&files.database, &files.stage, &db.read(workspace_id).unwrap(), &archive, &BTreeMap::new()).unwrap();
+    let target = tempfile::tempdir().unwrap(); let dest = Files::new(target.path()).unwrap();
+    let pending = prepare(&archive, &dest.stage, &dest.incoming).unwrap();
+    install_assets(&dest.stage.join(pending.migration.unwrap()), &target.path().join("assets")).unwrap();
+    let restored = Workspace::open_existing(&dest.incoming).unwrap();
+    assert_eq!(restored.read(|conn| crate::image_canvas::project_snapshot(conn, id)).unwrap().unwrap()["scene"], scene);
+}
 fn hosted(db: &Workspace, id: &str, url: &str, content_hash: Option<&str>) {
     let workspace = db.read(workspace_id).unwrap();
     db.write(|tx|{

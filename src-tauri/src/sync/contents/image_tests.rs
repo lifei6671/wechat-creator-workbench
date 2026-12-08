@@ -41,6 +41,25 @@ fn acknowledge(db: &Workspace, operation: &Operation, generations: &[i64]) {
     db.write(|tx| apply_outcome(tx, operation, generations, &outcome))
         .unwrap();
 }
+
+#[test]
+fn annotated_project_saves_offline_and_survives_sync_payload_application() {
+    let (_root, db, _assets, _input, payload) = fixture();
+    db.write(|tx| { tx.execute("UPDATE sync_binding SET paused=1,pause_reason='rate_limited'", [])?; Ok(()) }).unwrap();
+    let mut scene = payload["scene"].clone();
+    scene["schemaVersion"] = json!(2);
+    scene["annotations"] = json!([{"id":"note","type":"step","x":1,"y":2,"opacity":1,"size":42,"value":"A","mode":"letter","color":"#ffffff","background":"#3e63dd"}]);
+    crate::image_canvas::save_project(&db, "project", 1, &scene).unwrap();
+    let sent = db.read(|conn| local_snapshot(conn, &Key { entity_type: Kind::ImageProject, entity_id: "project".into() })).unwrap().unwrap();
+    assert_eq!(sent["scene"], scene);
+    let (_other, target, _assets, input, _) = fixture();
+    let mut received = sent;
+    received["baseAssetId"] = json!(input); received["assetIds"] = json!([input]); received["scene"]["layers"][0]["assetId"] = json!(input);
+    let entity = Entity { key: Key { entity_type: Kind::ImageProject, entity_id: "project".into() }, remote_revision: 2, deleted_at: None, payload: received.clone() };
+    target.write(|tx| apply_entity(tx, &entity, &mut Applied::default())).unwrap();
+    let restored = target.read(|conn| crate::image_canvas::project_snapshot(conn, "project")).unwrap().unwrap();
+    assert_eq!(restored["scene"], received["scene"]);
+}
 #[test]
 fn output_group_waits_for_inputs_and_project_identity() {
     let (_dir, db, _assets, input, payload) = fixture();

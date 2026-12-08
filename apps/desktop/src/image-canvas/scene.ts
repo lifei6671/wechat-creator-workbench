@@ -1,10 +1,12 @@
 import type { ImageCanvasAsset, ImageLayer, ImageScene } from "../../../../packages/shared-types";
+import { validateAnnotations } from "./annotations";
 
 export const MAX_LAYERS = 100;
 export const MAX_SIDE = 16000;
 export const MAX_PIXELS = 40_000_000;
 
 export function validateOutput(scene: ImageScene, scale = 1) {
+  validateAnnotations(scene);
   const { width, height } = scene.artboard;
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1
     || width * scale > MAX_SIDE || height * scale > MAX_SIDE || width * height * scale * scale > MAX_PIXELS) {
@@ -16,7 +18,7 @@ export function validateOutput(scene: ImageScene, scale = 1) {
       throw new Error("图片尺寸每边须在 0.01 至 16000 px 之间，请调整图片尺寸");
     }
   }
-  if (new TextEncoder().encode(JSON.stringify(scene)).byteLength > 384 * 1024) throw new Error("画布内容超过保存上限，请减少图片数量");
+  if (new TextEncoder().encode(JSON.stringify(scene)).byteLength > 384 * 1024) throw new Error("画布内容超过保存上限，请减少图片或标注数量");
 }
 
 export function orientationTransform(width: number, height: number, orientation: ImageCanvasAsset["orientation"] = 1) {

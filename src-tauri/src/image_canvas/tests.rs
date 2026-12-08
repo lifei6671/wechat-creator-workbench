@@ -16,6 +16,64 @@ fn fixture() -> (tempfile::TempDir, Workspace, Assets, Vec<u8>) {
 fn options() -> Value {
     json!({"format":"png","scale":1,"quality":0.9,"jpegBackground":"#ffffff"})
 }
+
+fn annotated_scene(mut scene: Value) -> Value {
+    scene["schemaVersion"] = json!(2);
+    scene["annotations"] = json!([
+        {"id":"mosaic","type":"mosaic","x":1,"y":2,"opacity":1,"strokeWidth":44,"points":[0,0,4,5]},
+        {"id":"step","type":"step","x":1,"y":2,"opacity":1,"size":42,"value":"AA","mode":"letter","color":"#ffffff","background":"#3e63dd"},
+        {"id":"highlight","type":"highlight","x":1,"y":2,"opacity":0.38,"width":4,"height":5,"color":"#ffe629"},
+        {"id":"rectangle","type":"rectangle","x":1,"y":2,"opacity":1,"width":4,"height":5,"color":"#e5484d","strokeWidth":4},
+        {"id":"line","type":"line","x":1,"y":2,"opacity":1,"toX":-4,"toY":5,"color":"#e5484d","strokeWidth":4},
+        {"id":"arrow","type":"arrow","x":1,"y":2,"opacity":1,"toX":4,"toY":-5,"color":"#e5484d","strokeWidth":4}
+    ]);
+    scene
+}
+
+#[test]
+fn annotations_validate_without_changing_asset_references() {
+    let original = initial_scene("asset", 8, 6, 1);
+    let scene = annotated_scene(original.clone());
+    assert_eq!(scene_assets(&scene).unwrap(), scene_assets(&original).unwrap());
+    assert_ne!(scene_hash(&scene).unwrap(), scene_hash(&original).unwrap());
+    for (index, key, value) in [
+        (0, "points", json!([0, 0, 1])), (0, "opacity", json!(0.5)),
+        (0, "points", json!(vec![0; 8194])), (0, "strokeWidth", json!(0)),
+        (1, "mode", json!("roman")), (1, "value", json!("a")), (1, "value", json!("ABCDEFG")),
+        (1, "background", json!("blue")), (2, "opacity", json!(2)), (3, "width", json!(16001)),
+        (4, "toX", json!(32001)), (5, "strokeWidth", json!(-1)),
+    ] {
+        let mut bad = scene.clone(); bad["annotations"][index][key] = value;
+        assert!(scene_assets(&bad).is_err(), "accepted annotation {index} {key}");
+    }
+    let mut bad = scene.clone(); bad["schemaVersion"] = json!(1);
+    assert!(scene_assets(&bad).is_err());
+    let mut bad = scene.clone(); bad.as_object_mut().unwrap().remove("annotations");
+    assert!(scene_assets(&bad).is_err());
+    let mut bad = scene.clone(); bad["annotations"][1]["id"] = bad["layers"][0]["id"].clone();
+    assert!(scene_assets(&bad).is_err());
+    let mut bad = scene.clone(); bad["annotations"][1]["id"] = json!("mosaic");
+    assert!(scene_assets(&bad).is_err());
+    let mut bad = scene; bad["annotations"][0]["unknown"] = json!(true);
+    assert!(scene_assets(&bad).is_err());
+}
+
+#[tokio::test]
+async fn annotation_drafts_roundtrip_and_rejected_saves_preserve_previous_version() {
+    let (_root, db, assets, bytes) = fixture();
+    let asset = assets.import_canvas(&db, "test.png", &bytes).unwrap();
+    let src = format!("asset://{asset}");
+    let opened = open_project(&db, &assets, "article", &src).await.unwrap();
+    let id = opened["id"].as_str().unwrap();
+    let scene = annotated_scene(opened["scene"].clone());
+    assert_eq!(save_project(&db, id, 1, &scene).unwrap()["version"], 2);
+    let reopened = open_project(&db, &assets, "article", &src).await.unwrap();
+    assert_eq!(reopened["scene"], scene);
+    let mut bad = scene.clone(); bad["annotations"][0]["points"] = json!([0]);
+    assert!(save_project(&db, id, 2, &bad).is_err());
+    let after = open_project(&db, &assets, "article", &src).await.unwrap();
+    assert_eq!(after["scene"], scene); assert_eq!(after["version"], 2);
+}
 #[test]
 fn artboard_radius_is_optional_validated_and_retained() {
     let original = initial_scene("asset", 8, 6, 1);

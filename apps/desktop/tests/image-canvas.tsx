@@ -12,6 +12,8 @@ const assets = new Map<string, ArrayBuffer>();
 const staged = new Map<string, PreparedImageRender>();
 const completed: string[] = [];
 let copied = 0, saved = 0, applied = 0, output: { width: number; height: number; mime: string; topPixel?: number[]; bottomPixel?: number[]; cornerPixel?: number[]; topEdgePixel?: number[] } | undefined;
+let rendered: ImageBitmap | undefined;
+let assetReads = 0, draftWrites = 0;
 async function sample(id: string, width: number, height: number, second = false): Promise<ImageCanvasAsset> {
   const canvas = document.createElement("canvas"); canvas.width = width; canvas.height = height;
   const ctx = canvas.getContext("2d")!;
@@ -23,6 +25,14 @@ async function sample(id: string, width: number, height: number, second = false)
   ctx.fillStyle = "#60646c"; ctx.font = "20px sans-serif"; ctx.fillText("记录、整理，再写成一篇好文章。", x, 154);
   ctx.fillStyle = "#e6e7ea";
   for (let i = 0; i < 6; i++) ctx.fillRect(x, 230 + i * 40, (width - x - 50) * (i % 3 === 2 ? .65 : 1), 8);
+  if (new URLSearchParams(location.search).has("annotations")) {
+    ctx.clearRect(250, 190, 550, 80);
+    ctx.globalAlpha = new URLSearchParams(location.search).has("alpha") ? .5 : 1;
+    for (let y = 190; y < 270; y += 2) for (let x = 250; x < 800; x += 2) {
+      ctx.fillStyle = (x + y) % 4 ? "#ffffff" : "#211f26"; ctx.fillRect(x, y, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+  }
   if (new URLSearchParams(location.search).has("visual")) {
     const source = second ? new URL("../../../docs/prototypes/image-canvas/assets/page.png", import.meta.url)
       : new URL("../../../docs/prototypes/image-canvas/assets/reference-desktop.png", import.meta.url);
@@ -53,12 +63,20 @@ let project: ImageProject = { id: "canvas-test", originEntryId: "article", baseA
     background: wallpaper ? { type: "image", assetId: initial.id, fit: "contain" } : { type: "transparent" } },
     layers: [initialLayer], layout: { mode: "free", gap: 24, padding, columns: 2, align: "center", size: 0 } },
   createdAt: Date.now(), updatedAt: Date.now(), deletedAt: null };
+if (new URLSearchParams(location.search).has("annotationLoad")) {
+  project.scene.schemaVersion = 2;
+  project.scene.annotations = Array.from({ length: 120 }, (_, i) => ({ id: `load-${i}`, type: "rectangle", x: 260 + i % 12 * 54, y: 300 + Math.floor(i / 12) * 24,
+    width: 48, height: 20, color: "#e5484d", strokeWidth: 2, opacity: 1 }));
+  project.scene.annotations.push({ id: "long-stroke", type: "mosaic", x: 250, y: 200, strokeWidth: 44, opacity: 1,
+    points: Array.from({ length: 8192 }, (_, i) => i % 2 ? Math.floor(i / 1024) * 5 : i / 2 % 512) });
+}
 const service: ImageCanvasService = {
   async saveProject(_id, version, scene) {
+    draftWrites += 1;
     if (version !== project.version) throw new Error("工程版本冲突");
     project = { ...project, scene: structuredClone(scene), version: version + 1 }; return { version: project.version };
   },
-  async readAsset(id) { const bytes = assets.get(id); if (!bytes) throw new Error("素材不可用"); return bytes; },
+  async readAsset(id) { assetReads += 1; const bytes = assets.get(id); if (!bytes) throw new Error("素材不可用"); return bytes; },
   async readThumbnail(id) { return assets.get(id)!; },
   async infoAsset(id) { return [initial, second].find(asset => asset.id === id)!; },
   async importImage(file) { const bytes = await file.arrayBuffer(); const image = await createImageBitmap(file);
@@ -80,7 +98,7 @@ const service: ImageCanvasService = {
     const cornerPixel = [...context.getImageData(0, 0, 1, 1).data];
     context.clearRect(0, 0, 1, 1); context.drawImage(image, Math.floor(image.width / 2), 0, 1, 1, 0, 0, 1, 1);
     const topEdgePixel = [...context.getImageData(0, 0, 1, 1).data];
-    output = { width: image.width, height: image.height, mime, topPixel, bottomPixel, cornerPixel, topEdgePixel }; image.close();
+    output = { width: image.width, height: image.height, mime, topPixel, bottomPixel, cornerPixel, topEdgePixel }; rendered?.close(); rendered = image;
     const prepared = { renderId, outputAssetId: renderId, src: `asset://${renderId}` };
     assets.set(renderId, new Uint8Array(bytes).buffer); staged.set(renderId, prepared); return prepared;
   },
@@ -88,13 +106,15 @@ const service: ImageCanvasService = {
   async copyImage() { copied += 1; },
   async saveImage() { saved += 1; return !new URLSearchParams(location.search).has("cancel"); },
 };
-declare global { interface Window { imageCanvasTest: { releaseOpen?(): void; snapshot(): { scene: ImageScene; version: number; copied: number; saved: number; applied: number; completed: number; output: typeof output } } } }
-window.imageCanvasTest = { snapshot: () => ({ scene: project.scene, version: project.version, copied, saved, applied, completed: completed.length, output }) };
+declare global { interface Window { imageCanvasTest: { releaseOpen?(): void; pixels(points: number[][]): number[][]; snapshot(): { scene: ImageScene; version: number; copied: number; saved: number; applied: number; completed: number; output: typeof output; assetReads: number; draftWrites: number } } } }
+window.imageCanvasTest = { snapshot: () => ({ scene: project.scene, version: project.version, copied, saved, applied, completed: completed.length, output, assetReads, draftWrites }),
+  pixels: points => { const canvas = document.createElement("canvas"); canvas.width = canvas.height = 1; const ctx = canvas.getContext("2d")!;
+    return points.map(([x, y]) => { ctx.clearRect(0, 0, 1, 1); ctx.drawImage(rendered!, x, y, 1, 1, 0, 0, 1, 1); return [...ctx.getImageData(0, 0, 1, 1).data]; }); } };
 function App() {
   const [open, setOpen] = useState(true);
   return <Theme appearance={new URLSearchParams(location.search).has("dark") ? "dark" : "light"} accentColor="indigo">
     {open ? <ImageCanvasEditor project={project} service={service} onClose={() => setOpen(false)}
-      onApply={async render => { await service.commitRender(render.renderId); applied += 1; }} /> : <p role="status">已返回正文</p>}
+      onApply={async render => { await service.commitRender(render.renderId); applied += 1; }} /> : <><p role="status">已返回正文</p><button onClick={() => setOpen(true)}>重新编辑</button></>}
   </Theme>;
 }
 if (new URLSearchParams(location.search).has("host")) {

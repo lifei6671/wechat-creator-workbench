@@ -1,6 +1,7 @@
 import Konva from "konva";
 import type { ImageCanvasAsset, ImageExportOptions, ImageLayer, ImageScene } from "../../../../packages/shared-types";
 import { layerBounds, newImageLayer, orientationTransform, sceneAssetIds, validateOutput } from "./scene";
+import { annotationNode, pixelatedSource } from "./annotation-renderer";
 
 export interface ImageResource { image: ImageBitmap; width: number; height: number; orientation: NonNullable<ImageCanvasAsset["orientation"]>; dispose(): void }
 
@@ -83,7 +84,7 @@ export function backgroundNode(scene: ImageScene, resources: Map<string, ImageRe
 }
 
 /** Shared by the workspace and exported output; UI controls never enter this tree. */
-export function buildScene(scene: ImageScene, resources: Map<string, ImageResource>, clip: boolean): Konva.Group {
+export function buildImageScene(scene: ImageScene, resources: Map<string, ImageResource>, clip: boolean): Konva.Group {
   const group = new Konva.Group();
   group.add(backgroundNode(scene, resources));
   const images = new Konva.Group(clip ? { clipFunc(context) {
@@ -93,6 +94,18 @@ export function buildScene(scene: ImageScene, resources: Map<string, ImageResour
   } } : {});
   for (const layer of scene.layers) images.add(imageNode(layer, requireImage(resources, layer.assetId)));
   group.add(images);
+  return group;
+}
+
+export function buildScene(scene: ImageScene, resources: Map<string, ImageResource>, clip: boolean, scale = 1): Konva.Group {
+  const group = buildImageScene(scene, resources, clip);
+  if (!scene.annotations?.length) return group;
+  const source = scene.annotations.some(a => a.type === "mosaic") ? pixelatedSource(scene, group) : undefined;
+  const annotations = new Konva.Group({ clipFunc(context) {
+    context.beginPath(); context.roundRect(0, 0, scene.artboard.width, scene.artboard.height, artboardRadius(scene)); context.closePath();
+  } });
+  for (const a of scene.annotations) annotations.add(annotationNode(a, source, scale));
+  group.add(annotations);
   return group;
 }
 
@@ -130,8 +143,8 @@ export async function renderScene(scene: ImageScene, options: ImageExportOptions
       const [bytes, asset] = await Promise.all([read(id), info(id)]);
       resources.set(id, await decodeResource(bytes, (width, height) => outputDecodeSize(visibleScene, id, width, height, options.scale, asset.orientation), asset.orientation ?? 1, asset));
     }
-    if (options.format === "jpeg") output.add(new Konva.Rect({ width: scene.artboard.width, height: scene.artboard.height, fill: options.jpegBackground }));
-    output.add(buildScene(visibleScene, resources, true));
+    output.add(buildScene(visibleScene, resources, true, options.scale));
+    if (options.format === "jpeg") output.add(new Konva.Rect({ width: scene.artboard.width, height: scene.artboard.height, fill: options.jpegBackground, globalCompositeOperation: "destination-over" }));
     const mimeType = `image/${options.format}`;
     canvas = output.toCanvas({ x: 0, y: 0, width: scene.artboard.width, height: scene.artboard.height, pixelRatio: options.scale });
     let blob = await new Promise<Blob | null>(resolve => canvas!.toBlob(resolve, mimeType, options.quality));

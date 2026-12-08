@@ -53,9 +53,19 @@
 .ic-view-bar .ic-divider { height: 16px; margin: 0 4px; }
 .ic-divider { display: block; flex: none; width: .5px; height: 20px; background: var(--ic-line); margin: 0 6px; }
 .image-canvas-app .ic-zoom-value { min-width: 46px; height: 30px; border-radius: 8px; background: var(--mauve-3); color: var(--ic-text); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
-.ic-tool-rail { position: absolute; left: 22px; top: 50%; transform: translateY(-50%); padding: 6px; display: flex; flex-direction: column; gap: 6px; z-index: 5; }
+.ic-tool-rail { position: absolute; left: 22px; top: 50%; transform: translateY(-50%); padding: 6px; display: flex; flex-direction: column; gap: 4px; z-index: 5; max-height: calc(100dvh - 160px); overflow-y: auto; }
 .ic-tool-rail .ic-icon { width: 38px; height: 38px; }
-.ic-tool-rail .ic-icon:nth-of-type(3) { background: var(--indigo-9); color: var(--white-a12); }
+.ic-tool-rail .ic-icon[aria-label="添加图片"] { background: var(--indigo-9); color: var(--white-a12); }
+.ic-step-tool-icon { display: grid; place-items: center; width: 19px; height: 19px; border: .5px solid currentColor; border-radius: 50%; font-size: 12px; font-weight: 600; }
+.ic-annotation-field { display: grid; gap: 8px; margin-bottom: 20px; font-size: 12px; color: var(--ic-muted); }
+.ic-annotation-field input[type="text"] { width: 100%; height: 32px; border: .5px solid var(--mauve-7); border-radius: 6px; background: var(--ic-surface); color: var(--ic-text); padding: 0 8px; font: inherit; }
+.ic-annotation-colors { display: flex; align-items: center; gap: 6px; }
+.ic-annotation-colors button, .ic-annotation-colors input { flex: 0 0 23px; width: 23px; height: 23px; border: .5px solid var(--mauve-a6); border-radius: 50%; padding: 0; cursor: pointer; }
+.ic-annotation-colors button[aria-pressed="true"] { outline: 2px solid var(--indigo-8); outline-offset: 2px; }
+.ic-annotation-colors input { overflow: hidden; }
+.ic-annotation-colors input::-webkit-color-swatch-wrapper { padding: 0; }
+.ic-annotation-colors input::-webkit-color-swatch { border: 0; border-radius: 50%; }
+@media (max-height: 760px) { .ic-tool-rail { gap: 2px; } .ic-tool-rail .ic-icon { height: 30px; flex-shrink: 0; } }
 .ic-rail-divider { height: .5px; background: var(--ic-line); margin: 3px 6px; }
 .ic-inspector { position: absolute; right: 16px; top: 72px; bottom: 84px; width: 300px; display: flex; flex-direction: column; z-index: 4; overflow: hidden; }
 .ic-inspector-heading { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: .5px solid var(--mauve-4); flex: none; height: 56px; }
