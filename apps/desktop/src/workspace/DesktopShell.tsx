@@ -387,7 +387,6 @@ export function DesktopShell() {
   const navigationElement = useRef<HTMLDivElement>(null);
   const layoutSuspended = useRef(false);
   const layoutWidth = useRef(0);
-  const layoutRestoreFrame = useRef(0);
   const manualLayout = useRef<{ side: "navigation" | "ai-sidebar"; width: number } | null>(null);
   const timelineLayoutReady = useRef(false);
   const directoryDrag = useRef<{ pointerId: number; startX: number; width: number; articleWidth: number; currentWidth: number }>(null);
@@ -2296,7 +2295,7 @@ export function DesktopShell() {
       });
     });
     observer.observe(group);
-    return () => { observer.disconnect(); cancelAnimationFrame(frame); cancelAnimationFrame(layoutRestoreFrame.current); };
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, []);
   useLayoutEffect(() => {
     if (!macTitleBar) return;
@@ -2591,17 +2590,14 @@ export function DesktopShell() {
         onKeyUpCapture={event => { manualLayout.current = null; delete event.currentTarget.dataset.resizing; }}
         onLayoutChange={layout => {
           const group = sidebarGroup.current;
-          // Leave the observer delivery before changing panel sizes on a window resize.
+          // Reserve writing width after the group records its size and before the browser paints.
           if (hasWorkspaceSize(group) && (layoutSuspended.current || layoutWidth.current !== group.clientWidth)) {
             delete group.dataset.sidebarMoving;
             delete group.dataset.aiSidebarMoving;
             stopDirectoryTransition();
             layoutSuspended.current = false;
-            if (!layoutWidth.current) restorePanelSizes(group);
-            else if (!layoutRestoreFrame.current) layoutRestoreFrame.current = requestAnimationFrame(() => {
-              layoutRestoreFrame.current = 0;
-              if (hasWorkspaceSize(group)) flushSync(() => restorePanelSizes(group));
-            });
+            if (layoutWidth.current) flushSync(() => restorePanelSizes(group));
+            else restorePanelSizes(group);
             return;
           }
           if (manualLayout.current?.side === "navigation" && manualLayout.current.width === group?.clientWidth && timelineLayoutReady.current && !layoutSuspended.current && hasWorkspaceSize(group) && !group.dataset.timelineDirectoryMoving
