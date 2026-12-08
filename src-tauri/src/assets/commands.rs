@@ -49,8 +49,9 @@ pub async fn asset_library(
     db: State<'_, Workspace>,
     assets: State<'_, Assets>,
     page: Option<u32>,
+    query: Option<String>,
 ) -> Result<AssetLibrary> {
-    assets.library(&db, page.unwrap_or(0))
+    assets.library_search(&db, page.unwrap_or(0), query.as_deref().unwrap_or(""))
 }
 
 #[tauri::command]

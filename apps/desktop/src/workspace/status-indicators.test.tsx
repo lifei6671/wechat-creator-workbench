@@ -32,6 +32,13 @@ it("keeps settings status text and spinner while compact status is icon only", (
   expect(host.querySelector(".status-dot")?.getAttribute("data-state")).toBe("busy");
 });
 
+it("does not animate or claim active uploads for an idle queue", () => {
+  const status = getSyncStatus({ binding, activity: { ...activity, pending: true } });
+  expect(status).toMatchObject({ label: "等待上传", busy: false, dot: "waiting", tone: "muted" });
+  expect(getSyncStatus({ binding, activity: { ...activity, pending: true, phase: "syncing" } }))
+    .toMatchObject({ label: "正在同步", busy: true, dot: "busy" });
+});
+
 it("shows waiting during storage migration instead of reporting intentional database shutdown as sync failure", () => {
   const props = { binding, activity: { ...activity, phase: "syncing" as const, error: { code: "EXIT_PENDING", message: "数据库已关闭，应用正在重启" } },
     reconnect: true, error: "数据库已关闭，应用正在重启", suspended: true };

@@ -11,12 +11,12 @@
   --article-link: var(--indigo-12);
   --article-selection: var(--indigo-a5);
   --writing-font: var(--article-font);
-  --writing-gutter: clamp(24px, 3vw, 40px);
+  --writing-gutter: clamp(16px, 4%, 40px);
   background: var(--article-bg);
   color: var(--article-text);
 }
 .document-editor[data-limit-width="true"] { --writing-width: 800px; }
-.document-editor .editor-scroll { --editor-inset: max(var(--writing-gutter), calc((100% - var(--writing-width)) / 2)); }
+.document-editor .editor-scroll { --block-controls-gutter: 56px; --editor-inset: max(var(--writing-gutter), calc((100% - var(--writing-width)) / 2)); }
 .document-editor .rich-editor .ProseMirror {
   padding-block: 20px 48px;
   color: var(--article-text);

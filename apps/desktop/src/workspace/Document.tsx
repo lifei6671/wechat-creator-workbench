@@ -1,5 +1,5 @@
-import { useCallback, useContext, useDeferredValue, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { Button, ContextMenu, DropdownMenu, Spinner, Theme, ThemeContext } from "@radix-ui/themes";
+import { useCallback, useDeferredValue, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { Button, ContextMenu, DropdownMenu, Spinner, Theme } from "@radix-ui/themes";
 import {
   ArchiveRestore, BookOpen, ChevronDown, ChevronLeft, ChevronRight, CloudUpload, Copy, EllipsisVertical, Eye, FileDown, FilePenLine, Focus, History,
   ListFilter, ListTree, Palette, PencilLine, Save, Search, Share2, SlidersHorizontal, Sparkles, Trash2, Workflow, X,
@@ -438,11 +438,7 @@ export function MarkdownPreview({ title, markdown, themeId, revision, githubRepo
   const body = useRef<HTMLElement>(null);
   const displayed = useRef<RenderedWechat | null>(null);
   const [ready, setReady] = useState(false);
-  const appAppearance = useContext(ThemeContext)?.appearance;
-  const [appearance, setAppearance] = useState<PreviewAppearance>(() => themeId === "morandi" && appAppearance === "dark" ? "dark" : "light");
-  useLayoutEffect(() => {
-    if (themeId === "morandi") setAppearance(appAppearance === "dark" ? "dark" : "light");
-  }, [themeId, appAppearance]);
+  const [appearance, setAppearance] = useState<PreviewAppearance>("light");
   const lightStyles = useRef(new WeakMap<HTMLElement, string>());
   const updateAppearance = useEffectEvent(() => applyPreviewAppearance(body.current!, appearance, lightStyles.current));
   const [renderedThemeId, setRenderedThemeId] = useState(() => wechatThemeId(themeId));

@@ -64,7 +64,7 @@ const AnalyticsWorkspace = lazy(() => import("../features/analytics/AnalyticsWor
 const ArticleAnalyticsSidebar = lazy(() => import("../features/analytics/ArticleAnalytics").then(module => ({ default: module.ArticleAnalyticsSidebar })));
 const minimumDirectoryWidth = macTitleBar ? 300 : 192;
 const minimumTimelineWidth = 416;
-const minimumWritingWidth = 360;
+const minimumWritingWidth = 480;
 const minimumNavigationWidth = macTitleBar ? 362 : 337;
 // Windows: 12px inset + six 28px tools + five 12px gaps + 132px controls + 6px clearance.
 const minimumAiWidth = windowsTitleBar ? 378 : 300;
@@ -110,6 +110,7 @@ function useMedia(query: string) {
   useEffect(() => {
     const media = matchMedia(query);
     const update = () => setMatches(media.matches);
+    update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, [query]);
@@ -1132,6 +1133,10 @@ export function DesktopShell() {
   }
 
   function toggleExplorer(event: MouseEvent<HTMLButtonElement>) {
+    if (explorer && showRightPanel && narrowForBothSidebars) {
+      void run(async () => { if (await showSidebar(null)) setExplorerOverride(true); });
+      return;
+    }
     setExplorerOverride(!explorer);
     if (event.detail === 0) requestAnimationFrame(() => {
       document.getElementById(explorer ? "show-sidebar" : "hide-sidebar")?.focus({ preventScroll: true });
@@ -1176,7 +1181,7 @@ export function DesktopShell() {
 
   function preferredNavigationWidth() {
     return timelineMode
-      ? timelineWidth.current + (directoryMode.current === "shown" ? preferredDirectoryWidth.current + dividerWidth : 0)
+      ? timelineWidth.current + (directoryMode.current !== "manual" ? preferredDirectoryWidth.current + dividerWidth : 0)
       : navigationWidth.current;
   }
 
@@ -2230,7 +2235,9 @@ export function DesktopShell() {
   }, []);
 
   const queue = selected;
-  const showExplorer = explorer && !focusMode && !analyticsMode;
+  const narrowForBothSidebars = useMedia(`(max-width: ${(timelineMode ? minimumTimelineWidth : minimumNavigationWidth) + minimumWritingWidth + minimumAiWidth + 1}px)`);
+  const automaticNavigationHidden = explorer && !focusMode && !analyticsMode && showRightPanel && narrowForBothSidebars;
+  const showExplorer = explorer && !focusMode && !analyticsMode && !automaticNavigationHidden;
   const showAnalyticsNavigation = analyticsMode && explorer && !focusMode;
   useLayoutEffect(() => {
     if (analyticsMode && workspaceId) setRetainedAnalyticsWorkspace(workspaceId);
@@ -2261,7 +2268,7 @@ export function DesktopShell() {
   const restorePanelSizes = useEffectEvent((group: HTMLDivElement, revealAnalytics = false) => {
     layoutWidth.current = group.clientWidth;
     const available = group.clientWidth - dividerWidth * (Number(showExplorer) + Number(showRightPanel));
-    const navigationLimit = available - (showRightPanel ? minimumAiWidth : 0);
+    const navigationLimit = Math.max(0, available - (showRightPanel ? minimumAiWidth : 0) - minimumWritingWidth);
     const navigation = showExplorer ? Math.min(preferredNavigationWidth(), navigationLimit) : 0;
     const aiLimit = Math.min(available / 2, available - minimumWritingWidth - navigation);
     const ai = showRightPanel ? Math.max(minimumAiWidth, Math.min(aiSidebarWidth.current, aiLimit)) : 0;
@@ -2270,6 +2277,7 @@ export function DesktopShell() {
       writing: (available - navigation - ai) / available * 100,
       "ai-sidebar": ai / available * 100,
     });
+    if (timelineMode && showExplorer) fitTimelineDirectory(navigation);
     if (revealAnalytics && analyticsMode) setAnalyticsLayoutReady(true);
   });
   useLayoutEffect(() => {
@@ -2424,9 +2432,10 @@ export function DesktopShell() {
   }
   function selectAiTarget({ target, agentModel }: AiSelection) {
     if (!aiSettings) return;
+    setAiSettingsError("");
     void saveAiSettings(() => desktop.saveAiPreferences({
       ...aiSettings.preferences, defaultTarget: target, defaultAgentModel: agentModel,
-    })).catch(showError);
+    })).catch(error => setAiSettingsError(errorMessage(error)));
   }
   function addSelectionToChat(session: SaveQueue, selection: ChatSelection) {
     if (exit.current || active.current !== session.entry.id || locking.current.has(session.entry.id)) return;
@@ -2436,7 +2445,7 @@ export function DesktopShell() {
   function closeRightPanel() {
     run(() => showSidebar(null, undefined, true));
   }
-  const aiPanel = <AiPanel open={showAiPanel} queue={queue} editor={aiEditor} target={aiTarget} selection={aiSelection}
+  const aiPanel = <AiPanel open={showAiPanel} queue={queue} editor={aiEditor} target={aiTarget} selection={aiSelection} targetError={aiSettingsError}
     targetPicker={<AiTargetPicker settings={aiSettings} catalog={agentCatalog} selection={aiSelection}
       label={aiTarget.label ?? aiTarget.hint ?? "选择 AI 目标"} saving={savingAiSettings}
       onSelect={selectAiTarget} />}
@@ -2730,6 +2739,7 @@ export function DesktopShell() {
               <div className="chrome-band timeline-chrome analytics-article-chrome">
                 <WindowDragRegion onError={showError} />{hideSidebarButton}
               </div></div></>}
+              {automaticNavigationHidden && <nav className="compact-workspace-navigation" aria-label="工作区导航"><div className="button-strip">{navigationButtons}</div></nav>}
               {!(analyticsMode ? showAnalyticsNavigation : showExplorer) && <Tool id="show-sidebar" className="chrome-icon sidebar-toggle restore-sidebar" label={focusMode ? "退出专注写作" : "显示左侧栏"}
                 onClick={focusMode ? actions.onFocusMode : toggleExplorer}><SidebarToggleIcon /></Tool>}
               {!analyticsMode && (sessions.length > 0 || openCollections.length > 0) && <DocumentTabs sessions={sessions} replacement={tabReplacement} feedback={documentButtons} activeId={collectionMode ? null : activeId}
@@ -2895,7 +2905,7 @@ export function DesktopShell() {
       <StatusBar queue={collectionMode || analyticsMode ? undefined : queue} actions={actions} trashActive={showExplorer && section === "trash"} settingsOpen={modal?.type === "settings"}
         syncBinding={syncState?.binding} syncActivity={syncState?.activity} syncError={automaticSyncError} syncWaitingReason={syncWaitingReason} syncSuspended={storageMigrating}
         onSync={trigger => openSettings("sync", trigger)}
-        mcpRunning={mcpStatus?.running} mcpError={mcpLoadError || mcpStatus?.error || undefined} onMcp={trigger => openSettings("mcp", trigger)} backupProgress={backupWorking}
+        mcpRunning={mcpStatus?.running} mcpEnabled={mcpStatus?.config.enabled} mcpError={mcpLoadError || mcpStatus?.error || undefined} onMcp={trigger => openSettings("mcp", trigger)} backupProgress={backupWorking}
         migrationProgress={migrationWorking} fileImportProgress={fileImport.progress} assetRevision={assetsRevision} imageStorageEnabled={Boolean(imageTarget)}
         imageUpload={imageUpload?.sessionId === queue?.sessionId ? imageUpload : null} onError={showError}
         onPalette={trigger => showModal({ type: "palette" }, trigger)}

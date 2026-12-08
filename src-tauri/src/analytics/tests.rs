@@ -933,6 +933,9 @@ fn import_scope_overlap_confirmation_and_rebinding_are_atomic() {
     let conflicts = db.read(|conn| facts::list(conn, &account.id, 0)).unwrap();
     assert_eq!(conflicts.len(), 2);
     let mut resolved = serde_json::to_value(&conflicts[0]).unwrap();
+    let sources = resolved["sources"].as_object().unwrap();
+    assert!(!sources.is_empty());
+    assert!(sources.values().all(|source| source["name"] == "报表.xls" && source["importedAt"].is_i64()));
     resolved["expectedCandidate"] = resolved["selectedCandidate"].clone();
     resolved["expectedStatus"] = resolved["status"].clone();
     let selected = resolved["candidates"]

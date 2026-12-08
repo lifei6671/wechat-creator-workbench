@@ -49,6 +49,14 @@ pub(crate) struct Conflict {
     candidates: Vec<Candidate>,
     selected_candidate: String,
     status: String,
+    sources: BTreeMap<String, ConflictSource>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictSource {
+    name: String,
+    imported_at: i64,
 }
 
 pub(super) type Inputs = BTreeMap<Key, BTreeMap<String, Vec<Candidate>>>;
@@ -567,7 +575,29 @@ pub(super) fn list(conn: &Connection, account_id: &str, offset: u32) -> Result<V
             candidates: decode(&candidates)?,
             selected_candidate,
             status,
+            sources: BTreeMap::new(),
         });
+    }
+    if conflicts.is_empty() {
+        return Ok(conflicts);
+    }
+    let hashes = conflicts.iter().flat_map(|conflict| conflict.candidates.iter().map(|candidate| &candidate.source.file_sha256))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut sources = BTreeMap::new();
+    let mut source_query = conn.prepare("SELECT file_sha256,source_name,imported_at FROM analytics_imports
+        WHERE account_id=?1 AND report_type IN ('wechat_article','wechat_fans')
+        AND file_sha256 IN (SELECT value FROM json_each(?2)) ORDER BY imported_at DESC,id")?;
+    for source in source_query.query_map(params![account_id, encode(&hashes)?], |row| {
+        Ok((row.get::<_, String>(0)?, ConflictSource { name: row.get(1)?, imported_at: row.get(2)? }))
+    })? {
+        let (hash, source) = source?;
+        sources.entry(hash).or_insert(source);
+    }
+    for conflict in &mut conflicts {
+        conflict.sources = conflict.candidates.iter().filter_map(|candidate| {
+            let hash = &candidate.source.file_sha256;
+            sources.get(hash).map(|source| (hash.clone(), source.clone()))
+        }).collect();
     }
     Ok(conflicts)
 }

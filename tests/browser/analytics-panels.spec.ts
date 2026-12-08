@@ -248,6 +248,7 @@ for (const platform of ["Win32", "MacIntel"]) {
       const requests = () => page.evaluate(() => Reflect.get(window, "analyticsRequests").filter(([command]: [string]) => command === "analytics_accounts").length);
       const hiddenRequests = await requests();
       if (origin === "文章时间流") {
+        await page.setViewportSize({ width: 1920, height: 1080 });
         await page.locator("#hide-timeline-directory").click();
         await expect(page.locator("#workspace-panels")).not.toHaveAttribute("data-timeline-directory-moving", "true");
         await page.locator("#show-timeline-directory").click();
@@ -309,7 +310,8 @@ for (const platform of ["Win32", "MacIntel"]) {
     await page.setViewportSize({ width: mode === "narrow" ? 1000 : 1440, height: 900 });
     await page.goto(`/tests/workspace-resize.html?edit=1&folder=1&analytics${mode === "empty" ? "&emptyAnalytics" : ""}`);
     for (let visit = 0; visit < 2; visit++) {
-      await expect(page.locator("#timeline-row-resize")).toBeVisible();
+      if (mode === "narrow") await expect(page.locator(".compact-workspace-navigation")).toBeVisible();
+      else await expect(page.locator("#timeline-row-resize")).toBeVisible();
       await page.evaluate(() => {
         const samples: { account?: number; article?: number; total?: number; chromeAccount: number; chromeArticle: number; chromeX: number }[] = [];
         Reflect.set(window, "entryLayoutFrames", samples);
@@ -347,7 +349,8 @@ for (const platform of ["Win32", "MacIntel"]) {
           && Math.abs(sample.total - total) < 1)), JSON.stringify({ visit, samples })).toBe(true);
       expect(samples.some(sample => sample.total !== undefined)).toBe(true);
       await page.getByRole("button", { name: "文章时间流", exact: true }).click();
-      await expect(page.getByRole("complementary", { name: "文章时间流", exact: true })).toBeVisible();
+      if (mode === "narrow") await expect(page.locator(".compact-workspace-navigation")).toBeVisible();
+      else await expect(page.getByRole("complementary", { name: "文章时间流", exact: true })).toBeVisible();
     }
   });
   test(`keeps navigation and hide controls usable while accounts load on ${platform}`, async ({ page }) => {
@@ -396,7 +399,7 @@ for (const platform of ["Win32", "MacIntel"]) {
     page.on("pageerror", error => errors.push(error.message));
     await mockAnalytics(page, platform);
     await page.emulateMedia({ reducedMotion: motion });
-    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.setViewportSize({ width: 1920, height: 1080 });
     await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics");
     for (const view of ["timeline", "analytics"]) {
       if (view === "analytics") await enterAnalyticsWithoutJump(page);

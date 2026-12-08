@@ -38,7 +38,7 @@ for (const appearance of ["light", "dark"]) for (const reducedMotion of ["reduce
       const style = await dot.evaluate((el, state) => {
         const css = getComputedStyle(el);
         const probe = document.createElement("span");
-        probe.style.color = `var(--${({ success: "green", error: "red", busy: "orange", waiting: "yellow", unknown: "gray" } as Record<string, string>)[state]}-9)`;
+        probe.style.color = `var(--${({ success: "green", error: "red", busy: "orange", waiting: "yellow", unknown: "gray", stopped: "gray" } as Record<string, string>)[state]}-9)`;
         el.parentElement!.append(probe);
         const expectedColor = getComputedStyle(probe).color;
         probe.remove();
@@ -56,7 +56,7 @@ for (const appearance of ["light", "dark"]) for (const reducedMotion of ["reduce
       if (style.animation !== "none") expect(style.duration).toBe("2s");
     }
     for (const [scenario, state, label] of [
-      ["running", "success", "MCP（运行中）"], ["stopped", "error", "MCP（未运行）"],
+      ["running", "success", "MCP（运行中）"], ["stopped", "stopped", "MCP（未运行）"], ["stopped-enabled", "error", "MCP（未运行）"],
       ["unknown", "unknown", "正在读取 MCP 状态"], ["error", "error", "MCP 状态异常：服务读取失败"],
     ]) {
       await page.getByLabel("MCP 场景").selectOption(scenario);
@@ -64,7 +64,7 @@ for (const appearance of ["light", "dark"]) for (const reducedMotion of ["reduce
     }
     for (const [scenario, state, label] of [
       ["healthy", "success", "已同步"], ["connecting", "busy", "正在连接"], ["downloading", "busy", "正在下载"],
-      ["merging", "busy", "正在合并"], ["syncing", "busy", "正在同步"], ["pending", "busy", "正在处理上传任务"],
+      ["merging", "busy", "正在合并"], ["syncing", "busy", "正在同步"], ["pending", "waiting", "等待上传"],
       ["incoming", "waiting", "等待结束编辑"], ["issues", "error", "有内容需要处理"], ["paused", "waiting", "已暂停"],
       ["unconnected", "waiting", "未连接同步"], ["reading", "waiting", "正在读取同步状态"], ["first", "waiting", "等待检查"],
       ["waiting_seed", "waiting", "等待云端初始化"], ["error", "error", "同步失败"],

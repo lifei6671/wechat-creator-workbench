@@ -51,6 +51,7 @@
 .analytics-workspace .analytics-account-column { min-width: 0; }
 .analytics-report-column { container-type: inline-size; overflow: auto; background: var(--panel-bg); padding: 28px clamp(20px, 3vw, 44px) 40px; }
 .analytics-report-column > .analytics-body { padding: 0; overflow: visible; }
+.analytics-task-tabs { margin-bottom: 24px; gap: 8px; }
 .analytics-report-sheet { max-width: 1120px; margin-inline: auto; }
 .analytics-report-head { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 12px; margin-block: 0 28px; }
 .analytics-report-head h1, .analytics-report-head h2 { overflow-wrap: anywhere; }
@@ -148,6 +149,18 @@
 }
 .analytics-link { color: var(--accent-11); background: none; border: 0; padding: 0; cursor: pointer; font: inherit; text-align: left; }
 .analytics-link:hover { text-decoration: underline; }
+.analytics-management > .analytics-import-table { table-layout: fixed; }
+.analytics-management > .analytics-import-table :is(th, td):first-child { width: auto; }
+.analytics-management > .analytics-import-table :is(th, td):nth-child(2) { width: 108px; white-space: nowrap; }
+.analytics-management > .analytics-import-table :is(th, td):nth-child(3) { width: 64px; white-space: nowrap; }
+.analytics-management > .analytics-import-table :is(th, td):last-child { width: 124px; }
+.analytics-management .analytics-title-cell { max-width: 100%; }
+.analytics-management .analytics-table td .rt-Button { white-space: normal; }
+@container (max-width: 480px) {
+  .analytics-management > .analytics-import-table :is(th, td):nth-child(2) { width: 94px; padding-inline: 4px; }
+  .analytics-management > .analytics-import-table :is(th, td):nth-child(3) { width: 52px; padding-inline: 4px; }
+  .analytics-management > .analytics-import-table :is(th, td):last-child { width: 96px; padding-inline: 4px; }
+}
 .analytics-pager { display: flex; align-items: center; justify-content: end; gap: 10px; padding-top: 10px; color: var(--text-muted); font-size: 12px; }
 .analytics-report-version { max-width: 420px; margin: 8px 0 12px; }
 

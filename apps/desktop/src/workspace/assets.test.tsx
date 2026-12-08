@@ -113,13 +113,22 @@ it("loads tiles near the viewport and keeps the selected thumbnail visible until
     expect(previous().disabled).toBe(true);
     flushSync(() => next().click());
     await vi.waitFor(() => expect(container.querySelector(".asset-masonry")?.textContent).toBe("图三.png"));
-    expect(library).toHaveBeenCalledWith(1);
+    expect(library).toHaveBeenCalledWith(1, "");
     expect(next().disabled).toBe(true);
     expect(container.querySelector(".asset-details")).not.toBeNull();
     expect(container.querySelector(".asset-placeholder")?.textContent).toBe("图片缺失");
     flushSync(() => previous().click());
     await vi.waitFor(() => expect(container.querySelector(".asset-masonry")?.textContent).toContain("图二.png"));
-    expect(library).toHaveBeenLastCalledWith(0);
+    expect(library).toHaveBeenLastCalledWith(0, "");
+    const search = container.querySelector<HTMLInputElement>('[aria-label="搜索图片或关联文章"]')!;
+    const changeSearch = (value: string) => flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, value);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    changeSearch("照片");
+    changeSearch("图三");
+    await vi.waitFor(() => expect(library).toHaveBeenLastCalledWith(0, "图三"));
+    expect(library.mock.calls.some(([, query]) => query === "照片")).toBe(false);
     expect(container.querySelector('.asset-tile[aria-pressed="true"]')?.textContent).toBe("照片.png");
   } finally {
     flushSync(() => root.unmount());
@@ -328,7 +337,7 @@ it("refreshes an off-page selection through upload failure, retry and completion
     await vi.waitFor(() => expect(button("上传")?.disabled).toBe(true));
     flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.click());
     await vi.waitFor(() => expect(container.querySelector(".asset-tile")?.textContent).toBe(second.name));
-    expect(library).toHaveBeenLastCalledWith(1);
+    expect(library).toHaveBeenLastCalledWith(1, "");
     first = { ...first, uploadStatus: "failed", uploadError: "上传连接失败" };
     changed();
     await vi.waitFor(() => expect(button("重试上传")?.disabled).toBe(false));

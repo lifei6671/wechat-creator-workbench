@@ -33,7 +33,7 @@ function Fixture() {
   return <Theme appearance={new URLSearchParams(location.search).get("appearance") === "dark" ? "dark" : "light"}>
     <TooltipProvider><div style={{ minHeight: "100vh", paddingTop: 120 }}>
       <label>MCP 场景<select aria-label="MCP 场景" value={mcp} onChange={e => setMcp(e.target.value)}>
-        {["running", "stopped", "unknown", "error"].map(value => <option key={value}>{value}</option>)}
+        {["running", "stopped", "stopped-enabled", "unknown", "error"].map(value => <option key={value}>{value}</option>)}
       </select></label>
       <label>同步场景<select aria-label="同步场景" value={sync} onChange={e => setSync(e.target.value)}>
         {["healthy", "connecting", "downloading", "merging", "syncing", "pending", "incoming", "issues", "paused", "unconnected", "reading", "first", "waiting_seed", "error", "credential", "read-error"].map(value => <option key={value}>{value}</option>)}
@@ -41,6 +41,7 @@ function Fixture() {
       <output data-testid="clicked">{clicked}</output>
       <StatusBar actions={{ mode: "edit", setMode: noop, focusMode: false, onFocusMode: noop, reading: false, publishing: false, onCopyWechat: noop }}
         trashActive={false} settingsOpen={false} mcpRunning={mcp === "unknown" ? undefined : mcp === "running"}
+        mcpEnabled={mcp === "running" || mcp === "stopped-enabled" || mcp === "error"}
         mcpError={mcp === "error" ? "服务读取失败" : undefined} backupProgress={null} migrationProgress={null}
         imageStorageEnabled={false} assetRevision={0} imageUpload={null} syncBinding={nextBinding} syncActivity={next}
         syncError={error} syncWaitingReason="等待结束编辑" onSync={button => setClicked(button.classList.contains("status-sync") ? "sync" : "wrong")}

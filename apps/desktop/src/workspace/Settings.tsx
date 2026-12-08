@@ -1,6 +1,6 @@
 import { useSettingsButtonFeedback } from "./settings-button-feedback";
 import { mcpConfigHints } from "./mcp-connection";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Dialog, Select, Switch, TextField } from "@radix-ui/themes";
 import { ClipboardCheck, Cloud, DatabaseBackup, Eye, EyeOff, FolderInput, Info, Keyboard, Plug, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from "lucide-react";
 import { desktop, errorMessage, macTitleBar, windowsTitleBar, type BackupTarget, type ImageSecret, type McpClient, type McpConfig, type McpStatus } from "../desktop";
@@ -36,9 +36,8 @@ const groups = [
 ] as const;
 
 export type SettingsPage = typeof groups[number]["items"][number]["id"];
-const allPages = groups.flatMap(group => [...group.items]).filter(item => item.id !== "about");
+const allPages = groups.flatMap(group => [...group.items]);
 const trashRetentionOptions = [1, 7, 14, 30, 90, 0];
-const deferredPages: readonly SettingsPage[] = ["images", "backups", "sync", "review", "storage"];
 
 function settingsSection(viewport: HTMLElement, page: SettingsPage) {
   return viewport.querySelector<HTMLElement>(`#settings-section-${page}`)!;
@@ -68,69 +67,24 @@ export function SettingsDialog({ initialPage, renderPage, status, toast, locked 
   }
   const search = useRef<HTMLInputElement>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
-  const aboutArea = useRef<HTMLDivElement>(null);
-  const previousSettings = useRef({ page: initialPage === "about" ? "appearance" : initialPage, top: 0 });
-  const restorePage = useRef<SettingsPage | null>(null);
+  const scrollPositions = useRef<Partial<Record<SettingsPage, number>>>({});
   const about = page === "about";
-  const [aboutLoaded, setAboutLoaded] = useState(about);
   useLayoutEffect(() => {
-    if (about) {
-      aboutArea.current?.querySelector<HTMLElement>("h2")?.focus({ preventScroll: true });
-    } else if (restorePage.current) {
-      const next = restorePage.current;
-      restorePage.current = null;
-      const viewport = scrollArea.current!;
-      viewport.scrollTop = next === previousSettings.current.page ? previousSettings.current.top : settingsSection(viewport, next).offsetTop;
-      settingsSection(viewport, next).querySelector<HTMLElement>("h2")!.focus({ preventScroll: true });
-    }
-  }, [about]);
+    const viewport = scrollArea.current;
+    if (!viewport) return;
+    viewport.scrollTop = scrollPositions.current[page] ?? 0;
+    settingsSection(viewport, page).querySelector<HTMLElement>("h2")!.focus({ preventScroll: true });
+  }, [page]);
   const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
   const choices = groups.map(group => ({ ...group, items: [...group.items].filter(item =>
     terms.every(term => `${group.label} ${item.label} ${item.keywords}${item.id === "appearance" ? " 回收站 自动清理 保留时间" : ""}`.toLowerCase().includes(term))) }));
   const first = choices.find(group => group.items.length)?.items[0];
 
-  const attachScrollArea = useCallback((viewport: HTMLDivElement | null) => {
-    if (!viewport) return;
-    scrollArea.current = viewport;
-    viewport.scrollTop = settingsSection(viewport, initialPage === "about" ? "appearance" : initialPage).offsetTop;
-    const observer = new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const id = deferredPages.find(id => entry.target.id === `settings-section-${id}`)!;
-        observer.unobserve(entry.target);
-        setLoaded(current => current.includes(id) ? current : [...current, id]);
-      }
-    }, { root: viewport });
-    for (const id of deferredPages) {
-      if (id !== initialPage) observer.observe(settingsSection(viewport, id));
-    }
-    return () => { observer.disconnect(); scrollArea.current = null; };
-  }, [initialPage]);
-
   function select(next: SettingsPage) {
     if (locked) return;
-    if (next === "about") {
-      if (!about) previousSettings.current = { page, top: scrollArea.current!.scrollTop };
-      setAboutLoaded(true);
-      setPage(next);
-      return;
-    }
-    if (about) { restorePage.current = next; setPage(next); return; }
-    const viewport = scrollArea.current!;
-    const section = settingsSection(viewport, next);
-    viewport.scrollTop = section.offsetTop;
-    section.querySelector("h2")!.focus({ preventScroll: true });
+    scrollPositions.current[page] = scrollArea.current!.scrollTop;
+    setLoaded(current => current.includes(next) ? current : [...current, next]);
     setPage(next);
-  }
-
-  function trackScroll(viewport: HTMLDivElement) {
-    if (about) return;
-    let current: SettingsPage = allPages[0].id;
-    for (const { id } of allPages) {
-      if (settingsSection(viewport, id).offsetTop > viewport.scrollTop + 1) break;
-      current = id;
-    }
-    setPage(current);
   }
 
   return <Dialog.Root open={dialogOpen} onOpenChange={open => { if (!locked) setDialogOpen(open); }}>
@@ -145,7 +99,7 @@ export function SettingsDialog({ initialPage, renderPage, status, toast, locked 
       onOpenAutoFocus={event => {
         event.preventDefault();
         if (initialPage === "appearance") search.current?.focus();
-        else select(initialPage);
+        else settingsSection(scrollArea.current!, initialPage).querySelector<HTMLElement>("h2")!.focus({ preventScroll: true });
       }}>
       <header className="settings-window-header" data-mac-titlebar={macTitleBar || undefined}>
         <Dialog.Title className="settings-title">设置</Dialog.Title>
@@ -176,18 +130,11 @@ export function SettingsDialog({ initialPage, renderPage, status, toast, locked 
             {!first && <p className="settings-no-results" role="status">没有匹配的设置</p>}
           </nav>
         </div>
-        <div className="settings-pages" hidden={about} ref={attachScrollArea} onScroll={event => trackScroll(event.currentTarget)}>
-          {allPages.map(({ id, label }) => <section className="settings-page" inert={locked && id !== "storage"} key={id} id={`settings-section-${id}`} aria-labelledby={`settings-${id}`}>
+        <div className={`settings-pages${about ? " settings-about" : ""}`} ref={scrollArea}>
+          {allPages.map(({ id, label }) => <section className="settings-page" hidden={page !== id} inert={locked && id !== "storage"} key={id} id={`settings-section-${id}`} aria-labelledby={`settings-${id}`}>
             <h2 id={`settings-${id}`} className="settings-page-title" tabIndex={-1}>{label}</h2>
-            {!deferredPages.includes(id) || loaded.includes(id) ? renderPage(id)
-              : <div className="settings-card"><p className="settings-feedback muted-text">正在读取设置…</p></div>}
+            {loaded.includes(id) && renderPage(id)}
           </section>)}
-        </div>
-        <div className="settings-pages settings-about" hidden={!about} ref={aboutArea}>
-          {aboutLoaded && <section id="settings-section-about" aria-labelledby="settings-about">
-            <h2 id="settings-about" className="settings-page-title" tabIndex={-1}>关于</h2>
-            {renderPage("about")}
-          </section>}
         </div>
       </div>
       {toast}

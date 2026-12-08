@@ -150,11 +150,13 @@ export const CanvasWorkspace = forwardRef<WorkspaceHandle, Props>(function Canva
   } }));
 
   useLayoutEffect(() => {
+    const element = container.current!;
+    setSize({ width: element.clientWidth, height: element.clientHeight });
     const observer = new ResizeObserver(([entry]) => setSize({ width: entry.contentRect.width, height: entry.contentRect.height }));
-    observer.observe(container.current!);
+    observer.observe(element);
     return () => observer.disconnect();
   }, []);
-  useEffect(() => { if (size.width > 1 && !fitted.current) { fitted.current = true; fit(); } }, [size]);
+  useLayoutEffect(() => { if (size.width > 1 && size.height > 1 && !fitted.current) { fitted.current = true; fit(); } }, [size]);
   useEffect(() => {
     mounted.current = true;
     return () => {

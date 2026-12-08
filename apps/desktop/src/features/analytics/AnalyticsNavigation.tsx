@@ -287,7 +287,7 @@ export function AnalyticsNavigation(props: AnalyticsNavigationOptions & {
             persist("analytics-account-width", resizeAccount(current + (event.key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 40 : 16), article));
             persist("analytics-navigation-width", requestedWidth.current);
           }} />}
-        {props.articles && <div id="analytics-articles" className="analytics-articles-container" inert={!props.navigationVisible}>
+        {props.articles && <div id="analytics-articles" className="analytics-articles-container" hidden={!props.hasArticles} inert={!props.navigationVisible || !props.hasArticles}>
           {props.articles(accountShown ? null : toggle)}
         </div>}
       </div>

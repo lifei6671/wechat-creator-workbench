@@ -19,8 +19,8 @@ export function WorkspaceToast({ notice, onDismiss, onReveal }: { notice: Notice
   const canReveal = Boolean(notice.path && onReveal);
 
   useEffect(() => {
-    if (exiting || hovered || focused || revealing || revealError) return;
-    const timer = window.setTimeout(() => setLeaving(notice), notice.type === "error" ? 6500 : 4000);
+    if (notice.type === "error" || exiting || hovered || focused || revealing || revealError) return;
+    const timer = window.setTimeout(() => setLeaving(notice), 4000);
     return () => window.clearTimeout(timer);
   }, [notice, exiting, hovered, focused, revealing, revealError]);
 

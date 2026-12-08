@@ -6,6 +6,26 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { WorkspaceToast } from "./WorkspaceToast";
 
+it("retains operation errors until explicitly dismissed", () => {
+  vi.useFakeTimers();
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const notice = { type: "error" as const, text: "无法读取文件，请重试" };
+  const dismiss = vi.fn();
+  try {
+    flushSync(() => root.render(<Theme><WorkspaceToast notice={notice} onDismiss={dismiss} /></Theme>));
+    flushSync(() => vi.advanceTimersByTime(60_000));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(notice.text);
+    expect(container.querySelector('[data-leaving]')).toBeNull();
+    expect(dismiss).not.toHaveBeenCalled();
+    flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="关闭通知"]')!.click());
+    flushSync(() => vi.advanceTimersByTime(180));
+    expect(dismiss).toHaveBeenCalledExactlyOnceWith(notice);
+  } finally {
+    flushSync(() => root.unmount()); container.remove(); vi.useRealTimers();
+  }
+});
+
 it("dismisses feedback after its display time and exit transition", () => {
   vi.useFakeTimers();
   const container = document.createElement("div");

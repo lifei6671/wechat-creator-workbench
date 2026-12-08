@@ -21,6 +21,61 @@ async function withoutNativeWebp(page: Page) {
   });
 }
 
+for (const [width, height, expectedScale] of [[1360, 840, .95], [1000, 640, .59]])
+for (const reducedMotion of ["no-preference", "reduce"] as const) test(`opens directly at the fitted image position at ${width}x${height} with ${reducedMotion} motion`, async ({ page }) => {
+  await page.setViewportSize({ width, height });
+  await page.emulateMedia({ reducedMotion });
+  await page.addInitScript(() => {
+    const frames: { x: number; y: number; scale: number; transforms: string[] }[] = [];
+    Reflect.set(window, "imageOpeningFrames", frames);
+    function sample() {
+      const caption = document.querySelector<HTMLElement>(".image-canvas-board-caption");
+      const canvas = document.querySelector<HTMLCanvasElement>(".image-canvas-workspace canvas");
+      const app = document.querySelector<HTMLElement>(".image-canvas-app");
+      if (caption && canvas && canvas.getBoundingClientRect().width > 1 && app) {
+        const box = caption.getBoundingClientRect();
+        const transforms: string[] = [];
+        for (let parent = app.parentElement; parent; parent = parent.parentElement) transforms.push(getComputedStyle(parent).transform);
+        frames.push({ x: box.x, y: box.y, scale: Number(app.style.getPropertyValue("--ic-view-scale")), transforms });
+      }
+      if (frames.length < 16) requestAnimationFrame(sample);
+    }
+    requestAnimationFrame(sample);
+  });
+  await open(page);
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "imageOpeningFrames").length)).toBe(16);
+  const frames = await page.evaluate(() => Reflect.get(window, "imageOpeningFrames") as { x: number; y: number; scale: number; transforms: string[] }[]);
+  const final = frames.at(-1)!;
+  expect(final.scale).toBeCloseTo(expectedScale, 4);
+  for (const frame of frames) {
+    expect(frame.x, JSON.stringify(frames)).toBeCloseTo(final.x, 1);
+    expect(frame.y, JSON.stringify(frames)).toBeCloseTo(final.y, 1);
+    expect(frame.scale, JSON.stringify(frames)).toBeCloseTo(final.scale, 4);
+    expect(frame.transforms, JSON.stringify(frames)).toEqual(final.transforms);
+  }
+});
+
+test("keeps crop preview proportional and completion visible at 1000x640", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 640 });
+  await open(page);
+  await page.getByRole("button", { name: "裁剪", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "裁剪图片", exact: true });
+  const done = dialog.getByRole("button", { name: "完成裁剪" });
+  await expect(done).toBeEnabled();
+  const bounds = (await dialog.boundingBox())!;
+  const button = (await done.boundingBox())!;
+  expect(bounds.y).toBeGreaterThanOrEqual(0);
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual(640);
+  expect(button.y + button.height).toBeLessThanOrEqual(640);
+  const preview = await dialog.locator(".ic-crop-area canvas").evaluate(canvas => {
+    const image = canvas as HTMLCanvasElement, box = image.getBoundingClientRect();
+    return { displayed: box.width / box.height, original: image.width / image.height };
+  });
+  expect(preview.displayed).toBeCloseTo(preview.original, 2);
+  await done.click();
+  await expect(dialog).toBeHidden();
+});
+
 test("encodes actual WebP with transparency when native canvas encoding is unavailable", async ({ page }) => {
   await withoutNativeWebp(page);
   await open(page);

@@ -220,7 +220,7 @@ function ImportPreview({ record, accountId, preferredEntryId, onClose, onOpen, q
             refresh();
             return true;
           }}>重新解析原文件</MutationButton>
-          {record.publicationId && <MutationButton success="已重聚合" operation={() => analytics.reaggregate(record.id)}>重聚合</MutationButton>}
+          {record.publicationId && <MutationButton success="已重新计算" operation={() => analytics.reaggregate(record.id)}>重新计算统计</MutationButton>}
           {record.publicationId && !confirmingRevocation && <Button size="1" color="red" variant="soft"
             onClick={() => setConfirmingRevocation(true)}>撤销导入</Button>}
           {record.publicationId && confirmingRevocation && <>
@@ -271,7 +271,7 @@ function FansImportPreview({ record, accountId, data, onClose, refresh }: {
           if (!path) return false;
           await analytics.reparse(record.id, path); refresh(); return true;
         }}>重新解析原文件</MutationButton>
-        {record.status === "matched" && <MutationButton success="已重聚合" operation={() => analytics.reaggregate(record.id)}>重聚合</MutationButton>}
+        {record.status === "matched" && <MutationButton success="已重新计算" operation={() => analytics.reaggregate(record.id)}>重新计算统计</MutationButton>}
       </div>
     </details>
   </section>;
@@ -288,7 +288,10 @@ function ConflictRow({ conflict, refresh }: { conflict: AnalyticsConflict; refre
     <td>{conflict.status === "pending" ? "待确认" : conflict.status === "resolved_policy" ? "按覆盖日期选用" : "已确认"}</td>
     <td><select aria-label={`${key.end} ${label}的候选值`} value={candidate} onChange={event => select(event.target.value)}>
       {conflict.candidates.map(item => <option key={item.source.fileSha256} value={item.source.fileSha256}>
-        {binding ? item.value : `${displayMetric(item.value, conflict.metric)}　${item.source.coverageEnd ?? "手动录入或覆盖未知"}　${item.source.fileSha256.slice(0, 8)}`}
+        {binding ? item.value : [displayMetric(item.value, conflict.metric),
+          conflict.sources?.[item.source.fileSha256]?.name ?? "来源报表未在本机导入",
+          conflict.sources?.[item.source.fileSha256] && new Date(conflict.sources[item.source.fileSha256].importedAt).toLocaleString(),
+          item.source.coverageEnd ? `覆盖至 ${item.source.coverageEnd}` : "无覆盖日期"].filter(Boolean).join("　")}
       </option>)}
     </select></td>
     <td><MutationButton success="已确认" operation={async () => {
@@ -356,7 +359,7 @@ export function DataManagement({ accountId, request, preferredEntryId, onConsume
       {preview && <ImportPreview key={preview.id} record={preview} accountId={accountId} preferredEntryId={preferredEntryId}
         onClose={() => { setPreview(undefined); refresh(); }} onOpen={onOpen} onMatched={() => removeQueued(preview.id)}
         queueBinding={binding => setQueued(items => [...items.filter(item => item.report.id !== preview.id), { report: preview, binding }])} />}
-      {imports.data.length ? <table className="analytics-table"><thead><tr>
+      {imports.data.length ? <table className="analytics-table analytics-import-table"><thead><tr>
         <th>报表</th><th>日明细截止</th><th>状态</th><th>操作</th>
       </tr></thead><tbody>{imports.data.map(item => <tr key={item.id}>
         <td><span className="analytics-title-cell" title={item.title}>{item.reportType === "wechat_fans" ? "粉丝日报" : item.title}</span></td>

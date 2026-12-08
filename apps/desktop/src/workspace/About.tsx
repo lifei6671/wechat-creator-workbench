@@ -80,7 +80,8 @@ export function AboutPage({ onInstall }: { onInstall(): Promise<void> }) {
     </header>
     <section className="about-update" aria-label="应用更新">
       <div className="about-update-row">
-        <span role="status" aria-live="polite">{stateText || (info?.updatesEnabled === false ? "当前构建未配置更新签名" : "应用更新")}</span>
+        <span role="status" aria-live="polite">{stateText || (info?.updatesEnabled === false ? "当前版本不支持应用内更新" : "应用更新")}</span>
+        {info?.updatesEnabled === false ? link("下载新版本", `${repository}/releases/latest`) : <>
         {update.phase === "available" || update.phase === "downloading" ? <Button size="2" variant="soft" color="gray" loading={busy}
            onClick={() => void perform("download", async () => setUpdate(await desktop.appUpdateDownload()))} {...buttons.props("download", busy)}>
           {buttons.label("download", "下载更新", "下载完成", "下载失败")}</Button>
@@ -88,7 +89,7 @@ export function AboutPage({ onInstall }: { onInstall(): Promise<void> }) {
             onClick={() => void perform("install", onInstall)}>{buttons.label("install", info?.platform === "macos" ? "安装并重启" : "退出并安装", "安装已启动")}</Button>
             : <Button size="2" variant="soft" color="gray" loading={busy}
               onClick={() => void perform("check", async () => setUpdate(await desktop.appUpdateCheck()))} {...buttons.props("check", busy || !info?.updatesEnabled)}>
-              {buttons.label("check", "检查更新", "检查完成", "检查失败")}</Button>}
+              {buttons.label("check", "检查更新", "检查完成", "检查失败")}</Button>}</>}
       </div>
       {update.phase === "downloading" && <progress aria-label="更新下载进度" max={update.total ?? undefined}
         value={update.total ? update.downloaded : undefined} />}

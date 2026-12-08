@@ -40,7 +40,7 @@ export function getSyncStatus({ binding, activity, reconnect = false, error, wai
   } else if (activity?.incoming) {
     label = waitingReason ?? "已下载，准备应用"; Icon = Clock3;
   } else if (activity?.pending) {
-    label = "正在处理上传任务"; dot = "busy"; Icon = CloudUpload;
+    label = "等待上传"; Icon = CloudUpload;
   } else if (activity?.initialized && activity.lastExchangeAt !== null) {
     label = "已同步"; tone = "success"; dot = "success"; Icon = CloudCheck;
   } else {

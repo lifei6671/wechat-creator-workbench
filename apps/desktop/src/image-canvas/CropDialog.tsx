@@ -37,9 +37,9 @@ export function CropDialog({ layer, service, onApply, onClose }: {
   }
 
   return <Dialog.Root open onOpenChange={open => { if (!open) onClose(); }}>
-    <Dialog.Content className="image-canvas-small-dialog" aria-describedby={undefined} onEscapeKeyDown={event => { event.preventDefault(); onClose(); }}>
+    <Dialog.Content className="image-canvas-small-dialog ic-crop-dialog" aria-describedby={undefined} onEscapeKeyDown={event => { event.preventDefault(); onClose(); }}>
       <header className="ic-dialog-heading"><Dialog.Title>裁剪图片</Dialog.Title><button className="ic-icon" aria-label="关闭裁剪" onClick={onClose}><X /></button></header>
-      <div className="ic-crop-area" ref={area} style={{ width: dimensions ? Math.min(494, 330 * dimensions.width / dimensions.height) : 440,
+      <div className="ic-crop-area" ref={area} style={{ width: dimensions ? `min(494px, calc(min(330px, max(80px, 100dvh - 360px)) * ${dimensions.width / dimensions.height}))` : 440,
         aspectRatio: dimensions ? `${dimensions.width} / ${dimensions.height}` : "4 / 3" }}
         onPointerMove={event => {
           if (!drag.current || !dimensions) return;

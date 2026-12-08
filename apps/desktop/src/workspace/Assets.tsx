@@ -3,7 +3,7 @@ import { useSettingsButtonFeedback } from "./settings-button-feedback";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type RefObject } from "react";
 import { Button, Checkbox, Select, TextField } from "@radix-ui/themes";
 import { readS3Settings, S3Fields, SettingRow } from "./Settings";
-import { ChevronLeft, ChevronRight, CloudUpload, Grid2X2, Grid3X3, History, ImageOff, Plus, Settings2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, CloudUpload, Grid2X2, Grid3X3, History, ImageOff, Plus, Search, Settings2 } from "lucide-react";
 import { ImageVersions } from "./ImageVersions";
 import { desktop, errorMessage, type AssetLibrary, type AssetRow, type ImageTarget, type ImageUploadOptions } from "../desktop";
 import { persist, Tool, Tooltip, useStoredInitial } from "../ui";
@@ -75,6 +75,13 @@ export function AssetPanel({ onImport, onInsert, onCover, onConfigure, canInsert
   const [loading, setLoading] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [page, setPage] = useState(0);
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState("");
+  useEffect(() => {
+    if (query.trim() === search) return;
+    const timer = window.setTimeout(() => { setPage(0); setSearch(query.trim()); }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query, search]);
   const [paging, setPaging] = useState(false);
   const [largeTiles, setLargeTiles] = useState(() => useStoredInitial("asset-large-tiles", false));
   const [gridWidth, setGridWidth] = useState(0);
@@ -95,7 +102,7 @@ export function AssetPanel({ onImport, onInsert, onCover, onConfigure, canInsert
     let request = 0;
     function load() {
       const started = ++request;
-      void desktop.assetLibrary(page).then(value => {
+      void desktop.assetLibrary(page, search).then(value => {
         if (live && request === started) {
           setLibrary(value);
           setError("");
@@ -108,7 +115,7 @@ export function AssetPanel({ onImport, onInsert, onCover, onConfigure, canInsert
     const unlisten = desktop.onAssetsChanged(load);
     void unlisten.then(load, error => { if (live) setError(errorMessage(error)); });
     return () => { live = false; void unlisten.then(remove => remove(), () => {}); };
-  }, [page, refresh]);
+  }, [page, search, refresh]);
   useEffect(() => {
     setSelectedError("");
     if (!selectedId) return;
@@ -174,6 +181,10 @@ export function AssetPanel({ onImport, onInsert, onCover, onConfigure, canInsert
         event.currentTarget.value = "";
       }} />
     </div>
+    <TextField.Root className="asset-search" value={query} aria-label="搜索图片或关联文章" placeholder="搜索图片或关联文章"
+      onChange={event => setQuery(event.target.value)}>
+      <TextField.Slot><Search size={15} /></TextField.Slot>
+    </TextField.Root>
     <div ref={scroll} className="explorer-scroll explorer-list-scroll asset-scroll">
       <div className="asset-list" onDragOver={event => {
         if (event.dataTransfer.types.includes("Files")) event.preventDefault();
@@ -183,12 +194,13 @@ export function AssetPanel({ onImport, onInsert, onCover, onConfigure, canInsert
       }}>
         <div className="action-error-slot">
           {loading && <p className="muted-text" role="status">正在导入图片…</p>}
+          {!loading && (error || assetButtons.error("import")) && <p className="inline-error" role="alert">{error || assetButtons.error("import")}</p>}
         </div>
-        <ActionError error={error || assetButtons.error("import")} />
 
         {library?.items.length === 0 && !loading && <div className="explorer-empty">
-          <Button size="1" variant="soft" {...assetButtons.props("import", loading)} onClick={() => input.current?.click()}>
+          {search ? <p className="muted-text">没有匹配的图片</p> : <Button size="1" variant="soft" {...assetButtons.props("import", loading)} onClick={() => input.current?.click()}>
             {assetButtons.label("import", "导入图片", "已导入", "导入失败")}</Button>
+          }
         </div>}
         <div ref={grid} className="asset-masonry" data-large={largeTiles || undefined} role="group" aria-label="图片"
           aria-hidden={!layout.tiles.length} style={{
@@ -219,6 +231,11 @@ export function AssetPanel({ onImport, onInsert, onCover, onConfigure, canInsert
         {current.width && current.height ? `${current.width} × ${current.height}` : "图片详情"}
         {current.bytes != null && <span>{new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(current.bytes / 1024)} KB</span>}
         <span>{current.publicUrl ? "图床" : current.uploadStatus ? states[current.uploadStatus] : "本地"}</span>
+      </div>
+      <div className="asset-source-details">
+        <strong>{current.name}</strong>
+        {current.createdAt !== undefined && <span>{new Date(current.createdAt).toLocaleString()}导入</span>}
+        {!!current.references?.length && <><span>关联文章</span>{current.references.map((title, index) => <span key={index}>{title || "未命名文章"}</span>)}</>}
       </div>
 
       <ActionError error={selectedError || current.uploadError || current.cleanupError || ["copy:", "upload:", "cover:", "insert:"].map(action => assetButtons.error(action + current.id)).find(Boolean)} />

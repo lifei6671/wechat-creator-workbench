@@ -1923,6 +1923,7 @@ pub struct Conflict {
     local_generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     directory_difference: Option<DirectoryDifference>,
+    content_names: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -2002,6 +2003,7 @@ pub fn sync_conflicts(db: State<'_, Workspace>) -> Result<Vec<Conflict>> {
 }
 
 fn conflicts(conn: &Connection) -> Result<Vec<Conflict>> {
+    let mut known_names = std::collections::BTreeMap::new();
     let mut query = conn.prepare("SELECT entity_type,entity_id,reason,remote_json FROM sync_issues ORDER BY entity_type,entity_id")?;
     query
         .query_map([], |row| {
@@ -2068,6 +2070,25 @@ fn conflicts(conn: &Connection) -> Result<Vec<Conflict>> {
             let reason = if remote.is_none() {
                 format!("{reason}（{} {}）", key.entity_type.key(), key.entity_id)
             } else { reason };
+            let mut content_names = std::collections::BTreeMap::new();
+            for version in local.iter().chain(remote.iter().map(|entity| &entity.payload)) {
+                for (field, sql) in [
+                    ("entryId", "SELECT title FROM entries WHERE id=?1"),
+                    ("assetId", "SELECT name FROM assets WHERE id=?1"),
+                    ("sourceNodeId", "SELECT COALESCE(NULLIF(e.title,''),NULLIF(a.name,''),NULLIF(n.content_md,''),NULLIF(n.external_url,''),'未命名卡片') FROM collection_nodes n LEFT JOIN entries e ON e.id=n.entry_id LEFT JOIN assets a ON a.id=n.asset_id WHERE n.id=?1"),
+                    ("targetNodeId", "SELECT COALESCE(NULLIF(e.title,''),NULLIF(a.name,''),NULLIF(n.content_md,''),NULLIF(n.external_url,''),'未命名卡片') FROM collection_nodes n LEFT JOIN entries e ON e.id=n.entry_id LEFT JOIN assets a ON a.id=n.asset_id WHERE n.id=?1"),
+                ] {
+                    let Some(id) = version[field].as_str() else { continue };
+                    let cache_key = (field, id.to_owned());
+                    if !known_names.contains_key(&cache_key) {
+                        let name = conn.query_row(sql, [id], |row| row.get::<_, String>(0)).optional()?;
+                        known_names.insert(cache_key.clone(), name);
+                    }
+                    if let Some(name) = &known_names[&cache_key] {
+                        content_names.insert(id.to_owned(), name.chars().take(100).collect());
+                    }
+                }
+            }
             Ok(Conflict {
                 key,
                 reason,
@@ -2079,6 +2100,7 @@ fn conflicts(conn: &Connection) -> Result<Vec<Conflict>> {
                 remote_revision,
                 local_generation,
                 directory_difference,
+                content_names,
             })
         })
         .collect()
@@ -2260,6 +2282,29 @@ mod tests {
     };
     use super::*;
     use crate::backup::Backups;
+
+    #[test]
+    fn conflict_reference_names_are_resolved_locally_without_changing_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Workspace::open(&root.path().join("workspace.sqlite")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch("INSERT INTO entries(id,kind,title,content_md,status,created_at,updated_at)
+                VALUES('article','article','选题参考','正文','draft',1,1);
+                INSERT INTO collections(id,title,created_at,updated_at) VALUES('topic','专题',1,1);
+                INSERT INTO collection_nodes(id,collection_id,kind,entry_id,created_at,updated_at)
+                VALUES('card','topic','entry','article',1,1);
+                INSERT INTO sync_issues(entity_type,entity_id,generation,reason)
+                VALUES('collection_node','card',1,'待处理');")?;
+            Ok(())
+        }).unwrap();
+        db.read(|conn| {
+            let before = local_snapshot(conn, &Key { entity_type: Kind::CollectionNode, entity_id: "card".into() })?;
+            let issues = conflicts(conn)?;
+            assert_eq!(issues[0].content_names.get("article").map(String::as_str), Some("选题参考"));
+            assert_eq!(issues[0].local, before);
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn publication_defaults_bootstrap_replay_and_conflict_resolution_preserve_versions() {

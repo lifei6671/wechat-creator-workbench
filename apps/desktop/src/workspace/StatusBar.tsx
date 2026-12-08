@@ -9,7 +9,7 @@ import type { DocumentActions } from "./Document";
 import { getSyncStatus, SyncStatus } from "./SyncStatus";
 import { ActionError } from "../button-feedback";
 
-export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunning, mcpError, backupProgress, migrationProgress,
+export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunning, mcpEnabled, mcpError, backupProgress, migrationProgress,
   imageStorageEnabled, assetRevision, imageUpload, fileImportProgress, syncBinding, syncActivity, syncError, syncWaitingReason, syncSuspended, onSync, onError, onMcp, onPalette, onTrash, onSettings }: {
   fileImportProgress?: UploadProgress | null;
   queue?: SaveQueue;
@@ -17,6 +17,7 @@ export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunnin
   trashActive: boolean;
   settingsOpen: boolean;
   mcpRunning?: boolean;
+  mcpEnabled?: boolean;
   mcpError?: string;
   backupProgress: string | null;
   migrationProgress: "export" | "import" | null;
@@ -42,7 +43,7 @@ export function StatusBar({ queue, actions, trashActive, settingsOpen, mcpRunnin
   const backup = backupProgress ?? (migrationProgress === "export" ? "正在导出工作区…" : migrationProgress === "import" ? "正在导入工作区…" : null);
   const mcpLabel = mcpError ? "MCP 状态异常" : mcpRunning === undefined ? "正在读取 MCP 状态" : mcpRunning ? "MCP（运行中）" : "MCP（未运行）";
   const mcpDetail = mcpError ? `${mcpLabel}：${mcpError}` : mcpLabel;
-  const mcpState = mcpError ? "error" : mcpRunning === undefined ? "unknown" : mcpRunning ? "success" : "error";
+  const mcpState = mcpError || mcpEnabled && mcpRunning === false ? "error" : mcpRunning === undefined ? "unknown" : mcpRunning ? "success" : "stopped";
   const syncProps = { binding: syncBinding, activity: syncActivity, error: syncError, waitingReason: syncWaitingReason, suspended: syncSuspended };
   const sync = getSyncStatus(syncProps);
 

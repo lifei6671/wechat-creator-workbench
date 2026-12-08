@@ -44,14 +44,14 @@ it("isolates About from scrolling settings and preserves draft values and scroll
   const draft = document.querySelector<HTMLInputElement>('[aria-label="草稿"]')!;
   change(draft, "未提交的设置"); viewport.scrollTop = 755;
   await act(async () => button("关于").click());
-  expect(viewport.hidden).toBe(true);
-  expect(document.querySelector(".settings-about")?.hasAttribute("hidden")).toBe(false);
+  expect(document.getElementById("settings-section-model")!.hidden).toBe(true);
+  expect(document.getElementById("settings-section-about")!.hidden).toBe(false);
   expect(document.activeElement?.id).toBe("settings-about");
-  expect(document.querySelector(".settings-about .settings-card")).toBeNull();
+  expect(document.querySelector("#settings-section-about .settings-card")).toBeNull();
   viewport.dispatchEvent(new Event("scroll"));
   expect(button("关于").getAttribute("aria-current")).toBe("location");
   await act(async () => button("AI 代理").click());
-  expect(viewport.hidden).toBe(false); expect(viewport.scrollTop).toBe(755);
+  expect(document.getElementById("settings-section-model")!.hidden).toBe(false); expect(viewport.scrollTop).toBe(755);
   expect(draft.value).toBe("未提交的设置");
   const search = document.querySelector<HTMLInputElement>('[aria-label="搜索设置"]')!;
   change(search, "版本 更新 开源");

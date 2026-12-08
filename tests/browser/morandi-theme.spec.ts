@@ -8,6 +8,8 @@ for (const appearance of ["light", "dark"]) for (const width of [390, 1200]) {
     await page.goto(`/tests/morandi-theme.html?appearance=${appearance}`);
     const preview = page.getByRole("region", { name: "公众号排版预览" });
     await expect(preview).toHaveAttribute("aria-busy", "false", { timeout: 60_000 });
+    await expect(page.locator(".preview-phone-screen")).toHaveClass(/light/);
+    await page.getByRole("button", { name: appearance === "dark" ? "暗色" : "亮色", exact: true }).click();
     await expect(page.locator(".preview-phone-screen")).toHaveClass(new RegExp(appearance));
     await expect(preview.locator('img[alt="Mermaid 图表"]')).toHaveCount(1);
     const screenshot = preview.locator('img[alt="软件截图"]');
@@ -51,7 +53,7 @@ for (const appearance of ["light", "dark"]) for (const width of [390, 1200]) {
     const source = await page.evaluate(() => window.morandiTest.source);
     await preview.evaluate(host => { host.scrollTop = 120; Object.assign(window, { morandiSection: host.shadowRoot!.querySelector("article > div > section") }); });
     await page.evaluate(dark => window.morandiTest.setAppearance(dark ? "dark" : "light"), appearance === "light");
-    await expect(page.locator(".preview-phone-screen")).toHaveClass(new RegExp(appearance === "dark" ? "light" : "dark"));
+    await expect(page.locator(".preview-phone-screen")).toHaveClass(new RegExp(appearance));
     expect(await page.evaluate(() => window.morandiTest.graphicRequests())).toBe(requests);
     expect(await preview.evaluate(host => host.shadowRoot!.querySelector("article > div > section") === Reflect.get(window, "morandiSection"))).toBe(true);
     expect(await preview.evaluate(host => host.scrollTop)).toBe(120);
@@ -109,7 +111,7 @@ test("Morandi reuses theme selection and manual preview appearance controls", as
   await expect(page.locator(".preview-theme-label")).toHaveText("默认公众号风格");
   await page.getByLabel("选择测试主题").selectOption("morandi");
   await expect(page.locator(".preview-theme-label")).toHaveText("莫兰迪");
-  await expect(page.locator(".preview-phone-screen")).toHaveClass(/light/);
+  await expect(page.locator(".preview-phone-screen")).toHaveClass(/dark/);
 });
 
 test("registers Morandi in the existing publication panel and preserves the saved Markdown", async ({ page }) => {

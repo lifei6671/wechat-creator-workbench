@@ -1,4 +1,3 @@
-import { ActionError } from "../button-feedback";
 import { AssetIntegrity } from "./AssetIntegrity";
 import { useSettingsButtonFeedback } from "./settings-button-feedback";
 import { useEffect, useState, type FormEvent } from "react";
@@ -91,8 +90,6 @@ export function BackupPanel({ busy, progress, feedback, listRevision, prepared, 
     {integrity&&<AssetIntegrity items={integrity} onClose={()=>setIntegrity(null)}/>}
     <div className="settings-card">
       <SettingRow label="素材完整性">{()=><Button size="2" variant="soft" loading={buttons.status("integrity")==="pending"} {...buttons.props("integrity",busy)} onClick={()=>void buttons.run("integrity",async()=>setIntegrity(await desktop.assetIntegrity()))}>{buttons.label("integrity","检查素材","检查完成")}</Button>}</SettingRow>
-      <ActionError error={buttons.error("integrity")}/>
-      {<div className="action-error-slot">{!settings && !error ? <p className="settings-feedback muted-text" role="status">正在读取设置…</p> : null}</div>}
       {settings && <SettingRow label="备份桶" hint={configured ? `数据库快照存放在 ${settings.target?.bucket}。`
         : settings.target ? "重新填写访问密钥后即可读写数据库快照。" : "配置用于保存和读取数据库快照的存储桶。"}>
         {hintId => <Button id="configure-backup" aria-describedby={hintId} size="2" color="gray" variant="soft"  onClick={() => {
@@ -103,10 +100,11 @@ export function BackupPanel({ busy, progress, feedback, listRevision, prepared, 
       {configured && <SettingRow label="备份当前工作区" hint="上传当前数据库快照，每个工作区保留最近 5 份。">
         {hintId => <Button size="2" aria-describedby={hintId}  loading={working === "create"} onClick={() => { void perform("create", onCreate); }} {...buttons.props("create", busy)}>{buttons.label("create", "立即备份", "备份完成", "备份失败")}</Button>}
       </SettingRow>}
-      <div className="action-error-slot backup-feedback" tabIndex={feedback?.error || error ? 0 : -1}>
+      <div className="action-error-slot backup-feedback" tabIndex={feedback?.error || error || buttons.error("integrity") ? 0 : -1}>
         {progress ? <p className="muted-text" role="status">{progress}</p>
-          : (feedback?.error || error) && <p className="inline-error" role="alert">
-            {[feedback?.error ? feedback.text : "", error].filter(Boolean).join("；")}</p>}
+          : (feedback?.error || error || buttons.error("integrity")) ? <p className="inline-error" role="alert">
+            {[feedback?.error ? feedback.text : "", error, buttons.error("integrity")].filter(Boolean).join("；")}</p>
+          : !settings && <p className="settings-feedback muted-text" role="status">正在读取设置…</p>}
         {error && <Button size="1" variant="ghost" onClick={() => setRefresh(value => value + 1)}>重试读取</Button>}
       </div>
       {prepared && <SettingRow label="已校验的备份"

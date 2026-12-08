@@ -1,5 +1,21 @@
 import { expect, test } from "@playwright/test";
 
+test("keeps model selection errors beside the composer while reading history", async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 500 });
+  await page.goto("/tests/ai-citations.html?targetError");
+  await page.getByRole("button", { name: "对话记录", exact: true }).click();
+  await page.getByRole("button", { name: /^标签布局测试/ }).click();
+  await expect(page.locator(".ai-user-message")).toHaveCount(5);
+  await page.locator(".ai-transcript").evaluate(element => { element.scrollTop = 0; });
+  const error = page.locator(".ai-operation-feedback");
+  await expect(error).toContainText("保存模型选择失败");
+  await expect(error).toBeInViewport();
+  expect(await error.evaluate(element => Boolean(element.closest(".ai-transcript")))).toBe(false);
+  const area = (await error.boundingBox())!;
+  const composer = (await page.locator(".ai-composer").boundingBox())!;
+  expect(area.y + area.height).toBeLessThanOrEqual(composer.y);
+});
+
 for (const appearance of ["light", "dark"]) {
   test(`keeps context badges above user messages in ${appearance}`, async ({ page }) => {
     await page.goto(`/tests/ai-citations.html?appearance=${appearance}`);

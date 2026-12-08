@@ -12,7 +12,7 @@ const conflictLabels: Record<SyncConflict["entityType"], string> = {
   image_project: "图片工程冲突", image_render: "图片成品冲突",
 };
 
-function canvasVersion(type: SyncConflict["entityType"], version: SyncConflict["local"], deleted: boolean) {
+function canvasVersion(type: SyncConflict["entityType"], version: SyncConflict["local"], deleted: boolean, names: Record<string, string> = {}) {
   if (deleted || !version) return "此项已删除";
   if (type === "wechat_publication_defaults") return `默认生成数量：${version.recommendationCount} 篇`;
   if (type === "image_project" || type === "image_render") {
@@ -20,19 +20,24 @@ function canvasVersion(type: SyncConflict["entityType"], version: SyncConflict["
     return scene ? `画板：${scene.artboard.width} × ${scene.artboard.height}\n图片：${scene.layers.length} 张` : "工程内容不可用";
   }
   if (type === "collection") return `标题：${version.title}\n说明：${version.description}`;
-  if (type === "collection_edge") return `连线文字：${version.label}\n起点：${version.sourceNodeId}\n终点：${version.targetNodeId}`;
+  if (type === "collection_edge") return `连线文字：${version.label}\n起点：${names[version.sourceNodeId!] ?? "未找到对应卡片"}\n终点：${names[version.targetNodeId!] ?? "未找到对应卡片"}`;
   const kinds: Record<string, string> = { text: "文字", entry: "文章引用", image: "图片", web: "网页" };
   const colors: Record<string, string> = { red: "红色", orange: "橙色", amber: "琥珀色", green: "绿色", blue: "蓝色", violet: "紫色" };
   return [
     `卡片类型：${kinds[version.kind!]}`,
     version.kind === "text" ? `正文：\n${version.contentMd}` : undefined,
-    version.kind === "entry" ? `文章：${version.entryId}` : undefined,
-    version.kind === "image" ? `图片：${version.assetId}` : undefined,
+    version.kind === "entry" ? `文章：${names[version.entryId!] ?? "未找到对应文章"}` : undefined,
+    version.kind === "image" ? `图片：${names[version.assetId!] ?? "未找到对应图片"}` : undefined,
     version.kind === "web" ? `网址：${version.externalUrl}` : undefined,
     `位置：${version.x}, ${version.y}`,
     `尺寸：${version.width} × ${version.height}`,
     `颜色：${version.customColor ?? (version.color ? colors[version.color] : "默认")}`,
   ].filter(line => line !== undefined).join("\n");
+}
+
+function canvasReferenceDetails(version: SyncConflict["local"]) {
+  const fields = ["entryId", "assetId", "sourceNodeId", "targetNodeId"] as const;
+  return Object.fromEntries(fields.flatMap(key => version?.[key] ? [[key, version[key]]] : []));
 }
 
 function credentialRejected(error: unknown) {
@@ -265,11 +270,11 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
         {!issue.directoryDifference?.onlyDifference && <div className="sync-conflict-versions">
           <label><span>{issue.entityType === "entry" ? "本地稿" : "本地版本"}</span>
             <TextArea aria-label={issue.entityType === "entry" ? "本地稿" : "本地版本"} readOnly rows={7}
-              value={issue.entityType === "entry" ? issue.local?.contentMd ?? "" : canvasVersion(issue.entityType, issue.local, !issue.local)} />
+              value={issue.entityType === "entry" ? issue.local?.contentMd ?? "" : canvasVersion(issue.entityType, issue.local, !issue.local, issue.contentNames)} />
           </label>
           <label><span>{issue.entityType === "entry" ? "云端稿" : "云端版本"}</span>
             <TextArea aria-label={issue.entityType === "entry" ? "云端稿" : "云端版本"} readOnly rows={7}
-              value={issue.entityType === "entry" ? issue.remote?.contentMd ?? "" : canvasVersion(issue.entityType, issue.remote, issue.remoteDeleted)} />
+              value={issue.entityType === "entry" ? issue.remote?.contentMd ?? "" : canvasVersion(issue.entityType, issue.remote, issue.remoteDeleted, issue.contentNames)} />
           </label>
         </div>}
         {issue.entityType !== "entry" && issue.entityType !== "wechat_publication_defaults" && <p className="setting-hint">
@@ -277,6 +282,9 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
           {issue.remoteDeleted && "云端已删除此项，需另存副本以保留本地内容。"}
           {!issue.local && "本地已删除此项，无法另存副本。"}
         </p>}
+        {(issue.entityType === "collection_node" || issue.entityType === "collection_edge") && <details className="sync-conflict-technical">
+          <summary>技术详情</summary><pre>{JSON.stringify({ 本地: canvasReferenceDetails(issue.local), 云端: canvasReferenceDetails(issue.remote) }, null, 2)}</pre>
+        </details>}
         <Flex wrap="wrap" gap="2" mt="2">
           {([["copy", issue.entityType === "entry" ? "另存本地稿" : "另存副本"],
             ["local", issue.directoryDifference?.onlyDifference ? "保留本地目录" : issue.entityType === "entry" ? "保留本地稿" : "保留本地版本"],

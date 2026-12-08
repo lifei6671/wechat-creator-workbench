@@ -375,7 +375,7 @@ function AccountArticles({ account, route, onRoute, contentRevision, categories,
   function open(article: AnalyticsPublishedArticle) {
     onRoute({ tab: "articles", accountId: account.id, entryId: article.entryId });
   }
-  const renderMode = route.detailId ? "report" : route.advanced ? "advanced" : route.tab;
+  const renderMode = route.advanced ? "advanced" : route.tab === "articles" && route.detailId ? "report" : route.tab;
   const groups = groupTimelineItems(articles, article => article.publishedOn ? dateForTimeline(article.publishedOn) : null,
     dateForTimeline(today));
   return children(accountToggle =>
@@ -428,6 +428,12 @@ function AccountArticles({ account, route, onRoute, contentRevision, categories,
       </div>
     </section>,
     <section key={account.id} className="analytics-report-column" aria-label="运营报表">
+      <nav className="analytics-row analytics-task-tabs" aria-label="公众号视图">
+        {(["articles", "overview", "management"] as const).map(tab => <Button key={tab} size="1"
+          variant={route.tab === tab && !route.advanced ? "soft" : "ghost"} aria-pressed={route.tab === tab && !route.advanced}
+          onClick={() => onRoute({ ...route, tab, advanced: false, importRequest: undefined, preferredEntryId: undefined })}>
+          {{ articles: "文章", overview: "总览", management: "数据管理" }[tab]}</Button>)}
+      </nav>
       {renderMode === "overview" ? <AccountReport account={account} revision={revision} browse={tab => {
         onRoute({ tab, accountId: account.id, advanced: tab !== "management" });
       }} /> : renderMode === "management" || renderMode === "advanced" || renderMode === "topics" || renderMode === "fans" ? <>
@@ -526,7 +532,8 @@ export function AnalyticsWorkspace(props: WorkspaceProps) {
       </div>
     </aside>;
   const layout = (articles?: (toggle: ReactNode) => ReactNode, report?: ReactNode) =>
-    <AnalyticsNavigation {...props} hasArticles={Boolean(selected)} account={accountColumn} articles={articles} report={report} />;
+    <AnalyticsNavigation {...props} hasArticles={Boolean(selected) && activeRoute.tab === "articles" && !activeRoute.advanced}
+      account={accountColumn} articles={articles} report={report} />;
   return <section className="analytics-workspace" aria-label="运营分析">
     {!accounts.data && !accounts.error ? <div className="analytics-report-content"><QueryStatus {...accounts} /></div>
       : selected ? <AccountArticles {...props} route={activeRoute} account={selected}>{layout}</AccountArticles> : layout()}

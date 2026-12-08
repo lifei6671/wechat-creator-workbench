@@ -35,6 +35,8 @@ export interface AssetRow {
   uploadStatus: "queued" | "running" | "retrying" | "completed" | "failed" | null;
   uploadError: string | null; cleanupError: string | null; publicUrl: string | null;
   preserveSource?: boolean;
+  createdAt?: number;
+  references?: string[];
 }
 export interface AssetIntegrityItem {
   id: string; name: string; state: "local" | "sync" | "hosted" | "missing" | "corrupt"; canRestore: boolean;
@@ -91,6 +93,7 @@ export interface SyncConflict {
   remoteRevision: number | null;
   localGeneration: number | null;
   directoryDifference?: { localPath: string; remotePath: string; onlyDifference: boolean };
+  contentNames?: Record<string, string>;
 }
 export type AiAgent = "codex" | "claude_code";
 export type AiModelKind = "local" | "custom";
@@ -339,7 +342,7 @@ export const desktop = {
   cancelExit: () => invoke<void>("cancel_exit"),
   finishExit: () => invoke<void>("finish_exit"),
   cancelCleanup: () => invoke<void>("cancel_asset_cleanup"),
-  assetLibrary: (page = 0) => invoke<AssetLibrary>("asset_library", { page }),
+  assetLibrary: (page = 0, query = "") => invoke<AssetLibrary>("asset_library", { page, query }),
   assetDetail: (id: string) => invoke<AssetRow | null>("asset_detail", { id }),
   onAssetsChanged: (callback: () => void) => listen("assets-changed", callback),
   assetImport: async (file: File, origin: "attachment" | "library" = "attachment") => {

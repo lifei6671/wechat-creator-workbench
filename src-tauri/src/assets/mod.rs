@@ -173,19 +173,34 @@ pub struct AssetRow {
     cleanup_error: Option<String>,
     public_url: Option<String>,
     preserve_source: bool,
+    created_at: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    references: Vec<String>,
 }
 
 const ASSET_ROW_QUERY: &str =
     "SELECT a.id,a.name,a.width,a.height,a.bytes,
             CASE WHEN j.status<>'completed' THEN j.status END,j.error,c.error,
             CASE WHEN l.uploaded_at IS NOT NULL AND l.deleted_at IS NULL THEN l.public_url END,
-            COALESCE(a.source_key LIKE 'image-render:%',0)
+            COALESCE(a.source_key LIKE 'image-render:%',0),a.created_at
      FROM assets a
      LEFT JOIN asset_locations l ON l.sha256=a.sha256 AND l.storage_profile_id=:profile
      LEFT JOIN jobs j ON j.id=(SELECT id FROM jobs WHERE kind='upload' AND sha256=a.sha256
         AND storage_profile_id=:profile ORDER BY created_at DESC, id DESC LIMIT 1)
      LEFT JOIN jobs c ON c.id=(SELECT id FROM jobs WHERE kind='cleanup' AND sha256=a.sha256
         AND status='failed' ORDER BY updated_at DESC, id DESC LIMIT 1)";
+
+const ASSET_LIBRARY_FILTER: &str = "WHERE (NOT EXISTS (SELECT 1 FROM collection_nodes WHERE asset_id=a.id)
+                 OR a.retain_on_exit=1
+                 OR a.id IN (SELECT value FROM json_each(:ids))
+                 OR a.sha256 IN (SELECT value FROM json_each(:hashes))
+                 OR a.sha256 IN (SELECT sha256 FROM assets WHERE retain_on_exit=1))";
+
+const ASSET_LIBRARY_SEARCH: &str = "(:search='' OR instr(lower(a.name),:search)>0
+                    OR a.id IN (SELECT ea.asset_id FROM entry_assets ea JOIN entries e ON e.id=ea.entry_id
+                        WHERE e.deleted_at IS NULL AND instr(lower(e.title),:search)>0)
+                    OR a.id IN (SELECT cover_asset_id FROM entries WHERE deleted_at IS NULL
+                        AND cover_asset_id IS NOT NULL AND instr(lower(title),:search)>0))";
 
 impl AssetRow {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -200,6 +215,8 @@ impl AssetRow {
             cleanup_error: row.get(7)?,
             public_url: row.get(8)?,
             preserve_source: row.get(9)?,
+            created_at: row.get(10)?,
+            references: Vec::new(),
         })
     }
 }
@@ -518,14 +535,20 @@ impl Assets {
         db.read(|conn| Ok(cleanup::referenced(conn)?.0.contains(asset_id)))
     }
 
+    #[cfg(test)]
     pub fn library(&self, db: &Workspace, page: u32) -> Result<AssetLibrary> {
+        self.library_search(db, page, "")
+    }
+
+    pub fn library_search(&self, db: &Workspace, page: u32, query: &str) -> Result<AssetLibrary> {
         const PAGE_SIZE: u32 = 48;
+        let search = query.trim().to_lowercase();
         db.read(|conn| {
             let active = Profile::active(conn)?;
             let active_id = active.as_ref().map(|p| p.id.as_str());
             let has_screenshots: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM collection_nodes WHERE asset_id IS NOT NULL)",
-                [], |row| row.get(0),
+                &format!("SELECT EXISTS(SELECT 1 FROM assets a WHERE {ASSET_LIBRARY_SEARCH} AND EXISTS(SELECT 1 FROM collection_nodes WHERE asset_id=a.id))"),
+                rusqlite::named_params! {":search": search}, |row| row.get(0),
             )?;
             let (ids, hashes) = if has_screenshots {
                 let (ids, hashes) = cleanup::entry_references(conn)?;
@@ -533,13 +556,9 @@ impl Assets {
             } else {
                 ("[]".into(), "[]".into())
             };
-            let visible = "WHERE NOT EXISTS (SELECT 1 FROM collection_nodes WHERE asset_id=a.id)
-                 OR a.retain_on_exit=1
-                 OR a.id IN (SELECT value FROM json_each(:ids))
-                 OR a.sha256 IN (SELECT value FROM json_each(:hashes))
-                 OR a.sha256 IN (SELECT sha256 FROM assets WHERE retain_on_exit=1)";
+            let visible = format!("{ASSET_LIBRARY_FILTER} AND {ASSET_LIBRARY_SEARCH}");
             let count: u32 = conn.query_row(&format!("SELECT COUNT(*) FROM assets a {visible}"),
-                rusqlite::named_params! {":ids": ids, ":hashes": hashes}, |row| row.get(0))?;
+                rusqlite::named_params! {":ids": ids, ":hashes": hashes, ":search": search}, |row| row.get(0))?;
             let last_page = count.saturating_sub(1) / PAGE_SIZE;
             let page = page.min(last_page);
             let mut query = conn.prepare(&format!(
@@ -547,7 +566,7 @@ impl Assets {
             ))?;
             let items = query.query_map(rusqlite::named_params! {
                 ":profile": active_id, ":limit": PAGE_SIZE, ":offset": page * PAGE_SIZE,
-                ":ids": ids, ":hashes": hashes,
+                ":ids": ids, ":hashes": hashes, ":search": search,
             }, AssetRow::from_row)?.collect::<rusqlite::Result<_>>()?;
             Ok(AssetLibrary { items, target: active.map(|p| p.target), page, has_next: page < last_page })
         })
@@ -556,7 +575,7 @@ impl Assets {
     pub fn detail(&self, db: &Workspace, asset_id: &str) -> Result<Option<AssetRow>> {
         db.read(|conn| {
             let active = Profile::active(conn)?;
-            Ok(conn
+            let mut item = conn
                 .query_row(
                     &format!("{ASSET_ROW_QUERY} WHERE a.id=:id"),
                     rusqlite::named_params! {
@@ -565,7 +584,14 @@ impl Assets {
                     },
                     AssetRow::from_row,
                 )
-                .optional()?)
+                .optional()?;
+            if let Some(item) = &mut item {
+                item.references = conn.prepare("SELECT title FROM entries WHERE deleted_at IS NULL
+                    AND (cover_asset_id=?1 OR id IN (SELECT entry_id FROM entry_assets WHERE asset_id=?1))
+                    ORDER BY updated_at DESC,id LIMIT 5")?
+                    .query_map([asset_id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            }
+            Ok(item)
         })
     }
 

@@ -1310,6 +1310,71 @@ fn asset_library_pages_are_disjoint_and_out_of_range_clamps_to_last_page() {
 }
 
 #[test]
+fn asset_library_search_finds_related_articles_and_keeps_queries_read_only_and_bounded() {
+    use rusqlite::{StatementStatus, named_params};
+    let (_folder, db, assets) = setup();
+    db.write(|tx| {
+        let mut insert = tx.prepare("INSERT INTO assets(id,kind,created_at,name) VALUES(?1,'original',?2,?3)")?;
+        for index in 0..3_000 {
+            insert.execute(params![format!("asset-{index}"), index, if index == 2_999 { "Cover.PNG" } else { "公众号图片" }])?;
+        }
+        for index in 0..300 {
+            tx.execute("INSERT INTO entries(id,kind,title,content_md,status,created_at,updated_at)
+                VALUES(?1,'article',?2,?3,'draft',0,0)", params![format!("article-{index}"),
+                if index == 0 { "拍摄计划".to_owned() } else { format!("写作笔记 {index}") },
+                format!("{}\n![素材](asset://asset-{index})", "真实正文段落。".repeat(150))])?;
+            tx.execute("INSERT INTO entry_assets VALUES(?1,?2)", params![format!("article-{index}"),format!("asset-{index}")])?;
+        }
+        for index in 1..51 {
+            tx.execute("INSERT INTO entry_assets VALUES('article-0',?1)", [format!("asset-{index}")])?;
+        }
+        tx.execute_batch("INSERT INTO collections(id,title,created_at,updated_at) VALUES('topic','图片专题',0,0);
+            INSERT INTO collection_nodes(id,collection_id,kind,asset_id,created_at,updated_at)
+            VALUES('screenshot','topic','image','asset-2998',0,0);")?;
+        Ok(())
+    }).unwrap();
+    let before = db.read(|conn| Ok(conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?)).unwrap();
+    let first = assets.library_search(&db, 0, " 拍摄计划 ").unwrap();
+    assert_eq!(first.items.len(), 48);
+    assert!(first.has_next);
+    let last = assets.library_search(&db, 99, "拍摄计划").unwrap();
+    assert_eq!(last.page, 1);
+    assert_eq!(last.items.len(), 3);
+    assert!(assets.library_search(&db, 0, "不存在的名称").unwrap().items.is_empty());
+    assert_eq!(assets.library_search(&db, 0, "cover.png").unwrap().items[0].id, "asset-2999");
+    assert_eq!(assets.library_search(&db, 0, "公众号图片").unwrap().items[0].id, "asset-2997");
+    let detail = assets.detail(&db, "asset-0").unwrap().unwrap();
+    assert_eq!(detail.references, ["拍摄计划"]);
+    let mut durations = Vec::new();
+    for _ in 0..20 {
+        let start = std::time::Instant::now();
+        assets.library_search(&db, 0, "拍摄计划").unwrap();
+        durations.push(start.elapsed().as_micros());
+    }
+    durations.sort_unstable();
+    db.read(|conn| {
+        let sql = format!("{ASSET_ROW_QUERY} {ASSET_LIBRARY_FILTER} AND {ASSET_LIBRARY_SEARCH} ORDER BY a.created_at DESC,a.id DESC LIMIT :limit OFFSET :offset");
+        let parameters = named_params! { ":profile": Option::<String>::None, ":ids": "[]", ":hashes": "[]", ":search": "拍摄计划", ":limit": 48, ":offset": 0 };
+        let plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(parameters, |row| row.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query = conn.prepare(&sql)?;
+        let rows = query.query_map(parameters, AssetRow::from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 48);
+        let scans = query.get_status(StatementStatus::FullscanStep);
+        let steps = query.get_status(StatementStatus::VmStep);
+        assert!(scans < 15_000, "query scanned {scans} rows for 3,000 assets and 300 articles");
+        assert!(steps < 200_000, "query used {steps} VM steps");
+        let (body_chars, body_bytes) = conn.query_row("SELECT SUM(length(content_md)),SUM(length(CAST(content_md AS BLOB))) FROM entries", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        assert_eq!(conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?, before);
+        eprintln!("asset search: assets=3000 articles=300 body_chars={body_chars} body_bytes={body_bytes} runs=20 p50_us={} p95_us={} select_rows={} select_runs={} fullscan_steps={} vm_steps={} stmt_bytes={} writes=0 plan={plan:?}",
+            durations[10],durations[18],rows.len(),query.get_status(StatementStatus::Run),scans,steps,query.get_status(StatementStatus::MemUsed));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn asset_detail_refreshes_off_page_uploads_for_the_active_profile() {
     let (_folder, db, assets) = setup();
     image_profile(&db);

@@ -149,6 +149,25 @@ async function selectImportFilter(page: import("@playwright/test").Page, window:
   await expect(panel).toHaveCount(0);
 }
 
+test("exposes account tasks and retains article selection while reports use the main workspace", async ({ page }) => {
+  await page.getByRole("button", { name: "运营分析", exact: true }).click();
+  const articles = page.locator("#analytics-articles");
+  await expect(articles.getByRole("button", { name: "窗口缩放中的文章", exact: true })).toHaveAttribute("aria-current", "true");
+  const navigation = page.getByRole("navigation", { name: "公众号视图" });
+  const requests = await page.evaluate(() => Reflect.get(window, "analyticsRequests").filter(([command]: [string]) => command === "analytics_published_articles").length);
+  await navigation.getByRole("button", { name: "数据管理", exact: true }).click();
+  await expect(articles).toBeHidden();
+  const report = page.getByRole("region", { name: "运营报表", exact: true });
+  await expect.poll(async () => (await report.boundingBox())?.width ?? 0).toBeGreaterThan(650);
+  await expect(report.getByRole("button", { name: "导入报表", exact: true })).toBeVisible();
+  await navigation.getByRole("button", { name: "总览", exact: true }).click();
+  await expect(articles).toBeHidden();
+  await navigation.getByRole("button", { name: "文章", exact: true }).click();
+  await expect(articles).toBeVisible();
+  await expect(articles.getByRole("button", { name: "窗口缩放中的文章", exact: true })).toHaveAttribute("aria-current", "true");
+  expect(await page.evaluate(() => Reflect.get(window, "analyticsRequests").filter(([command]: [string]) => command === "analytics_published_articles").length)).toBe(requests);
+});
+
 test("shows imported, waiting and overdue collection markers before the published date", async ({ page }, info) => {
   await page.clock.setFixedTime(new Date("2026-11-22T15:59:59Z"));
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&markerCover");
@@ -258,15 +277,20 @@ test("filters all collection windows from a compact panel and can clear the filt
   await page.getByRole("button", { name: "展开公众号栏", exact: true }).click();
   await openAccountMenu(page, "总体运营数据");
   await expect(report.getByRole("heading", { name: "测试公众号的运营数据" })).toBeVisible();
+  await expect(column).toBeHidden();
+  await page.getByRole("navigation", { name: "公众号视图" }).getByRole("button", { name: "文章", exact: true }).click();
   await trigger.click();
   await selectImportFilter(page, 1, false);
-  await expect(report.getByRole("heading", { name: "测试公众号的运营数据" })).toBeVisible();
+  await expect(column.locator(".timeline-item")).toHaveCount(1);
+  await expect(trigger).toHaveAccessibleName("导入状态：D1 未导入");
   await openAccountMenu(page, "数据管理");
   await expect(report.getByRole("heading", { name: "数据管理", exact: true })).toBeVisible();
+  await expect(column).toBeHidden();
+  await page.getByRole("navigation", { name: "公众号视图" }).getByRole("button", { name: "文章", exact: true }).click();
+  await expect(trigger).toHaveAccessibleName("导入状态：D1 未导入");
   await trigger.click();
   await selectImportFilter(page, 7, true);
   await expect(column.getByText("暂无符合条件的文章")).toBeVisible();
-  await expect(report.getByRole("heading", { name: "数据管理", exact: true })).toBeVisible();
   await trigger.click();
   await expect(panel.getByRole("radio", { checked: true })).toHaveCount(2);
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
@@ -403,7 +427,9 @@ for (const view of ["analytics", "timeline"] as const) {
   });
 
   test(`retains loaded ${view} articles after a failed automatic request and retries the same batch`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&infinite&failNextPage");
+
     if (view === "analytics") await page.getByRole("button", { name: "运营分析", exact: true }).click();
     const column = view === "analytics" ? page.getByRole("region", { name: "已发布文章" })
       : page.getByRole("complementary", { name: "文章时间流", exact: true });
@@ -413,6 +439,7 @@ for (const view of ["analytics", "timeline"] as const) {
     await expect(column.getByRole("alert")).toHaveText("读取下一批失败");
     await expect(column.locator(".timeline-item")).toHaveCount(size);
     await column.getByRole("button", { name: "重试", exact: true }).focus();
+    await expect(column.getByRole("button", { name: "重试", exact: true })).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(column.locator(".timeline-item")).toHaveCount(size * 2);
     await expect(column.getByRole("alert")).toHaveCount(0);
@@ -435,7 +462,7 @@ test("ignores an old account's automatic page after switching accounts", async (
 });
 
 test("uses the timeline's directory, inline input and article presentation", async ({ page }, info) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.setViewportSize({ width: 1920, height: 1080 });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.clock.setFixedTime(new Date("2026-11-14T16:30:00Z"));
   await page.reload();

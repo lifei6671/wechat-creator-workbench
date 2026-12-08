@@ -171,6 +171,7 @@ export interface AnalyticsConflict {
   metric: string;
   revision: string;
   candidates: { source: { fileSha256: string; parserVersion: number; coverageEnd: string | null }; value: AnalyticsMetric }[];
+  sources?: Record<string, { name: string; importedAt: number }>;
   selectedCandidate: string;
   status: "pending" | "resolved_manual" | "resolved_policy";
 }
