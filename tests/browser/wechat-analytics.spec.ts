@@ -596,6 +596,7 @@ for (const platform of ["Win32", "MacIntel"]) test(`uses a three-column account 
 });
 
 test("aligns article actions and keeps them stable when import fails", async ({ page }, info) => {
+  await page.clock.install();
   await page.goto("/tests/workspace-resize.html?edit=1&folder=1&analytics&failArticleImport");
   await openAnalytics(page);
   await page.getByRole("region", { name: "已发布文章" }).getByRole("button", { name: /还没有报表的文章/ }).click();
@@ -613,6 +614,7 @@ test("aligns article actions and keeps them stable when import fails", async ({ 
     })).toEqual({ aligned: true, equalHeight: true });
   }
   await load.click({ trial: true });
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
   const before = await load.boundingBox();
   await load.click();
   await expect(report.getByRole("alert").filter({ hasText: "报表已关联其他文章" })).toBeVisible();
@@ -620,6 +622,12 @@ test("aligns article actions and keeps them stable when import fails", async ({ 
   expect((await load.boundingBox())!.y).toBe(before!.y);
   expect((await load.boundingBox())!.x).toBe(before!.x);
   expect((await open.boundingBox())!.y).toBe(before!.y);
+  await page.clock.runFor(999);
+  await expect(load).toHaveAccessibleName("操作失败");
+  await expect(load).toBeDisabled();
+  await page.clock.runFor(1);
+  await expect(load).toHaveAccessibleName("导入报表");
+  await expect(load).toBeEnabled();
   if (info.project.name === "chromium") await report.screenshot({ path: info.outputPath("article-actions.png") });
 });
 
