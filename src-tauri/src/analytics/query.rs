@@ -57,7 +57,7 @@ pub(super) fn article_detail(
         .map(|item| repository::report(conn, &item.id))
         .transpose()?;
     if report.is_none() && import_id.is_none() {
-        report = synchronized_summary(conn, &publication)?;
+        report = synchronized_summary(conn, &publication, full)?;
     }
     let mut pending_metrics = Vec::new();
     if let Some(report) = &mut report {
@@ -168,7 +168,11 @@ fn effective_block(
         .transpose()
 }
 
-fn synchronized_summary(conn: &Connection, publication: &Publication) -> Result<Option<Report>> {
+fn synchronized_summary(
+    conn: &Connection,
+    publication: &Publication,
+    full: bool,
+) -> Result<Option<Report>> {
     let period: Option<(NaiveDate, NaiveDate)> = conn
         .query_row(
             "SELECT period_start,period_end FROM analytics_article_facts
@@ -197,6 +201,37 @@ fn synchronized_summary(conn: &Connection, publication: &Publication) -> Result<
     let bounds:(Option<NaiveDate>,Option<NaiveDate>)=conn.query_row(
         "SELECT MIN(period_end),MAX(period_end) FROM analytics_article_facts WHERE publication_id=?1 AND kind='daily' AND dimension=''",
         [&publication.id],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    let mut audiences = BTreeMap::new();
+    if full {
+        let mut stmt = conn.prepare(
+            "SELECT period_start,period_end FROM analytics_article_facts
+            WHERE publication_id=?1 AND kind='audience' AND dimension=?2
+            ORDER BY period_end DESC,period_start LIMIT 1",
+        )?;
+        for (section, dimension) in [
+            (Section::Gender, "gender"),
+            (Section::Age, "age"),
+            (Section::Region, "region"),
+        ] {
+            let period = stmt
+                .query_row(params![publication.id, dimension], |row| {
+                    Ok(super::importer::Period {
+                        start: row.get(0)?,
+                        end: row.get(1)?,
+                    })
+                })
+                .optional()?;
+            if let Some(period) = period {
+                audiences.insert(
+                    section,
+                    super::importer::Block {
+                        period: Some(period),
+                        data: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+    }
     Ok(Some(Report {
         title: publication.published_title.clone(),
         template: "synced".into(),
@@ -209,7 +244,7 @@ fn synchronized_summary(conn: &Connection, publication: &Publication) -> Result<
                 .map(|(start, end)| super::importer::Period { start, end }),
             data: Vec::new(),
         },
-        audiences: BTreeMap::new(),
+        audiences,
     }))
 }
 

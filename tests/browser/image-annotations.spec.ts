@@ -77,6 +77,37 @@ test("increments numeric and alphabetic steps and edits both marker colors", asy
   expect(pixel).toEqual([255, 230, 41, 255]);
 });
 
+test("keeps mosaic over the same content after cropping, undo, redo and export", async ({ page }) => {
+  await open(page);
+  await page.getByRole("button", { name: "马赛克笔", exact: true }).click();
+  await page.getByRole("slider", { name: "笔宽", exact: true }).fill("64");
+  await drag(page, [630, 220], [730, 220]);
+  const [mosaic] = await items(page, 1);
+  await page.getByRole("button", { name: "选择工具", exact: true }).click();
+  await stamp(page, 600, 400);
+  await page.getByRole("button", { name: "裁剪", exact: true }).click();
+  await expect(page.getByRole("button", { name: "完成裁剪", exact: true })).toBeEnabled();
+  await page.getByRole("spinbutton", { name: "裁剪X 坐标", exact: true }).fill("500");
+  await page.getByRole("spinbutton", { name: "裁剪宽度", exact: true }).fill("500");
+  await page.getByRole("button", { name: "完成裁剪", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).scene.artboard.width).toBe(500);
+  const expected = { ...mosaic, x: mosaic.x - 500 };
+  expect((await snapshot(page)).scene.annotations).toEqual([expected]);
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).scene.annotations).toEqual([mosaic]);
+  await page.getByRole("button", { name: "重做", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).scene.annotations).toEqual([expected]);
+  await page.getByRole("button", { name: "PNG", exact: true }).click();
+  await page.getByRole("button", { name: "复制成品", exact: true }).click();
+  await expect.poll(async () => (await snapshot(page)).completed).toBe(1);
+  const pixels = await page.evaluate(() => window.imageCanvasTest.pixels([[150, 221], [152, 221], [150, 261], [152, 261]]));
+  expect(pixels[0]).toEqual(pixels[1]);
+  expect(pixels[2]).not.toEqual(pixels[3]);
+  await page.getByRole("button", { name: "返回正文", exact: true }).click();
+  await page.getByRole("button", { name: "重新编辑", exact: true }).click();
+  expect((await snapshot(page)).scene.annotations).toEqual([expected]);
+});
+
 test("resizes rectangle edges and corners, adjusts both line endpoints and preserves highlight transparency", async ({ page }) => {
   await open(page);
   await draw(page, "高亮", [300, 300], [500, 360]);

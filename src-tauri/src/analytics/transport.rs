@@ -1246,7 +1246,202 @@ pub(crate) fn materialize(conn: &Connection, affected: &mut Materialize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analytics::{importer, query, repository};
     use crate::db::Workspace;
+
+    fn article_fixture(
+        db: &Workspace,
+        periods: &[(importer::Section, &str)],
+    ) -> (String, repository::PreparedImport) {
+        let mut report = decode::<importer::Report>(
+            &json!({
+                "title":"文章", "template":"fixture",
+                "summary":{"period":null,"data":{"read_users":10}},
+                "conversion":{"period":null,"data":{"delivered_users":20}},
+                "daily":{"period":{"start":"2026-10-01","end":"2026-10-02"},"data":[
+                    {"date":"2026-10-01","source":"全部","metrics":{"read_users":4}},
+                    {"date":"2026-10-02","source":"全部","metrics":{"read_users":6}}
+                ]},
+                "audiences":{
+                    "gender":{"period":null,"data":{"男":{"ratio":0.6},"女":{"ratio":0.4}}},
+                    "age":{"period":null,"data":{"26-35岁":{"ratio":0.5}}},
+                    "region":{"period":null,"data":{"广东省":{"ratio":0.3}}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for (section, end) in periods {
+            let period = Some(importer::Period {
+                start: "2026-10-01".parse().unwrap(),
+                end: end.parse().unwrap(),
+            });
+            match section {
+                importer::Section::Summary => report.summary.period = period,
+                importer::Section::Conversion => {
+                    report.conversion.as_mut().unwrap().period = period
+                }
+                _ => report.audiences.get_mut(section).unwrap().period = period,
+            }
+        }
+        let file = repository::PreparedImport::try_from(importer::ImportFile {
+            sha256: importer::digest(encode(&report).unwrap().as_bytes()),
+            report,
+        })
+        .unwrap();
+        let import = db.write_analytics(|tx| {
+            tx.execute_batch("INSERT INTO analytics_accounts(id,name,created_at) VALUES('acct','公众号',0);
+                INSERT INTO analytics_publications(id,account_id,published_title,published_url,url_key,published_on)
+                VALUES('pub','acct','文章','https://mp.weixin.qq.com/s/test','https://mp.weixin.qq.com/s/test','2026-10-01');")?;
+            let staged = repository::stage_file(tx, Some("acct"), "报表.xls", &file)?;
+            let import = repository::bind(tx, &staged.id, "acct", None, &repository::Binding::Publication {
+                id: "pub".into(), identity_revision: repository::publication(tx, "pub")?.identity_revision,
+            })?;
+            mark_account(tx, "acct")?;
+            Ok(import)
+        }).unwrap();
+        (import.id, file)
+    }
+
+    fn exchange(source: &Workspace, target: &Workspace) {
+        let packets = transfers(source);
+        target
+            .write_analytics(|tx| {
+                let mut affected = Materialize::new();
+                for ((kind, id), packet) in &packets {
+                    receive(tx, kind, id, packet, false, &mut affected)?;
+                }
+                materialize(tx, &mut affected)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn synchronized_article_reconstructs_audience_blocks_without_local_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Workspace::open(&dir.path().join("source.db")).unwrap();
+        let target = Workspace::open(&dir.path().join("target.db")).unwrap();
+        article_fixture(
+            &source,
+            &[
+                (importer::Section::Summary, "2026-10-02"),
+                (importer::Section::Gender, "2026-10-03"),
+                (importer::Section::Age, "2026-10-04"),
+                (importer::Section::Region, "2026-10-05"),
+            ],
+        );
+        exchange(&source, &target);
+        target
+            .read(|conn| {
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM analytics_imports", [], |row| row
+                        .get::<_, i64>(0))?,
+                    0
+                );
+                let compact = query::article_detail(conn, "pub", None, false)?;
+                assert!(compact.report.unwrap().audiences.is_empty());
+                let report = query::article_detail(conn, "pub", None, true)?
+                    .report
+                    .unwrap();
+                assert_eq!(report.audiences.len(), 3);
+                for (section, end, bucket, ratio) in [
+                    (importer::Section::Gender, "2026-10-03", "男", 0.6),
+                    (importer::Section::Age, "2026-10-04", "26-35岁", 0.5),
+                    (importer::Section::Region, "2026-10-05", "广东省", 0.3),
+                ] {
+                    let block = &report.audiences[&section];
+                    assert_eq!(block.period.unwrap().end.to_string(), end);
+                    assert_eq!(
+                        block.data[bucket]["ratio"],
+                        Some(MetricValue::Decimal(ratio))
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn confirming_and_reparsing_preserve_unchanged_facts_on_another_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Workspace::open(&dir.path().join("source.db")).unwrap();
+        let target = Workspace::open(&dir.path().join("target.db")).unwrap();
+        let (import, file) = article_fixture(&source, &[]);
+        let period = importer::Period {
+            start: "2026-10-01".parse().unwrap(),
+            end: "2026-10-02".parse().unwrap(),
+        };
+        exchange(&source, &target);
+        for (index, section) in [
+            importer::Section::Summary,
+            importer::Section::Conversion,
+            importer::Section::Gender,
+            importer::Section::Age,
+            importer::Section::Region,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            source
+                .write_analytics(|tx| {
+                    repository::confirm_period(tx, &import, section, Some(period), None)
+                })
+                .unwrap();
+            exchange(&source, &target);
+            let detail = target
+                .read(|conn| query::article_detail(conn, "pub", None, true))
+                .unwrap();
+            assert_eq!(
+                detail.daily.len(),
+                2,
+                "daily trends after confirming {section:?}"
+            );
+            assert_eq!(
+                detail.report.unwrap().summary.data["read_users"],
+                Some(MetricValue::Integer(10))
+            );
+            source
+                .read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT provenance FROM analytics_article_facts WHERE publication_id='pub'",
+                    )?;
+                    for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                        for provenance in decode::<BTreeMap<String, Source>>(&row?)?.values() {
+                            assert_eq!(
+                                provenance.input_revision,
+                                index as i64 + 1,
+                                "provenance after {section:?}"
+                            );
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let before = target
+            .read(|conn| query::article_detail(conn, "pub", None, true))
+            .unwrap();
+        source
+            .write_analytics(|tx| repository::reparse(tx, &import, &file))
+            .unwrap();
+        exchange(&source, &target);
+        let after = target
+            .read(|conn| query::article_detail(conn, "pub", None, true))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+        source
+            .write_analytics(|tx| {
+                let before: i64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+                facts::rebuild(tx, "pub")?;
+                let after: i64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+                assert_eq!(before, after, "unchanged rebuild must not rewrite facts");
+                Ok(())
+            })
+            .unwrap();
+    }
 
     fn transfers(db: &Workspace) -> Vec<((String, String), Value)> {
         db.write_analytics(|tx| {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ImageLayer, ImageScene } from "../../../../packages/shared-types";
+import type { ImageAnnotation, ImageLayer, ImageScene } from "../../../../packages/shared-types";
 import { appendImages, cropLayer, cropSceneImage, layerBounds, layoutScene, moveLayers, newImageLayer, reorderLayers, rotateSceneImage, sceneAssetIds, validateOutput, withPadding } from "./scene";
 
 const layer = (id: string, width: number, height: number): ImageLayer => ({ ...newImageLayer({ id, url: `asset://${id}`, width, height }), id });
@@ -59,6 +59,29 @@ describe("editable image layout", () => {
     expect(next.artboard).toEqual({ ...original.artboard, width: 400 + padding * 2, height: 300 + padding * 2 });
     expect(next.layers[0]).toMatchObject({ x: padding, y: padding, width: 400, height: 300, assetId: "a" });
     expect(original.layers[0].crop).toEqual({ x: 0, y: 0, width: 1000, height: 650 });
+  });
+  it.each([0, 24])("keeps all annotations aligned with cropped content at %s px padding", padding => {
+    const fitted = withPadding(scene([layer("a", 1000, 650)]), padding);
+    const base = { x: 650 + padding, y: 350 + padding, opacity: 1 };
+    const annotations: ImageAnnotation[] = [
+      { ...base, id: "mosaic", type: "mosaic", points: [0, 0, 20, 10], strokeWidth: 40 },
+      { ...base, id: "step", type: "step", size: 32, value: "A", mode: "letter", color: "#ffffff", background: "#000000" },
+      { ...base, id: "highlight", type: "highlight", width: 50, height: 30, color: "#ffff00" },
+      { ...base, id: "rectangle", type: "rectangle", width: 50, height: 30, color: "#000000", strokeWidth: 2 },
+      { ...base, id: "line", type: "line", toX: 50, toY: 30, color: "#000000", strokeWidth: 2 },
+      { ...base, id: "arrow", type: "arrow", toX: 50, toY: 30, color: "#000000", strokeWidth: 2 },
+    ];
+    const original: ImageScene = { ...fitted, schemaVersion: 2, annotations };
+    const next = cropSceneImage(original, "a", { x: 500, y: 200, width: 500, height: 450 });
+    expect(next.annotations).toEqual(annotations.map(a => ({ ...a, x: 150 + padding, y: 150 + padding })));
+    expect(next.artboard).toMatchObject({ width: 500 + 2 * padding, height: 450 + 2 * padding });
+    const again = cropSceneImage(next, "a", { x: 600, y: 250, width: 400, height: 400 });
+    expect(again.annotations).toEqual(annotations.map(a => ({ ...a, x: 50 + padding, y: 100 + padding })));
+    expect(original.annotations).toEqual(annotations);
+    const padded = withPadding(next, padding + 12);
+    expect(padded.annotations).toEqual(annotations.map(a => ({ ...a, x: 162 + padding, y: 162 + padding })));
+    const custom = { ...original, artboard: { ...original.artboard, width: 1500 } };
+    expect(cropSceneImage(custom, "a", { x: 500, y: 200, width: 500, height: 450 }).annotations).toBe(annotations);
   });
   it.each([1, 2, 3, 4, 5, 6, 7, 8] as const)("fits cropped EXIF orientation %s with its displayed bounds", orientation => {
     const image = newImageLayer({ id: "a", url: "asset://a", width: 1000, height: 650, orientation });

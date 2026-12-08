@@ -425,6 +425,7 @@ pub(super) fn rebuild(tx: &Connection, publication_id: &str) -> Result<()> {
                 inputs.iter().any(|input| {
                     input.source.file_sha256 == source.file_sha256
                         && input.source.parser_version == source.parser_version
+                        && input.source.input_revision == source.input_revision
                         && previous_value == Some(&input.value)
                 })
             });

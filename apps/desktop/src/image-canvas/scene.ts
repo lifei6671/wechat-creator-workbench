@@ -144,6 +144,7 @@ export function withPadding(scene: ImageScene, padding: number): ImageScene {
   const bounds = selectionBounds(scene.layers);
   const dx = padding - bounds.x, dy = padding - bounds.y;
   const next = { ...scene, layout: { ...scene.layout, padding }, layers: scene.layers.map(layer => ({ ...layer, x: layer.x + dx, y: layer.y + dy })),
+    annotations: scene.annotations?.map(annotation => ({ ...annotation, x: annotation.x + dx, y: annotation.y + dy })),
     artboard: { ...scene.artboard, width: Math.ceil(bounds.width + padding * 2 - 1e-8), height: Math.ceil(bounds.height + padding * 2 - 1e-8) } };
   validateOutput(next);
   return next;

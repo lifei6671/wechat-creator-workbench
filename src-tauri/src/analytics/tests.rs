@@ -1114,6 +1114,67 @@ fn analytics_query_budget() {
 }
 
 #[test]
+#[ignore = "representative synchronized audience query acceptance"]
+fn synchronized_audience_query_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audiences.sqlite");
+    let db = Workspace::open(&path).unwrap();
+    db.write_analytics(|tx| {
+        tx.execute_batch(r#"
+            INSERT INTO analytics_accounts(id,name,created_at) VALUES('bench','测试公众号',0);
+            WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<1000)
+            INSERT INTO analytics_publications(id,account_id,published_title,published_url,url_key,published_on)
+                SELECT 'p'||i,'bench','文章 '||i,'https://mp.weixin.qq.com/s/p'||i,'https://mp.weixin.qq.com/s/p'||i,'2026-10-01' FROM nums;
+            INSERT INTO analytics_article_facts
+                SELECT id,'summary','2026-10-02','2026-10-01','','','{"read_users":10}','{}','[]' FROM analytics_publications;
+            WITH RECURSIVE snapshots(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM snapshots WHERE n<6),
+                buckets(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM buckets WHERE n<33),
+                dimensions(name,size) AS (VALUES('gender',2),('age',9),('region',34))
+            INSERT INTO analytics_article_facts
+                SELECT p.id,'audience',date('2026-10-01',printf('+%d days',s.n)),'2026-10-01',d.name,'bucket'||b.n,
+                    '{"ratio":0.3}','{}','[]' FROM analytics_publications p CROSS JOIN snapshots s CROSS JOIN dimensions d
+                    JOIN buckets b ON b.n<d.size;
+            WITH RECURSIVE days(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM days WHERE n<29)
+            INSERT INTO analytics_article_facts
+                SELECT p.id,'daily',date('2026-10-01',printf('+%d days',n)),date('2026-10-01',printf('+%d days',n)),
+                    '','','{"read_users":2}','{}','[]' FROM analytics_publications p CROSS JOIN days;
+        "#)?;
+        Ok(())
+    }).unwrap();
+    let mut samples = Vec::new();
+    let mut response_bytes = 0;
+    db.read(|conn| {
+        let plan = conn.prepare("EXPLAIN QUERY PLAN SELECT period_start,period_end FROM analytics_article_facts
+            WHERE publication_id=?1 AND kind='audience' AND dimension=?2 ORDER BY period_end DESC,period_start LIMIT 1")?
+            .query_map(rusqlite::params!["p1","region"], |row| row.get::<_,String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|line| line.contains("SEARCH") && line.contains("publication_id=?")), "{plan:?}");
+        println!("audience period plan: {plan:?}");
+        let before: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        for run in 0..30 {
+            let started = Instant::now();
+            let detail = query::article_detail(conn, &format!("p{}", run * 33 + 1), None, true)?;
+            assert!(detail.imports.is_empty());
+            assert_eq!(detail.daily.len(), 30);
+            let report = detail.report.as_ref().unwrap();
+            assert_eq!(report.audiences.len(), 3);
+            assert_eq!(report.audiences[&Section::Region].data.len(), 34);
+            assert_eq!(report.audiences[&Section::Region].period.unwrap().end, day("2026-10-07"));
+            response_bytes = response_bytes.max(repository::encode(&detail)?.len());
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let after: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        assert_eq!(before, after, "viewing synchronized reports must not write");
+        Ok(())
+    }).unwrap();
+    let cold = samples.remove(0);
+    samples.sort_by(f64::total_cmp);
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+    println!("synced audience: publications=1000 facts=301000 history_windows=6 cold={cold:.2}ms p95={p95:.2}ms response_bytes={response_bytes} db_bytes={}", fs::metadata(&path).unwrap().len());
+    assert!(p95 <= 100.0, "synchronized audience p95 {p95:.2}ms exceeds 100ms");
+}
+
+#[test]
 #[ignore = "representative local import throughput and resource acceptance"]
 fn analytics_import_budget() {
     let dir = tempfile::tempdir().unwrap();
