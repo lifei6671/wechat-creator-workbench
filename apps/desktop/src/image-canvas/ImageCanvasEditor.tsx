@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Dialog } from "@radix-ui/themes";
+import { Dialog, Tooltip } from "@radix-ui/themes";
 import { AlignCenter, AlignLeft, AlignRight, ArrowDownToLine, ArrowLeft, ArrowUpToLine, Check, Copy, Crop, Download, FlipHorizontal2, FlipVertical2,
   Grid2X2, Hand, Image as ImageIcon, Layers, LockKeyhole, Maximize, Minus, MousePointer2, Plus, Redo2, RotateCw, Rows2, Columns2,
   Trash2, Undo2, UnlockKeyhole, X, Highlighter, Square, ArrowUpRight, Slash } from "lucide-react";
@@ -45,8 +45,11 @@ const solidColors = ["#faf9fb", "#ffee9c", "#a1ded2", "#c2b5f5", "#5eb1ef", "#ec
 const defaultSolidColor = solidColors[10];
 const defaultGradient = gradientPresets[10];
 
-function IconButton({ label, children, active, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode; active?: boolean }) {
-  return <button type="button" className={`ic-icon${active ? " is-active" : ""}`} title={label} aria-label={label} aria-pressed={active} {...props}>{children}</button>;
+function IconButton({ label, children, active, tooltipSide = "top", ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode; active?: boolean; tooltipSide?: "top" | "right" }) {
+  const button = <button type="button" className={`ic-icon${active ? " is-active" : ""}`} aria-label={label} aria-pressed={active} {...props}>{children}</button>;
+  return <Tooltip content={label} side={tooltipSide} sideOffset={10} delayDuration={400} className="ic-tooltip">
+    {props.disabled ? <span className="ic-icon-anchor">{button}</span> : button}
+  </Tooltip>;
 }
 
 function NumberField({ label, accessibleLabel, value, onChange, onFinish, min = 1, max = 16000 }: {
@@ -70,8 +73,8 @@ function AnnotationControls({ type, style, selected, onChange, onFinish }: { typ
   const [value, setValue] = useState(style.value);
   useEffect(() => setValue(style.value), [style.value]);
   const color = (label: string, key: "color" | "background") => <div className="ic-annotation-field"><span>{label}</span><div className="ic-annotation-colors">
-    {annotationColors.map(value => <button type="button" key={value} title={value} aria-label={`${label} ${value}`} aria-pressed={style[key] === value}
-      style={{ backgroundColor: value }} onClick={() => onChange({ [key]: value })} />)}
+    {annotationColors.map(value => <Tooltip key={value} content={`${label} ${value}`} delayDuration={400} className="ic-tooltip"><button type="button" aria-label={`${label} ${value}`} aria-pressed={style[key] === value}
+      style={{ backgroundColor: value }} onClick={() => onChange({ [key]: value })} /></Tooltip>)}
     <input type="color" aria-label={`自定义${label}`} value={style[key].slice(0, 7)} onBlur={onFinish} onChange={event => onChange({ [key]: event.target.value }, `annotation-${key}`)} />
   </div></div>;
   return <section className="ic-section ic-annotation-controls">
@@ -301,9 +304,13 @@ export default function ImageCanvasEditor({ project, service, onApply, onClose, 
 
   const error = inputError || saveError || feedback.error() || resourceError;
   const stageStyle = { "--ic-view-scale": viewport.scale } as React.CSSProperties;
+  const backButton = <button type="button" className="ic-document-back" aria-label="返回正文" disabled={Boolean(busy)} onClick={close}
+    onKeyDown={event => { if (event.key === " ") event.stopPropagation(); }} />;
+  const zoomButton = <button className="ic-zoom-value" disabled={Boolean(busy)} onClick={() => workspace.current!.zoom(1)}>{Math.round(viewport.scale * 100)}%</button>;
 
   return <Dialog.Root open onOpenChange={open => { if (!open && !busyRef.current) close(); }}>
     <Dialog.Content className="image-canvas-dialog" aria-describedby={undefined} style={{ maxWidth: "none", width: "100vw", height: "100dvh", padding: 0 }}
+      onOpenAutoFocus={event => { event.preventDefault(); (event.target as HTMLElement).focus(); }}
       onEscapeKeyDown={event => { event.preventDefault(); if (cropOpen || addOpen || busyRef.current) return; if (workspace.current?.cancelGesture()) return; if (drawingTool) chooseTool("select"); else close(); }}
       onPointerDownOutside={event => event.preventDefault()} onKeyDown={event => {
         event.stopPropagation();
@@ -340,8 +347,7 @@ export default function ImageCanvasEditor({ project, service, onApply, onClose, 
           selectedAnnotation={selectedAnnotation} onAnnotationSelect={id => { setSelected([]); setSelectedAnnotation(id); }} onAnnotationCommit={commitAnnotation} onAnnotationError={setInputError}
           pan={tool === "pan" || space} locked={Boolean(busy)} viewport={viewport} onViewport={setViewport} onResourceError={setResourceError} />
         <header className="ic-document-bar ic-floating">
-          <button type="button" className="ic-document-back" aria-label="返回正文" disabled={Boolean(busy)} onClick={close}
-            onKeyDown={event => { if (event.key === " ") event.stopPropagation(); }} />
+          <Tooltip content="返回正文" delayDuration={400} className="ic-tooltip">{busy ? <span className="ic-document-back-anchor">{backButton}</span> : backButton}</Tooltip>
           <span className="ic-document-back-icon" aria-hidden="true">{feedback.icon("close", <ArrowLeft />)}</span>
           <Dialog.Title trim="normal" mb="0">编辑图片</Dialog.Title>
         </header>
@@ -349,19 +355,19 @@ export default function ImageCanvasEditor({ project, service, onApply, onClose, 
           <IconButton label="撤销" disabled={Boolean(busy) || !history.current.past.length} onClick={() => undo()}><Undo2 /></IconButton>
           <IconButton label="重做" disabled={Boolean(busy) || !history.current.future.length} onClick={() => undo(true)}><Redo2 /></IconButton><span className="ic-divider" />
           <IconButton label="缩小" disabled={Boolean(busy)} onClick={() => workspace.current!.zoom(viewport.scale / 1.2)}><Minus /></IconButton>
-          <button className="ic-zoom-value" title="恢复 100%" disabled={Boolean(busy)} onClick={() => workspace.current!.zoom(1)}>{Math.round(viewport.scale * 100)}%</button>
+          <Tooltip content="恢复 100%" delayDuration={400} className="ic-tooltip">{busy ? <span className="ic-icon-anchor">{zoomButton}</span> : zoomButton}</Tooltip>
           <IconButton label="放大" disabled={Boolean(busy)} onClick={() => workspace.current!.zoom(viewport.scale * 1.2)}><Plus /></IconButton>
           <IconButton label="适应画板" disabled={Boolean(busy)} onClick={() => workspace.current!.fit()}><Maximize /></IconButton><span className="ic-divider" />
           <IconButton label="全选图片" disabled={Boolean(busy)} onClick={() => selectImages(scene.layers.map(layer => layer.id))}><Grid2X2 /></IconButton>
         </div>
         <nav className="ic-tool-rail ic-floating" aria-label="画布工具">
-          <IconButton label="选择工具" disabled={Boolean(busy)} active={tool === "select" && !space} onClick={() => chooseTool("select")}><MousePointer2 /></IconButton>
-          <IconButton label="平移画布" disabled={Boolean(busy)} active={tool === "pan" || space} onClick={() => chooseTool("pan")}><Hand /></IconButton><span className="ic-rail-divider" />
-          {(["mosaic", "step", "highlight", "rectangle", "line", "arrow"] as const).map((type, index) => <IconButton key={type} label={annotationLabels[type]} disabled={Boolean(busy)} active={tool === type && !space} onClick={() => chooseTool(type)}>
+          <IconButton label="选择工具" tooltipSide="right" disabled={Boolean(busy)} active={tool === "select" && !space} onClick={() => chooseTool("select")}><MousePointer2 /></IconButton>
+          <IconButton label="平移画布" tooltipSide="right" disabled={Boolean(busy)} active={tool === "pan" || space} onClick={() => chooseTool("pan")}><Hand /></IconButton><span className="ic-rail-divider" />
+          {(["mosaic", "step", "highlight", "rectangle", "line", "arrow"] as const).map((type, index) => <IconButton key={type} tooltipSide="right" label={annotationLabels[type]} disabled={Boolean(busy)} active={tool === type && !space} onClick={() => chooseTool(type)}>
             {[<Grid2X2 key="m" />, <span key="s" className="ic-step-tool-icon">1</span>, <Highlighter key="h" />, <Square key="r" />, <Slash key="l" />, <ArrowUpRight key="a" />][index]}</IconButton>)}<span className="ic-rail-divider" />
-          <IconButton label="添加图片" disabled={Boolean(busy)} onClick={() => setAddOpen(true)}><Plus /></IconButton>
-          <IconButton label="画板与背景" active={!selected.length && !annotationType} disabled={Boolean(busy)} onClick={() => selectImages([])}><ImageIcon /></IconButton>
-          <IconButton label="图层列表" active={layersOpen} aria-expanded={layersOpen} onClick={() => setLayersOpen(value => !value)}><Layers /></IconButton>
+          <IconButton label="添加图片" tooltipSide="right" disabled={Boolean(busy)} onClick={() => setAddOpen(true)}><Plus /></IconButton>
+          <IconButton label="画板与背景" tooltipSide="right" active={!selected.length && !annotationType} disabled={Boolean(busy)} onClick={() => selectImages([])}><ImageIcon /></IconButton>
+          <IconButton label="图层列表" tooltipSide="right" active={layersOpen} aria-expanded={layersOpen} onClick={() => setLayersOpen(value => !value)}><Layers /></IconButton>
         </nav>
         <aside className="ic-inspector ic-floating" aria-label="属性面板">
           <div className="ic-inspector-heading"><span className="ic-context-icon">{annotationType ? <MousePointer2 /> : multi ? <Layers /> : single ? <ImageIcon /> : <Maximize />}</span>
@@ -394,12 +400,12 @@ export default function ImageCanvasEditor({ project, service, onApply, onClose, 
               <div className="ic-segmented" aria-label="背景类型"><button aria-pressed={background.type === "solid"} onClick={() => setBackground({ type: "solid", color: colorA })}>纯色</button>
                 <button aria-pressed={background.type === "linear-gradient"} onClick={() => { if (background.type !== "linear-gradient") setBackground(defaultGradient); }}>渐变</button>
                 <button aria-pressed={background.type === "image"} onClick={() => backgroundInput.current!.click()}>壁纸</button><button aria-pressed={background.type === "transparent"} onClick={() => setBackground({ type: "transparent" })}>透明</button></div>
-              {background.type === "solid" && <div className="ic-background-presets">{solidColors.map(color => <button key={color} className="ic-background-preset" style={{ background: color }} title={color} aria-label={`背景颜色 ${color}`} aria-pressed={background.color === color} onClick={() => setBackground({ type: "solid", color })} />)}</div>}
-              {background.type === "linear-gradient" && <div className="ic-background-presets">{gradientPresets.map((preset, index) => <button key={index} className="ic-background-preset"
+              {background.type === "solid" && <div className="ic-background-presets">{solidColors.map(color => <Tooltip key={color} content={`背景颜色 ${color}`} delayDuration={400} className="ic-tooltip"><button className="ic-background-preset" style={{ background: color }} aria-label={`背景颜色 ${color}`} aria-pressed={background.color === color} onClick={() => setBackground({ type: "solid", color })} /></Tooltip>)}</div>}
+              {background.type === "linear-gradient" && <div className="ic-background-presets">{gradientPresets.map((preset, index) => <Tooltip key={index} content={`渐变背景 ${index + 1}`} delayDuration={400} className="ic-tooltip"><button className="ic-background-preset"
                 style={{ background: `linear-gradient(${preset.angle}deg,${preset.stops.map(stop => `${stop.color} ${stop.offset * 100}%`).join(",")})` }}
                 aria-label={`渐变背景 ${preset.stops.map(stop => stop.color).join(" ")} ${preset.angle}°`}
                 aria-pressed={background.angle === preset.angle && background.stops.length === preset.stops.length && background.stops.every((stop, i) => stop.color === preset.stops[i].color && stop.offset === preset.stops[i].offset)}
-                onClick={() => setBackground(preset)} />)}</div>}
+                onClick={() => setBackground(preset)} /></Tooltip>)}</div>}
               {(background.type === "solid" || background.type === "linear-gradient") && <div className="ic-color-fields"><label className="ic-color-field"><input type="color" aria-label="背景起始颜色" style={{ backgroundColor: colorA }} value={colorA.slice(0, 7)} onBlur={endMerge} onChange={event => setBackground(background.type === "solid" ? { type: "solid", color: event.target.value } : { ...background, stops: background.stops.map((stop, index) => index === 0 ? { ...stop, color: event.target.value } : stop) }, "color-a")} /><span>{colorA.slice(0, 7)}</span></label>
                 {background.type === "linear-gradient" && <label className="ic-color-field"><input type="color" aria-label="背景结束颜色" style={{ backgroundColor: colorB }} value={colorB.slice(0, 7)} onBlur={endMerge} onChange={event => setBackground({ ...background, stops: background.stops.map((stop, index) => index === background.stops.length - 1 ? { ...stop, color: event.target.value } : stop) }, "color-b")} /><span>{colorB.slice(0, 7)}</span></label>}</div>}
               {background.type === "linear-gradient" && <Slider label="渐变方向" value={background.angle} text={`${background.angle}°`} max={360} onFinish={endMerge} onChange={angle => setBackground({ ...background, angle }, "gradient-angle")} />}
