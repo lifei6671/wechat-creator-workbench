@@ -33,10 +33,12 @@ for (const dark of [false, true]) test(`shows icon tooltips above the canvas in 
   }
 });
 
-test("opens icon hints from keyboard focus and dismisses the hint before the editor", async ({ page }) => {
+test("opens icon hints from keyboard focus and dismisses the hint before the editor", async ({ page, browserName }) => {
+  // macOS WebKit uses Option+Tab to include buttons in keyboard navigation.
+  const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
   await open(page);
   await expect(page.getByRole("dialog", { name: "编辑图片", exact: true })).toBeFocused();
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(tab);
   await expect(page.getByRole("button", { name: "返回正文", exact: true })).toBeFocused();
   await expect(page.getByRole("tooltip")).toHaveText("返回正文");
   await page.keyboard.press("Escape");
@@ -46,14 +48,15 @@ test("opens icon hints from keyboard focus and dismisses the hint before the edi
   await expect(page.getByRole("dialog", { name: "编辑图片", exact: true })).toBeHidden();
 });
 
-test("keeps child dialogs quiet on opening and dismisses their focused hint first", async ({ page }) => {
+test("keeps child dialogs quiet on opening and dismisses their focused hint first", async ({ page, browserName }) => {
+  const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
   await open(page);
   for (const [trigger, title, closeLabel] of [["裁剪", "裁剪图片", "关闭裁剪"], ["添加图片", "添加图片", "关闭添加窗口"]]) {
     await page.getByRole("button", { name: trigger, exact: true }).click();
     const dialog = page.getByRole("dialog", { name: title, exact: true });
     await expect(dialog).toBeFocused();
     await expect(page.getByRole("tooltip")).toBeHidden();
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(tab);
     await expect(dialog.getByRole("button", { name: closeLabel })).toBeFocused();
     await expect(page.getByRole("tooltip")).toHaveText(closeLabel);
     await page.keyboard.press("Escape");
