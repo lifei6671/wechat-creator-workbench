@@ -7,10 +7,76 @@ function luminance(color: string) {
 }
 async function open(page: Page, query = "") {
   await page.goto(`/tests/image-canvas.html${query}`);
+  await page.waitForFunction(() => Boolean(window.imageCanvasTest));
   await expect(page.getByRole("heading", { name: "编辑图片", exact: true })).toBeVisible();
   await expect(page.locator(".ic-error")).toHaveText("");
   await expect(page.getByRole("button", { name: "应用到文章", exact: true })).toBeEnabled();
 }
+
+test("waits for asynchronous sample images before checking the editor", async ({ page }) => {
+  await page.route("**/reference-desktop.png", async route => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    await route.continue();
+  });
+  await open(page, "?visual=1");
+  expect((await snapshot(page)).scene.layers).toHaveLength(1);
+});
+
+for (const dark of [false, true]) test(`shows icon tooltips above the canvas in ${dark ? "dark" : "light"} mode`, async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 640 });
+  await open(page, dark ? "?dark=1" : "");
+  await expect(page.getByRole("tooltip")).toBeHidden();
+  for (const name of ["撤销", "马赛克笔", "适应画板", "解除比例锁定", "向右旋转", "另存为图片"]) {
+    const button = page.getByRole("button", { name, exact: true });
+    const target = (await button.boundingBox())!;
+    await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2);
+    const tooltip = page.getByRole("tooltip");
+    await expect(tooltip).toHaveText(name);
+    await expect(tooltip).toBeVisible();
+    const bounds = (await tooltip.boundingBox())!;
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.y).toBeGreaterThanOrEqual(0);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(1000);
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(640);
+    await page.mouse.move(500, 20, { steps: 10 });
+    await expect(tooltip).toBeHidden();
+  }
+});
+
+test("opens icon hints from keyboard focus and dismisses the hint before the editor", async ({ page, browserName }) => {
+  // macOS WebKit uses Option+Tab to include buttons in keyboard navigation.
+  const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+  await open(page);
+  await expect(page.getByRole("dialog", { name: "编辑图片", exact: true })).toBeFocused();
+  await page.keyboard.press(tab);
+  await expect(page.getByRole("button", { name: "返回正文", exact: true })).toBeFocused();
+  await expect(page.getByRole("tooltip")).toHaveText("返回正文");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "编辑图片", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "编辑图片", exact: true })).toBeHidden();
+});
+
+test("keeps child dialogs quiet on opening and dismisses their focused hint first", async ({ page, browserName }) => {
+  const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+  await open(page);
+  for (const [trigger, title, closeLabel] of [["裁剪", "裁剪图片", "关闭裁剪"], ["添加图片", "添加图片", "关闭添加窗口"]]) {
+    await page.getByRole("button", { name: trigger, exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: title, exact: true });
+    await expect(dialog).toBeFocused();
+    await expect(page.getByRole("tooltip")).toBeHidden();
+    await page.keyboard.press(tab);
+    await expect(dialog.getByRole("button", { name: closeLabel })).toBeFocused();
+    await expect(page.getByRole("tooltip")).toHaveText(closeLabel);
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("tooltip")).toBeHidden();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("dialog", { name: "编辑图片", exact: true })).toBeVisible();
+  }
+});
 
 async function withoutNativeWebp(page: Page) {
   await page.addInitScript(() => {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Dialog } from "@radix-ui/themes";
+import { Dialog, Tooltip } from "@radix-ui/themes";
 import { Check, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
 import type { ImageCanvasAsset } from "../../../../packages/shared-types";
 import { decodeResource } from "./renderer";
@@ -45,9 +45,11 @@ export function AssetDialog({ service, onAdd, onFiles, onClose, busy, error }: {
     return () => { current = false; };
   }, [service, page, attempt]);
 
+  const closeButton = <button className="ic-icon" disabled={busy} aria-label="关闭添加窗口" onClick={onClose}><X /></button>;
   return <Dialog.Root open onOpenChange={open => { if (!open && !busy) onClose(); }}><Dialog.Content className="image-canvas-small-dialog ic-library-dialog" aria-describedby={undefined}
+    onOpenAutoFocus={event => { event.preventDefault(); (event.target as HTMLElement).focus(); }}
     onEscapeKeyDown={event => { event.preventDefault(); if (!busy) onClose(); }}>
-    <header className="ic-dialog-heading"><Dialog.Title>添加图片</Dialog.Title><button className="ic-icon" disabled={busy} aria-label="关闭添加窗口" onClick={onClose}><X /></button></header>
+    <header className="ic-dialog-heading"><Dialog.Title>添加图片</Dialog.Title><Tooltip content="关闭添加窗口" delayDuration={400} className="ic-tooltip">{busy ? <span className="ic-icon-anchor">{closeButton}</span> : closeButton}</Tooltip></header>
     <button className="ic-file-drop" disabled={busy} aria-busy={busy || undefined} onClick={() => input.current!.click()}>{busy ? <LoaderCircle className="ic-spin" /> : <FolderOpen />}<span>{busy ? "正在添加图片" : "选择本地图片"}</span></button>
     <input ref={input} hidden type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml" onChange={event => {
       const files = Array.from(event.target.files ?? []); event.target.value = ""; if (files.length) onFiles(files);

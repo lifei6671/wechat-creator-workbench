@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Dialog } from "@radix-ui/themes";
+import { Dialog, Tooltip } from "@radix-ui/themes";
 import { Check, RotateCcw, X } from "lucide-react";
 import type { ImageLayer } from "../../../../packages/shared-types";
 import { decodeResource } from "./renderer";
@@ -37,8 +37,9 @@ export function CropDialog({ layer, service, onApply, onClose }: {
   }
 
   return <Dialog.Root open onOpenChange={open => { if (!open) onClose(); }}>
-    <Dialog.Content className="image-canvas-small-dialog ic-crop-dialog" aria-describedby={undefined} onEscapeKeyDown={event => { event.preventDefault(); onClose(); }}>
-      <header className="ic-dialog-heading"><Dialog.Title>裁剪图片</Dialog.Title><button className="ic-icon" aria-label="关闭裁剪" onClick={onClose}><X /></button></header>
+    <Dialog.Content className="image-canvas-small-dialog ic-crop-dialog" aria-describedby={undefined}
+      onOpenAutoFocus={event => { event.preventDefault(); (event.target as HTMLElement).focus(); }} onEscapeKeyDown={event => { event.preventDefault(); onClose(); }}>
+      <header className="ic-dialog-heading"><Dialog.Title>裁剪图片</Dialog.Title><Tooltip content="关闭裁剪" delayDuration={400} className="ic-tooltip"><button className="ic-icon" aria-label="关闭裁剪" onClick={onClose}><X /></button></Tooltip></header>
       <div className="ic-crop-area" ref={area} style={{ width: dimensions ? `min(494px, calc(min(330px, max(80px, 100dvh - 360px)) * ${dimensions.width / dimensions.height}))` : 440,
         aspectRatio: dimensions ? `${dimensions.width} / ${dimensions.height}` : "4 / 3" }}
         onPointerMove={event => {
