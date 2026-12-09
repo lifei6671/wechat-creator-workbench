@@ -7,10 +7,20 @@ function luminance(color: string) {
 }
 async function open(page: Page, query = "") {
   await page.goto(`/tests/image-canvas.html${query}`);
+  await page.waitForFunction(() => Boolean(window.imageCanvasTest));
   await expect(page.getByRole("heading", { name: "编辑图片", exact: true })).toBeVisible();
   await expect(page.locator(".ic-error")).toHaveText("");
   await expect(page.getByRole("button", { name: "应用到文章", exact: true })).toBeEnabled();
 }
+
+test("waits for asynchronous sample images before checking the editor", async ({ page }) => {
+  await page.route("**/reference-desktop.png", async route => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    await route.continue();
+  });
+  await open(page, "?visual=1");
+  expect((await snapshot(page)).scene.layers).toHaveLength(1);
+});
 
 for (const dark of [false, true]) test(`shows icon tooltips above the canvas in ${dark ? "dark" : "light"} mode`, async ({ page }) => {
   await page.setViewportSize({ width: 1000, height: 640 });
