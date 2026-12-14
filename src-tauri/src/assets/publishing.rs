@@ -1,5 +1,5 @@
 use super::{
-    Assets, by_url, enqueue, has_public_image_host, image_header, local_error, publication_file,
+    Assets, by_url, enqueue, has_public_image_host, asset_header, local_error, publication_file,
     remote_image_url,
     s3::{Profile, Target},
 };
@@ -166,6 +166,8 @@ pub async fn asset_copy_image(
     url: String,
 ) -> Result<()> {
     let bytes = assets.read(&db, &url).await?;
+    let bytes = tokio::task::spawn_blocking(move || super::remote_image::bitmap(bytes))
+        .await.map_err(|error| AppError::new("IMAGE_FORMAT", error.to_string()))??;
     let image = image::load_from_memory(&bytes)
         .map_err(|e| AppError::new("IMAGE_FORMAT", e.to_string()))?
         .into_rgba8();
@@ -191,14 +193,14 @@ pub async fn asset_save_image(
     let (name, bytes) = match db.read(|conn| by_url(conn, &url)) {
         Ok(file) => {
             let bytes = assets.read_file(&db, &file).await?;
-            let (format, ..) = image_header(&bytes)?;
+            let (format, ..) = asset_header(&bytes)?;
             let hash = file.hash.as_deref().expect("downloaded asset has a hash");
-            (format!("{hash}.{}", format.extensions_str()[0]), bytes)
+            (format!("{hash}.{}", format.extension()), bytes)
         }
         Err(error) if error.code() == "NOT_FOUND" => {
             let bytes = assets.read(&db, &url).await?;
-            let (format, ..) = image_header(&bytes)?;
-            (format!("图片.{}", format.extensions_str()[0]), bytes)
+            let (format, ..) = asset_header(&bytes)?;
+            (format!("图片.{}", format.extension()), bytes)
         }
         Err(error) => return Err(error),
     };

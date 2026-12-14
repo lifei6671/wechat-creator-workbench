@@ -809,6 +809,18 @@ async fn r2_upload_ignores_sync_outage_and_registers_safely_after_reopen() {
             .unwrap()
             .error_for_status()
             .unwrap();
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><text>{status}</text><animate attributeName="opacity" values="0;1" dur="1s"/></svg>"#);
+        let id = reopened_assets.import(&reopened, "animated.svg", svg.as_bytes()).unwrap();
+        let local = format!("asset://{id}");
+        assert_eq!(reopened_assets.read(&reopened, &local).await.unwrap(), svg.as_bytes());
+        crate::assets::version_cleanup::s3::acceptance_upload(&reopened_assets, &reopened, &id)
+            .await
+            .unwrap();
+        let public = reopened_assets.public_image(&reopened, &local).await.unwrap();
+        assert!(public.ends_with(".svg"));
+        let response = reqwest::get(public).await.unwrap().error_for_status().unwrap();
+        assert_eq!(response.headers()["content-type"], "image/svg+xml");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), svg.as_bytes());
         let delivered = crate::assets::version_cleanup::protect_external(
             &reopened,
             &reopened_assets,

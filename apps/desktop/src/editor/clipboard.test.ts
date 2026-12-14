@@ -30,6 +30,7 @@ it.each([
   ["image/jpeg", [255, 216, 255, 224]],
   ["image/gif", [71, 73, 70, 56, 57, 97]],
   ["image/webp", [82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80]],
+  ["image/svg+xml", [...new TextEncoder().encode('\uFEFF \n<svg xmlns="http://www.w3.org/2000/svg"/>')]],
 ] as const)("copies local %s images as portable HTML while preserving their internal source", async (type, bytes) => {
   const read = vi.spyOn(desktop, "assetRead").mockResolvedValue(Uint8Array.from(bytes).buffer);
   const copy = vi.spyOn(desktop, "copyHtml").mockResolvedValue();

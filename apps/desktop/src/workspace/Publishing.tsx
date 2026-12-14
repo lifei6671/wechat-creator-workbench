@@ -3,6 +3,7 @@ import { Button, Dialog, TextField } from "@radix-ui/themes";
 import { X } from "lucide-react";
 import { desktop, errorMessage, type ExportImage, type LinkImportResult, type WechatImportJob } from "../desktop";
 import { Tooltip } from "../ui";
+import { assetBlob } from "../asset-blob";
 import { ActionError, useButtonFeedback } from "../button-feedback";
 import { renderWechat, type ImageResult, type RenderInput, type RenderedWechat } from "../../../../packages/wechat-renderer";
 
@@ -21,7 +22,7 @@ export function ImageViewer({ src, alt, onClose }: { src: string; alt: string; o
 
 export async function loadLocalImage(url: string, retry = false) {
   const bytes = await desktop.assetRead(url, retry);
-  const src = URL.createObjectURL(new Blob([bytes]));
+  const src = URL.createObjectURL(assetBlob(bytes));
   try {
     const image = new Image();
     image.src = src;

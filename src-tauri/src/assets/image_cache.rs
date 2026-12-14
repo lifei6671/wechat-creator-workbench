@@ -1,4 +1,4 @@
-use super::{Assets, image_header, local_error, remote_image};
+use super::{Assets, asset_header, local_error, remote_image};
 use crate::db::{AppError, Result};
 use http::{HeaderMap, Request, StatusCode, header, response};
 use http_cache_semantics::{AfterResponse, BeforeRequest, CacheOptions, CachePolicy, ResponseLike};
@@ -56,7 +56,8 @@ impl ImageCache {
     ) -> Result<Vec<u8>> {
         let mut address = address.clone();
         address.set_fragment(None);
-        let key = hex::encode(Sha256::digest(address.as_str()));
+        // Earlier cache entries may contain a rasterized SVG under any URL.
+        let key = hex::encode(Sha256::digest(format!("v2:{address}")));
         let request_lock = self.request_lock(&key).lock_owned().await;
         let mut request = Request::get(address.as_str())
             .body(())
@@ -147,7 +148,7 @@ impl ImageCache {
                 )
                 .ok()?;
             let policy = serde_json::from_str(&policy).ok()?;
-            image_header(&bytes).ok()?;
+            asset_header(&bytes).ok()?;
             Some(Entry { policy, bytes })
         })
         .await

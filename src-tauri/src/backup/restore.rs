@@ -327,7 +327,7 @@ fn validate_asset_paths(conn: &Connection, workspace: &str) -> Result<()> {
                 .bytes()
                 .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
             && name.strip_prefix(hash).is_some_and(|extension| {
-                matches!(extension, ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp")
+                matches!(extension, ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".svg")
             })
     };
     let invalid = || AppError::new("BACKUP_ASSET_PATH", "快照包含不属于此工作区的素材路径");

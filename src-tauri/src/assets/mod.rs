@@ -351,6 +351,10 @@ impl Assets {
 
     pub(crate) async fn read_canvas(&self,db:&Workspace,url:&str)->Result<Vec<u8>> {
         let mut bytes=self.read_canvas_original(db,url).await?;
+        if remote_image::is_xml(&bytes) {
+            return tokio::task::spawn_blocking(move || remote_image::bitmap(bytes))
+                .await.map_err(|error| AppError::new("IMAGE_FORMAT", error.to_string()))?;
+        }
         if canvas_orientation(&bytes)?==1 {return Ok(bytes);}
         if image_header(&bytes)?.0==ImageFormat::Jpeg {
             let mut cursor=2;
@@ -395,7 +399,7 @@ impl Assets {
         let hash=file.hash.as_deref().ok_or_else(||AppError::new("ASSET_MISSING","图片工程缺少原图"))?;
         if let Some(path)=&file.path {
             match tokio::fs::read(self.root.join(path)).await {
-                Ok(bytes) if hex::encode(Sha256::digest(&bytes))==hash => { image_header(&bytes)?;return Ok(bytes); },
+                Ok(bytes) if hex::encode(Sha256::digest(&bytes))==hash => { asset_header(&bytes)?;return Ok(bytes); },
                 Ok(_) => {},
                 Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
                 Err(error) => return Err(local_error(error)),
@@ -408,7 +412,7 @@ impl Assets {
         }
         let bytes=self.read_remote_file(db,&file).await?;
         if hex::encode(Sha256::digest(&bytes))!=hash {return Err(AppError::new("ASSET_ORIGINAL_MISSING","图片工程需要原图，图床中的压缩图片不能替代原图"));}
-        image_header(&bytes)?;
+        asset_header(&bytes)?;
         if let Some(relative)=&file.path {self.cache_original(relative,&bytes)?;}
         Ok(bytes)
     }
@@ -467,14 +471,14 @@ impl Assets {
             ImageOrigin::ImportPlaceholder(id) => ("original", None, Some(id), false),
             ImageOrigin::Derived(key) => ("derived", Some(key), None, false),
         };
-        let (format, width, height) = image_header(bytes)?;
+        let (format, width, height) = asset_header(bytes)?;
         let hash = hex::encode(Sha256::digest(bytes));
         let relative = format!(
             "{}/{}/{}.{}",
             &hash[..2],
             &hash[2..4],
             hash,
-            format.extensions_str()[0]
+            format.extension()
         );
         let asset_id = db.write(|tx| {
             let active = if kind == "original" && !matches!(origin, ImageOrigin::Canvas) { Profile::for_incoming_image(tx, expected)? } else { None };
@@ -631,6 +635,7 @@ impl Assets {
             .expect("thumbnail semaphore stays open");
         let bytes = self.read_without_session(db, &file).await?;
         tauri::async_runtime::spawn_blocking(move || {
+            let bytes = remote_image::bitmap(bytes)?;
             let (format, _, _) = image_header(&bytes)?;
             let decode_error =
                 |error| AppError::new("IMAGE_FORMAT", format!("无法解码素材图片：{error}"));
@@ -685,7 +690,7 @@ impl Assets {
                     return self.read_external(&address, retry).await;
                 }
                 let bytes = self.read_public(address.as_str()).await?;
-                image_header(&bytes)?;
+                asset_header(&bytes)?;
                 Ok(bytes)
             }
         }
@@ -846,7 +851,7 @@ impl Assets {
             }
             result => result?,
         };
-        image_header(&bytes)?;
+        asset_header(&bytes)?;
         if hex::encode(Sha256::digest(&bytes)) != location.content_hash {
             return Err(AppError::new("ASSET_CHANGED", "图床图片与素材记录不一致"));
         }
@@ -866,7 +871,7 @@ impl Assets {
             && let Some(location) = hosted_location(conn, file)?
             && let Some(format) = Path::new(&location.key)
                 .extension()
-                .and_then(ImageFormat::from_extension)
+                .and_then(AssetFormat::from_extension)
         {
             return Ok(name_for_format(name, format).into_owned());
         }
@@ -881,13 +886,9 @@ impl Assets {
     ) -> Result<Vec<u8>> {
         let expected = Path::new(name)
             .extension()
-            .and_then(ImageFormat::from_extension);
+            .and_then(AssetFormat::from_extension);
         let bytes = self.read_file(db, file).await?;
-        if Some(
-            image::guess_format(&bytes)
-                .map_err(|err| AppError::new("IMAGE_FORMAT", err.to_string()))?,
-        ) != expected
-        {
+        if Some(asset_header(&bytes)?.0) != expected {
             return Err(AppError::new(
                 "EXPORT_FAILED",
                 "导出期间图片格式发生变化，请重新导出",
@@ -1016,7 +1017,7 @@ impl Assets {
                 if same {Some(previous)}else{version_cleanup::s3::resolve_upload(db,&upload.profile,&previous).await?;None}
             } else {None};
             let value=if let Some(previous)=previous {previous}else{
-                version_cleanup::s3::reserve(db,&upload.profile,hash,&content_hash,bytes.len(),format.extensions_str()[0])?
+                version_cleanup::s3::reserve(db,&upload.profile,hash,&content_hash,bytes.len(),format.extension())?
             };
             key=value.key.clone().into();Some(value)
         } else {None};
@@ -1156,12 +1157,51 @@ fn local_error(error: std::io::Error) -> AppError {
     AppError::new("ASSET_FILE", format!("无法处理素材文件：{error}"))
 }
 
-fn name_for_format(name: &str, format: ImageFormat) -> Cow<'_, str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssetFormat {
+    Raster(ImageFormat),
+    Svg,
+}
+
+impl AssetFormat {
+    fn from_extension(ext: impl AsRef<std::ffi::OsStr>) -> Option<Self> {
+        if ext.as_ref().eq_ignore_ascii_case("svg") {
+            Some(Self::Svg)
+        } else {
+            ImageFormat::from_extension(ext).map(Self::Raster)
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Raster(format) => format.extensions_str()[0],
+            Self::Svg => "svg",
+        }
+    }
+
+    fn to_mime_type(self) -> &'static str {
+        match self {
+            Self::Raster(format) => format.to_mime_type(),
+            Self::Svg => "image/svg+xml",
+        }
+    }
+}
+
+pub(crate) fn asset_header(bytes: &[u8]) -> Result<(AssetFormat, u32, u32)> {
+    if remote_image::is_xml(bytes) {
+        let (width, height) = remote_image::dimensions(bytes)?;
+        return Ok((AssetFormat::Svg, width, height));
+    }
+    let (format, width, height) = image_header(bytes)?;
+    Ok((AssetFormat::Raster(format), width, height))
+}
+
+fn name_for_format(name: &str, format: AssetFormat) -> Cow<'_, str> {
     let (stem, extension) = name.rsplit_once('.').expect("asset name has an extension");
-    if ImageFormat::from_extension(extension) == Some(format) {
+    if AssetFormat::from_extension(extension) == Some(format) {
         Cow::Borrowed(name)
     } else {
-        Cow::Owned(format!("{stem}.{}", format.extensions_str()[0]))
+        Cow::Owned(format!("{stem}.{}", format.extension()))
     }
 }
 
@@ -1175,6 +1215,7 @@ fn hosted_location(conn: &Connection, file: &AssetFile) -> Result<Option<HostedL
 }
 
 pub(crate) fn canvas_orientation(bytes:&[u8])->Result<u8>{
+    if remote_image::is_xml(bytes) {return Ok(1);}
     let (format,_,_)=image_header(bytes)?;
     let mut decoder=ImageReader::with_format(Cursor::new(bytes),format).into_decoder().map_err(|error|AppError::new("IMAGE_FORMAT",format!("无法读取图片方向：{error}")))?;
     decoder.orientation().map(|orientation|orientation.to_exif()).map_err(|error|AppError::new("IMAGE_FORMAT",format!("无法读取图片方向：{error}")))
@@ -1195,7 +1236,7 @@ pub(crate) fn image_header(bytes: &[u8]) -> Result<(ImageFormat, u32, u32)> {
                 ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
             )
         })
-        .ok_or_else(|| AppError::new("IMAGE_FORMAT", "仅支持 PNG、JPEG、GIF 和 WebP 图片"))?;
+        .ok_or_else(|| AppError::new("IMAGE_FORMAT", "仅支持 PNG、JPEG、GIF、WebP 和 SVG 图片"))?;
     let (width, height) = reader
         .into_dimensions()
         .map_err(|_| AppError::new("IMAGE_FORMAT", "图片文件头或尺寸无效"))?;

@@ -1,20 +1,14 @@
 import type { ClipboardAction, ClipboardIO } from "../../../../packages/editor-react";
 import { desktop } from "../desktop";
+import { assetBlob } from "../asset-blob";
 
 type HandleEditorClipboard = (action: ClipboardAction, target: EventTarget | null, plainText?: boolean) => boolean;
 
 async function clipboardImage(url: string) {
   let blob: Blob;
   if (url.startsWith("asset://")) {
-    const bytes = await desktop.assetRead(url);
-    const header = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 12));
-    const signature = String.fromCharCode(...header);
-    const type = signature.startsWith("\x89PNG\r\n\x1a\n") ? "image/png"
-      : header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff ? "image/jpeg"
-      : /^GIF8[79]a/.test(signature) ? "image/gif"
-      : signature.startsWith("RIFF") && signature.slice(8) === "WEBP" ? "image/webp" : null;
-    if (!type) throw new Error("无法识别剪贴板图片格式");
-    blob = new Blob([bytes], { type });
+    blob = assetBlob(await desktop.assetRead(url));
+    if (!blob.type) throw new Error("无法识别剪贴板图片格式");
   } else {
     blob = await (await fetch(url)).blob();
   }

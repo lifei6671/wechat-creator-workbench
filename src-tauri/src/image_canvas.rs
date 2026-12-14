@@ -299,7 +299,7 @@ pub(crate) async fn open_project(
     let source = hosted.map(|id| format!("asset://{id}"));
     let src = source.as_deref().unwrap_or(src);
     let bytes = assets.read_canvas_original(db, src).await?;
-    let (format, width, height) = assets::image_header(&bytes)?;
+    let (format, width, height) = assets::asset_header(&bytes)?;
     let orientation = assets::canvas_orientation(&bytes)?;
     let base = if let Some(id) = src.strip_prefix("asset://") {
         db.read(|conn| asset_dimensions(conn, id))?;
@@ -325,7 +325,7 @@ pub(crate) async fn open_project(
         if !value["deletedAt"].is_null(){return Err(AppError::invalid("图片工程已删除，请先处理同步冲突"));}
         Ok(value)
     })?;
-    value["animatedInput"] = json!(format == image::ImageFormat::Gif);
+    value["animatedInput"] = json!(format == assets::AssetFormat::Raster(image::ImageFormat::Gif));
     Ok(value)
 }
 
@@ -390,9 +390,9 @@ pub async fn image_canvas_info(
         .filter(|id| crate::sync::valid_id(id))
         .ok_or_else(invalid)?;
     let bytes = assets.read_canvas_original(&db, &url).await?;
-    let (format, width, height) = assets::image_header(&bytes)?;
+    let (format, width, height) = assets::asset_header(&bytes)?;
     Ok(
-        json!({"id":id,"url":url,"width":width,"height":height,"orientation":assets::canvas_orientation(&bytes)?,"animated":format==image::ImageFormat::Gif}),
+        json!({"id":id,"url":url,"width":width,"height":height,"orientation":assets::canvas_orientation(&bytes)?,"animated":format==assets::AssetFormat::Raster(image::ImageFormat::Gif)}),
     )
 }
 #[tauri::command]
@@ -415,9 +415,9 @@ pub async fn image_canvas_import(
     let name = header(&request, "x-asset-name")?;
     let bytes = assets.normalize_canvas(bytes.clone()).await?;
     let id = assets.import_canvas(&db, &name, &bytes)?;
-    let (format, width, height) = assets::image_header(&bytes)?;
+    let (format, width, height) = assets::asset_header(&bytes)?;
     Ok(
-        json!({"id":id,"url":format!("asset://{id}"),"width":width,"height":height,"orientation":assets::canvas_orientation(&bytes)?,"animated":format==image::ImageFormat::Gif}),
+        json!({"id":id,"url":format!("asset://{id}"),"width":width,"height":height,"orientation":assets::canvas_orientation(&bytes)?,"animated":format==assets::AssetFormat::Raster(image::ImageFormat::Gif)}),
     )
 }
 fn export_options(options: &Value, scene: &Value) -> Result<(u32, u32, &'static str)> {

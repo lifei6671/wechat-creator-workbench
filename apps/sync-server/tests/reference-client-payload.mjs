@@ -159,7 +159,7 @@ function mutation(value, validatePayload) {
         if (payload.sha256 !== null) {
             if (typeof payload.sha256 !== "string" || !hashPattern.test(payload.sha256) ||
                 integer(payload.bytes) > MAX_BLOB_BYTES ||
-                !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(String(payload.mimeType))) {
+                !["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"].includes(String(payload.mimeType))) {
                 invalid("invalid_asset_blob");
             }
         }

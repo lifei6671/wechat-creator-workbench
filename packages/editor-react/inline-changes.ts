@@ -15,12 +15,11 @@ type InlineSyntax = {
   position?: { start: { offset?: number }; end: { offset?: number } };
 };
 
-export function repairImageOpeningBracket(transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
-  const [step] = transaction.steps;
-  if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep) || step.from !== step.to
-    || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
-    || step.slice.content.firstChild?.text !== "[" || transaction.getMeta("uiEvent")
-    || isHistoryTransaction(transaction)) return null;
+function imageNode(state: EditorState, image: InlineSyntax) {
+  return state.schema.nodes.image.create({ src: image.url!, alt: image.alt ?? "", title: image.title ?? "" });
+}
+
+function repairImageOpeningBracket(step: ReplaceStep, transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
   if (step.slice.content.firstChild!.marks.some(mark => mark.type.spec.code || mark.type.name === "link")) return null;
   const point = transaction.before.resolve(step.from);
   if (!point.textOffset || point.parent.type.spec.code) return null;
@@ -32,17 +31,17 @@ export function repairImageOpeningBracket(transaction: Transaction, state: Edito
   const image = parse(source).children?.[0]?.children?.[0];
   if (image?.type !== "image" || image.position?.start.offset !== 0) return null;
   const from = step.from - 1;
-  return state.tr.replaceWith(from, from + image.position.end.offset!, state.schema.nodes.image.create({
-    src: image.url!, alt: image.alt ?? "", title: image.title ?? "",
-  }));
+  return state.tr.replaceWith(from, from + image.position.end.offset!, imageNode(state, image));
 }
 
-export function completeInlineLink(transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
+export function completeInlineMarkdown(transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
   const [step] = transaction.steps;
   if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep) || step.from !== step.to
     || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
-    || step.slice.content.firstChild?.text !== ")" || transaction.getMeta("uiEvent")
-    || transaction.getMeta("composition") != null || isHistoryTransaction(transaction)) return null;
+    || transaction.getMeta("uiEvent") || isHistoryTransaction(transaction)) return null;
+  const inserted = step.slice.content.firstChild?.text;
+  if (inserted === "[") return repairImageOpeningBracket(step, transaction, state, parse);
+  if (!inserted?.endsWith(")")) return null;
   const point = state.selection.$from;
   if (!state.selection.empty || !point.parent.isTextblock || point.parent.type.spec.code) return null;
   let source = "";
@@ -52,15 +51,16 @@ export function completeInlineLink(transaction: Transaction, state: EditorState,
       : "\ufffc".repeat(Math.min(node.nodeSize, point.parentOffset - offset));
     source += node.marks.some(mark => mark.type.spec.code) ? "\ufffc".repeat(text.length) : text;
   });
-  if (!source.includes("](")) return null;
+  const allowLink = inserted === ")" && transaction.getMeta("composition") == null;
+  if (!source.includes("](") || (!allowLink && !source.includes("!["))) return null;
   let link: InlineSyntax | undefined;
   const visit = (node: InlineSyntax) => {
-    if (node.type === "link" && node.position?.end.offset === source.length
-      && source[node.position.start.offset!] === "[") link = node;
+    if (node.position?.end.offset === source.length && (node.type === "image"
+      || (allowLink && node.type === "link" && source[node.position.start.offset!] === "["))) link = node;
     else if (node.type !== "link") node.children?.forEach(visit);
   };
   visit(parse(source));
-  if (!link?.children?.length) return null;
+  if (!link) return null;
   const start = link.position!.start.offset!;
   // An unfinished code span is still being typed; do not consume its contents.
   let backticks = 0;
@@ -69,8 +69,9 @@ export function completeInlineLink(transaction: Transaction, state: EditorState,
     else if (!backticks && match[1].length % 2 === 0) backticks = match[2].length;
   }
   if (backticks) return null;
-  const labelEnd = link.children.at(-1)!.position!.end.offset!;
-  if (source.slice(labelEnd, labelEnd + 2) !== "](") return null;
+  const image = link.type === "image";
+  const labelEnd = link.children?.at(-1)?.position?.end.offset ?? start;
+  if (!image && (labelEnd <= start + 1 || source.slice(labelEnd, labelEnd + 2) !== "](")) return null;
   let textOnly = true, literalSyntax = true;
   point.parent.nodesBetween(start, point.parentOffset, (node, offset) => {
     textOnly &&= node.isText && !node.marks.some(mark => mark.type.name === "link");
@@ -80,6 +81,7 @@ export function completeInlineLink(transaction: Transaction, state: EditorState,
   });
   if (!textOnly || !literalSyntax) return null;
   const from = point.start() + start;
+  if (image) return state.tr.replaceWith(from, point.pos, imageNode(state, link));
   const size = labelEnd - start - 1;
   const mark = state.schema.marks.link.create({ href: link.url!, title: link.title ?? null });
   // Keep the label's existing marks: typing ** may have already made it bold.

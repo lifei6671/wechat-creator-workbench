@@ -28,7 +28,7 @@ import "@milkdown/kit/prose/view/style/prosemirror.css";
 import "@milkdown/kit/prose/tables/style/tables.css";
 import "@milkdown/kit/prose/gapcursor/style/gapcursor.css";
 import "./editor.css";
-import { completeInlineLink, inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairImageOpeningBracket, repairInlineStrong } from "./inline-changes";
+import { completeInlineMarkdown, inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairInlineStrong } from "./inline-changes";
 import type { WorkspaceSearchHit } from "../shared-types";
 import { locateSearchHit } from "./search-location";
 import { projectReviewText, reviewRanges, type ReviewSnapshot, type ReviewMark, type ReviewRange } from "./review-projection";
@@ -144,7 +144,7 @@ const imageUploadUpdate = new PluginKey("workbenchImageUploadUpdate");
 const pasteProgress = new PluginKey("workbenchPasteProgress");
 const searchHighlights = new PluginKey<DecorationSet>("workbenchSearchHighlights");
 const workspaceSearchHighlights = new PluginKey<DecorationSet>("workspaceSearchHighlights");
-const embeddedImage = /^data:(image\/(?:png|jpeg|gif|webp));base64,/i;
+const embeddedImage = /^data:(image\/(?:png|jpeg|gif|webp|svg\+xml));base64,/i;
 
 async function readPaste(io: ClipboardIO, plainText?: boolean): Promise<ClipboardContent> {
   const payload = await io.read(plainText);
@@ -164,7 +164,7 @@ async function readPaste(io: ClipboardIO, plainText?: boolean): Promise<Clipboar
       task = (async () => {
         const bytes = Uint8Array.from(atob(source.slice(mime[0].length)), char => char.charCodeAt(0));
         const type = mime[1].toLowerCase();
-        return importImage(new File([bytes], `粘贴图片.${type.split("/")[1]}`, { type }));
+        return importImage(new File([bytes], `粘贴图片.${type.split(/[\/+]/)[1]}`, { type }));
       })().catch(error => { io.onError(error); return source; });
       imported.set(source, task);
     }
@@ -800,7 +800,7 @@ export function MarkdownEditor(props: Props) {
                 const lastEdit = changes.filter(change => change.docChanged).at(-1);
                 const tr = promoteCodeFence(view.state, changes)
                   ?? (lastEdit?.doc === view.state.doc
-                    ? repairImageOpeningBracket(lastEdit, view.state, source => ctx.get(remarkCtx).parse(source))
+                    ? completeInlineMarkdown(lastEdit, view.state, source => ctx.get(remarkCtx).parse(source))
                       ?.setMeta("composition", lastEdit.getMeta("composition")) : null);
                 if (tr) view.dispatch(tr);
               }, 0);
@@ -980,8 +980,7 @@ export function MarkdownEditor(props: Props) {
               if (fence) return fence;
             }
           }
-          return (ctx.get(editorViewCtx).composing ? null : repairImageOpeningBracket(transaction, state, source => ctx.get(remarkCtx).parse(source)))
-            ?? completeInlineLink(transaction, state, source => ctx.get(remarkCtx).parse(source))
+          return (ctx.get(editorViewCtx).composing ? null : completeInlineMarkdown(transaction, state, source => ctx.get(remarkCtx).parse(source)))
             ?? repairInlineStrong(transaction, state, source => ctx.get(parserCtx)(source));
         },
       })))

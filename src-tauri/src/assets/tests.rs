@@ -275,7 +275,7 @@ async fn public_image_previews_cache_on_disk_without_creating_assets() {
 }
 
 #[tokio::test]
-async fn external_svg_badges_are_cached_and_imported_as_png() {
+async fn external_svg_with_scripts_and_embedded_resources_is_isolated_as_png() {
     let (folder, db, assets) = setup();
     let mut assets = assets.with_image_cache(&folder.path().join("image-cache"));
     let (listener, url) = image_origin(&mut assets).await;
@@ -322,6 +322,64 @@ async fn external_svg_badges_are_cached_and_imported_as_png() {
     let image = references.first().unwrap();
     assert!(image.starts_with("asset://"));
     assert_eq!(assets.read(&db, image).await.unwrap(), preview);
+}
+
+#[tokio::test]
+async fn animated_svg_survives_cache_import_export_and_all_upload_qualities() {
+    let (folder, db, assets) = setup();
+    let mut assets = assets.with_image_cache(&folder.path().join("image-cache"));
+    let (listener, url) = image_origin(&mut assets).await;
+    let url = url.replace(".png", ".svg");
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="228">
+        <style>.flow { animation: slide 1.4s linear infinite } @keyframes slide { from {stroke-dashoffset:24} to {stroke-dashoffset:0} }</style>
+        <path id="line" class="flow" d="M0 0L100 0" stroke="red" stroke-dasharray="6 6"/>
+        <use href="#line" y="20"><animate attributeName="opacity" values="0;1" dur="1s" repeatCount="indefinite"/></use>
+    </svg>"##;
+    let (preview, _) = tokio::join!(
+        assets.read(&db, &url),
+        serve_image_response(&listener, "200 OK", "Cache-Control: max-age=3600\r\n", svg),
+    );
+    assert_eq!(preview.unwrap(), svg);
+    drop(listener);
+    let local = assets.localize(&db, &url).await.unwrap();
+    let id = local.strip_prefix("asset://").unwrap();
+    assert_eq!(assets.read(&db, &local).await.unwrap(), svg);
+    let file = db.read(|conn| by_id(conn, id)).unwrap();
+    let name = db.read(|conn| assets.export_name(conn, &file)).unwrap();
+    assert!(name.ends_with(".svg"));
+    let snapshot = db.read(|conn| sync::snapshot(conn, id)).unwrap().unwrap();
+    assert_eq!(snapshot.relative().unwrap(), file.path);
+    assert_eq!(assets.read_export_file(&db, &file, &name).await.unwrap(), svg);
+    let thumbnail = assets.thumbnail(&db, id).await.unwrap();
+    assert_eq!(image_header(&thumbnail).unwrap().0, ImageFormat::Png);
+    assert_eq!(assets.read_canvas_original(&db, &local).await.unwrap(), svg);
+    assert_eq!(image_header(&assets.read_canvas(&db, &local).await.unwrap()).unwrap().0, ImageFormat::Png);
+    use upload_format::{Quality, UploadOptions};
+    for quality in [Quality::Original, Quality::High, Quality::Standard, Quality::Economy] {
+        let options = UploadOptions { quality, ..Default::default() };
+        let (format, bytes) = options.encode(svg.to_vec()).unwrap();
+        assert_eq!(format.to_mime_type(), "image/svg+xml");
+        assert_eq!(name_for_format(&name, format), name);
+        assert_eq!(bytes, svg);
+    }
+}
+
+#[test]
+fn active_or_external_svg_content_cannot_be_stored_or_uploaded_as_an_original() {
+    let (_folder, db, assets) = setup();
+    for element in [
+        r#"<script>alert(1)</script>"#,
+        r#"<rect onclick="alert(1)"/>"#,
+        r#"<image href="https://example.test/file.png"/>"#,
+        r#"<foreignObject><div xmlns="http://www.w3.org/1999/xhtml"/></foreignObject>"#,
+        r#"<animate attributeName="href" to="https://example.test/"/>"#,
+        r#"<style>@import "https://example.test/style.css";</style>"#,
+        r#"<path style="fill:url(https://example.test/color.svg)"/>"#,
+    ] {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="4">{element}</svg>"#);
+        assert_eq!(assets.import(&db, "image.svg", svg.as_bytes()).unwrap_err().code(), "IMAGE_FORMAT");
+        assert!(upload_format::UploadOptions::default().encode(svg.into_bytes()).is_err());
+    }
 }
 
 #[tokio::test]
@@ -785,7 +843,7 @@ async fn filling_a_placeholder_checks_live_references_and_leaves_the_body_intact
 }
 
 #[tokio::test]
-async fn imported_svg_fills_the_original_asset_as_a_readable_png() {
+async fn imported_svg_keeps_the_original_and_renders_a_bitmap_on_demand() {
     let (_folder, db, assets) = setup();
     let markdown = "![公众号图片](asset://svg-placeholder)";
     db.write(|tx| {
@@ -802,6 +860,9 @@ async fn imported_svg_fills_the_original_asset_as_a_readable_png() {
         "svg-placeholder"
     );
     let bytes = assets.read(&db, "asset://svg-placeholder").await.unwrap();
+    assert_eq!(bytes, svg);
+    assert_eq!(asset_header(&bytes).unwrap(), (AssetFormat::Svg, 1200, 540));
+    let bytes = remote_image::bitmap(bytes).unwrap();
     assert_eq!(image_header(&bytes).unwrap(), (ImageFormat::Png, 1200, 540));
     assert_eq!(
         image::load_from_memory(&bytes)

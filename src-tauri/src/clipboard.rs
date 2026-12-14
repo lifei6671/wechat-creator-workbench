@@ -126,6 +126,7 @@ fn embedded_image(src: &str) -> bool {
                     | "data:image/jpeg;base64"
                     | "data:image/gif;base64"
                     | "data:image/webp;base64"
+                    | "data:image/svg+xml;base64"
             )
     })
 }
