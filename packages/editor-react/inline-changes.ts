@@ -36,32 +36,42 @@ function repairImageOpeningBracket(step: ReplaceStep, transaction: Transaction, 
 
 export function completeInlineMarkdown(transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
   const [step] = transaction.steps;
-  if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep) || step.from !== step.to
+  const event = transaction.getMeta("uiEvent");
+  const paste = event === "paste" && !transaction.getMeta("plainText");
+  if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep)
     || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
-    || transaction.getMeta("uiEvent") || isHistoryTransaction(transaction)) return null;
+    || (!paste && (event || step.from !== step.to)) || isHistoryTransaction(transaction)) return null;
   const inserted = step.slice.content.firstChild?.text;
-  if (inserted === "[") return repairImageOpeningBracket(step, transaction, state, parse);
-  if (!inserted?.endsWith(")")) return null;
-  const point = state.selection.$from;
-  if (!state.selection.empty || !point.parent.isTextblock || point.parent.type.spec.code) return null;
+  if (!paste && inserted === "[") return repairImageOpeningBracket(step, transaction, state, parse);
+  if (!inserted || (!paste && !inserted.endsWith(")"))) return null;
+  const point = paste ? state.doc.resolve(step.from + inserted.length) : state.selection.$from;
+  if (!point.parent.isTextblock || point.parent.type.spec.code || (!paste && !state.selection.empty)) return null;
+  // A paste may fill either field of an existing [](), with the closing delimiter after the caret.
+  const limit = paste ? point.parent.content.size : point.parentOffset;
+  if (paste && (point.parentOffset === limit || point.parentOffset === inserted.length)) return null;
   let source = "";
   point.parent.forEach((node, offset) => {
-    if (offset >= point.parentOffset) return;
-    const text = node.isText ? node.text!.slice(0, point.parentOffset - offset)
-      : "\ufffc".repeat(Math.min(node.nodeSize, point.parentOffset - offset));
+    if (offset >= limit) return;
+    const text = node.isText ? node.text!.slice(0, limit - offset)
+      : "\ufffc".repeat(Math.min(node.nodeSize, limit - offset));
     source += node.marks.some(mark => mark.type.spec.code) ? "\ufffc".repeat(text.length) : text;
   });
-  const allowLink = inserted === ")" && transaction.getMeta("composition") == null;
+  const allowLink = paste || (inserted === ")" && transaction.getMeta("composition") == null);
   if (!source.includes("](") || (!allowLink && !source.includes("!["))) return null;
   let link: InlineSyntax | undefined;
   const visit = (node: InlineSyntax) => {
-    if (node.position?.end.offset === source.length && (node.type === "image"
-      || (allowLink && node.type === "link" && source[node.position.start.offset!] === "["))) link = node;
+    const start = node.position?.start.offset, end = node.position?.end.offset;
+    const matches = paste
+      ? start !== undefined && end !== undefined && start < point.parentOffset - inserted.length && end > point.parentOffset
+      : end === source.length;
+    if (matches && ((!paste && node.type === "image")
+      || (allowLink && node.type === "link" && source[start!] === "["))) link = node;
     else if (node.type !== "link") node.children?.forEach(visit);
   };
   visit(parse(source));
   if (!link) return null;
   const start = link.position!.start.offset!;
+  const end = link.position!.end.offset!;
   // An unfinished code span is still being typed; do not consume its contents.
   let backticks = 0;
   for (const match of source.slice(0, start).matchAll(/(\\*)(`+)/g)) {
@@ -71,9 +81,9 @@ export function completeInlineMarkdown(transaction: Transaction, state: EditorSt
   if (backticks) return null;
   const image = link.type === "image";
   const labelEnd = link.children?.at(-1)?.position?.end.offset ?? start;
-  if (!image && (labelEnd <= start + 1 || source.slice(labelEnd, labelEnd + 2) !== "](")) return null;
+  if (!image && (!link.url || labelEnd <= start + 1 || source.slice(labelEnd, labelEnd + 2) !== "](")) return null;
   let textOnly = true, literalSyntax = true;
-  point.parent.nodesBetween(start, point.parentOffset, (node, offset) => {
+  point.parent.nodesBetween(start, end, (node, offset) => {
     textOnly &&= node.isText && !node.marks.some(mark => mark.type.name === "link");
     if (offset < start + 1 || offset + node.nodeSize > labelEnd) {
       literalSyntax &&= !node.marks.some(mark => mark.type.spec.code);
@@ -85,8 +95,9 @@ export function completeInlineMarkdown(transaction: Transaction, state: EditorSt
   const size = labelEnd - start - 1;
   const mark = state.schema.marks.link.create({ href: link.url!, title: link.title ?? null });
   // Keep the label's existing marks: typing ** may have already made it bold.
-  const tr = state.tr.delete(point.start() + labelEnd, point.pos).delete(from, from + 1)
+  const tr = state.tr.delete(point.start() + labelEnd, point.start() + end).delete(from, from + 1)
     .addMark(from, from + size, mark);
+  if (paste && (!state.selection.empty || state.selection.from !== point.pos)) return tr;
   return tr.setSelection(TextSelection.create(tr.doc, from + size))
     .setStoredMarks(state.storedMarks ?? point.marks());
 }

@@ -78,6 +78,69 @@ it.each([
   } finally { m.dispose(); }
 });
 
+it.each([true, false])("completes a link only after both fields are pasted (label first=%s)", async labelFirst => {
+  const m = await mount("");
+  const url = "https://example.test/a_(b)?x=1&y=2";
+  const paste = async (position: number, text: string) => {
+    m.view.dispatch(closeHistory(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, position))));
+    m.handle.clipboard("paste", { read: async () => text, write: vi.fn(), onError: error => { throw error; } });
+    await m.handle.pendingEdits();
+  };
+  try {
+    type(m.view, "前[]()后");
+    if (labelFirst) await paste(3, "标题");
+    else await paste(5, url);
+    const incomplete = m.view.state.doc;
+    expect(m.container.querySelector("a")).toBeNull();
+    if (labelFirst) await paste(7, url);
+    else await paste(3, "标题");
+    expect(m.container.querySelector("a")?.getAttribute("href")).toBe(url);
+    expect(m.view.state.doc.textContent).toBe("前标题后");
+    m.handle.command("undo");
+    expect(m.view.state.doc.eq(incomplete)).toBe(true);
+    m.handle.command("redo");
+    type(m.view, "续");
+    expect(m.view.state.doc.textContent).toBe("前标题续后");
+    expect(m.container.querySelector("a")?.textContent).toBe("标题");
+  } finally { m.dispose(); }
+});
+
+it("completes a typed label at the original paste location without moving a later caret", async () => {
+  const m = await mount("");
+  try {
+    type(m.view, "[**标题**]()后文");
+    expect(m.view.state.doc.textContent).toBe("[标题]()后文");
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, 6)));
+    m.handle.clipboard("paste", { read: async () => "https://example.test/article", write: vi.fn(), onError: error => { throw error; } });
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.atEnd(m.view.state.doc)));
+    await m.handle.pendingEdits();
+    expect(m.container.querySelector("a strong, strong a")?.textContent).toBe("标题");
+    type(m.view, "续");
+    expect(m.view.state.doc.textContent).toBe("标题后文续");
+  } finally { m.dispose(); }
+});
+
+it.each([
+  ["裸网址：|", false],
+  ["[标题](|)", true],
+  ["[标题](|", false],
+  ["\\[标题](|)", false],
+  ["`[示例](|)", false],
+  ["![图片](|)后文", false],
+  ["[标题](https://example.test/other) 网址：|。", false],
+] as const)("keeps literal text when pasting into %s (plain=%s)", async (source, plain) => {
+  const m = await mount("");
+  const url = "https://example.test/article";
+  try {
+    m.view.dispatch(m.view.state.tr.insertText(source.replace("|", "")));
+    m.view.dispatch(m.view.state.tr.setSelection(TextSelection.create(m.view.state.doc, source.indexOf("|") + 1)));
+    m.handle.clipboard("paste", { read: async () => url, write: vi.fn(), onError: error => { throw error; } }, undefined, plain);
+    await m.handle.pendingEdits();
+    expect(m.view.state.doc.textContent).toBe(source.replace("|", url));
+    expect(m.container.querySelector("a")).toBeNull();
+  } finally { m.dispose(); }
+});
+
 it("keeps inline formula positions intact before a newly completed link", async () => {
   const m = await mount("$x^2$ 前文");
   try {

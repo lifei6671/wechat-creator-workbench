@@ -8,7 +8,7 @@ import { DOMParser, DOMSerializer, Fragment, Slice, type Node as ProseNode } fro
 import { AllSelection, NodeSelection, Plugin, PluginKey, Selection, TextSelection, type EditorState, type Transaction } from "@milkdown/kit/prose/state";
 import { cellAround, CellSelection, isInTable } from "@milkdown/kit/prose/tables";
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
-import { Transform } from "@milkdown/kit/prose/transform";
+import { AddMarkStep, Transform } from "@milkdown/kit/prose/transform";
 import { $prose, $useKeymap, $view } from "@milkdown/kit/utils";
 import { DomTooltips, Tooltip } from "../ui-react/Tooltip";
 import DOMPurify from "dompurify";
@@ -970,7 +970,16 @@ export function MarkdownEditor(props: Props) {
       .use($prose(ctx => new Plugin({
         appendTransaction(transactions, _old, state) {
           const transaction = transactions.at(-1);
-          if (!transaction || isHistoryTransaction(transaction)) return null;
+          if (!transaction) return null;
+          if (isHistoryTransaction(transaction)) {
+            // History restores the link, but not the stored marks for typing after it.
+            const last = transaction.steps.at(-1);
+            if (last instanceof AddMarkStep && last.mark.type.name === "link"
+              && state.selection.empty && state.selection.from === last.to) {
+              return state.tr.removeStoredMark(last.mark);
+            }
+            return null;
+          }
           if (transaction.docChanged && !transaction.getMeta(documentLayout)) {
             const changes = [...fenceComposition, ...transactions];
             fenceComposition = [];
@@ -1473,7 +1482,7 @@ export function MarkdownEditor(props: Props) {
               if (!plainText && io.localizeImage) tr.mapping.maps[0]?.forEach((_oldFrom, _oldTo, start, end) => {
                 if (start < end) images.push(...pastedImages(tr.doc, start, end));
               });
-              view.dispatch(tr.setMeta("uiEvent", "paste"));
+              view.dispatch(tr.setMeta("uiEvent", "paste").setMeta("plainText", plainText));
               if (io.localizeImage) localizeImages(view, images, io.localizeImage, io.onError, tr.doc);
             }, io.onError, { pasteOffset: asText ? undefined : 0 });
             return true;
