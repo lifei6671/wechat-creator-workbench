@@ -102,6 +102,7 @@
     "allow-sync-generate-secret",
     "allow-sync-run",
     "allow-sync-activity",
+    "allow-sync-prepare-apply",
     "allow-sync-apply",
     "allow-sync-rebuild-stage",
     "allow-sync-rebuild-apply",

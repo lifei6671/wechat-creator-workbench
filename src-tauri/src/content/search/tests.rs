@@ -463,3 +463,112 @@ fn background_rebuild_benchmark() {
         );
     }
 }
+
+fn pending_count(db: &Workspace) -> i64 {
+    db.read(|conn| Ok(conn.query_row("SELECT count(*) FROM pending_search", [], |r| r.get(0))?)).unwrap()
+}
+
+fn autosave(db: &Workspace, id: &str, text: &str) {
+    let mut entry = db.get_entry(id).unwrap();
+    entry.fields.content_md = text.into();
+    db.save_entry(id, entry.version, entry.fields, SaveMode::Auto).unwrap();
+}
+
+fn check_literal_index(db: &Workspace) {
+    db.maintenance(|tx| {
+        tx.execute("INSERT INTO entries_fts(entries_fts,rank) VALUES('integrity-check',1)", [])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn automatic_edits_coalesce_and_immediate_search_uses_latest_text() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Workspace::open(&root.path().join("draft.db")).unwrap();
+    let id = add(&db, "draft", "originalphrase").row.id;
+    db.begin_exit();
+    autosave(&db, &id, "intermediate");
+    autosave(&db, &id, "latestphrase 公众号\n排版技巧");
+    assert_eq!(pending_count(&db), 1);
+    db.read(|conn| {
+        assert_eq!(conn.query_row("SELECT old_body FROM pending_search", [], |r| r.get::<_, String>(0))?, "originalphrase");
+        Ok(())
+    }).unwrap();
+    assert_eq!(find(&db, "公众号排版").items[0].id, id);
+    assert_eq!(pending_count(&db), 0);
+    assert_eq!(find(&db, "content:latestphrase").items[0].id, id);
+    assert!(find(&db, "content:originalphrase").items.is_empty());
+    check_literal_index(&db);
+}
+
+#[test]
+fn unfinished_edits_survive_reopen_and_drain_without_a_new_save() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("draft.db");
+    let db = Workspace::open(&path).unwrap();
+    let id = add(&db, "draft", "previous").row.id;
+    db.begin_exit();
+    autosave(&db, &id, "persisted");
+    assert_eq!(pending_count(&db), 1);
+    db.close_for_restore(|| Ok(())).unwrap();
+    let db = Workspace::open_existing(&path).unwrap();
+    let start = std::time::Instant::now();
+    while pending_count(&db) != 0 {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(find(&db, "content:persisted").items[0].id, id);
+    check_literal_index(&db);
+}
+
+#[test]
+fn deleting_pending_edits_removes_original_postings_and_rollback_preserves_them() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Workspace::open(&root.path().join("draft.db")).unwrap();
+    let id = add(&db, "draft", "originalphrase").row.id;
+    db.begin_exit();
+    autosave(&db, &id, "replacement");
+    assert!(db.maintenance::<()>(|tx| {
+        tx.execute("DELETE FROM entries WHERE id=?1", [&id])?;
+        Err(crate::db::AppError::invalid("rollback"))
+    }).is_err());
+    assert_eq!(pending_count(&db), 1);
+    db.maintenance(|tx| {
+        tx.execute("DELETE FROM entries WHERE id=?1", [&id])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(pending_count(&db), 0);
+    check_literal_index(&db);
+}
+
+#[test]
+fn foreground_reads_use_one_committed_snapshot_during_a_writer_and_after_cancel_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Workspace::open(&root.path().join("reader.db")).unwrap();
+    let id = add(&db, "published snapshot", "unchanged").row.id;
+    db.begin_exit();
+    db.cancel_exit();
+    std::thread::scope(|scope| {
+        let (ready, start) = std::sync::mpsc::channel();
+        let (stop, release) = std::sync::mpsc::channel();
+        let writer = &db;
+        let handle = scope.spawn(move || {
+            writer.write(|tx| {
+                tx.execute("UPDATE entries SET title='next snapshot'", [])?;
+                ready.send(()).unwrap();
+                release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(())
+            }).unwrap();
+        });
+        start.recv().unwrap();
+        assert_eq!(db.get_entry(&id).unwrap().row.title, "published snapshot");
+        assert_eq!(db.entries(Filter::default()).unwrap().items[0].title, "published snapshot");
+        db.library().unwrap();
+        stop.send(()).unwrap();
+        handle.join().unwrap();
+    });
+    assert_eq!(db.get_entry(&id).unwrap().row.title, "next snapshot");
+    db.begin_exit();
+    db.close_for_restore(|| Ok(())).unwrap();
+    assert!(db.get_entry(&id).is_err());
+}

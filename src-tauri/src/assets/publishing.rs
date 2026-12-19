@@ -11,7 +11,7 @@ use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn wechat_graphics(markdown: String) -> Vec<super::references::DerivedSource> {
     super::references::derived_sources(&markdown)
 }

@@ -13,7 +13,7 @@ pub(crate) mod s3;
 mod session;
 mod tasks;
 pub(crate) use tasks::restore as restore_for_read;
-pub(crate) use tasks::restore_references;
+pub(crate) use tasks::{prepare_restore_tracking, restore_changed_references};
 
 pub(crate) fn prepare_connection(conn: &Connection) -> Result<()> {
     session::prepare(conn)?;
@@ -164,6 +164,7 @@ impl super::Assets {
                 let assets = app.state::<super::Assets>();
                 let _versions = assets.version_gate.lock().await;
                 let worker_app = app.clone();
+                let started = std::time::Instant::now();
                 let result = tauri::async_runtime::spawn_blocking(move || {
                     let app = worker_app;
                     let db = app.state::<Workspace>();
@@ -181,6 +182,7 @@ impl super::Assets {
                         eprintln!("public image version cleanup: {error}");
                     }
                 }
+                eprintln!("image version cleanup elapsed={}ms", started.elapsed().as_millis());
                 match result {
                     Ok(Err(error)) if error.code() == "EXIT_PENDING" => {}
                     Ok(Err(error)) => eprintln!("image version cleanup: {error}"),
@@ -198,24 +200,47 @@ impl super::Assets {
         db.read(|conn| {
             let mut preview=scan(conn,crate::db::now())?;
             let remote=scan_remote(conn,crate::db::now())?;
-            let mut public=Vec::new();
-            for file in preview.files.clone() {
-                let mut query=conn.prepare("SELECT id,state,due_at,expires_at,error,bytes FROM image_public_copies WHERE sha256=?1 ORDER BY id")?;
-                for copy in query.query_map([&file.sha256],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,i64>(5)?)))? {
-                    let (id,state,due,expires,error,bytes)=copy?;
-                    let mut row=remote.files.iter().find(|f|f.sha256==file.sha256).cloned().expect("same version scan");
-                    row.copy_id=Some(id);row.location="s3".into();row.bytes=bytes;
-                    if state=="legacy" {row.reasons.insert(Protection::Public);}
-                    row.state=Some(match state.as_str(){"deleting"|"restoring"=>"copying","superseded"=>"restored","removed"=>"removed","expired"=>"expired",_=>state.as_str()}.to_owned());
-                    row.due_at=due;row.expires_at=expires;row.error=error;public.push(row);
-                }
-                let mut query=conn.prepare("SELECT payload_json FROM image_gc_remote WHERE sha256=?1 AND payload_json->>'$.current'=1 AND payload_json->>'$.backend'='private'")?;
-                for payload in query.query_map([&file.sha256],|r|r.get::<_,String>(0))? {
-                    let data:serde_json::Value=serde_json::from_str(&payload?).map_err(|e|crate::db::AppError::new("ASSET_REFERENCES",e.to_string()))?;
-                    if let Some(error)=data["job"]["error"].as_str() && let Some(local)=preview.files.iter_mut().find(|f|f.sha256==file.sha256) {local.error=Some(error.to_owned());}
+            let mut errors = conn.prepare(
+                "SELECT sha256,payload_json->>'$.job.error' FROM image_gc_remote
+                 WHERE payload_json->>'$.current'=1 AND payload_json->>'$.backend'='private'
+                   AND json_type(payload_json,'$.job.error')='text'",
+            )?;
+            let errors = errors.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            for file in &mut preview.files {
+                if let Some(error) = errors.get(&file.sha256) {
+                    file.error = Some(error.clone());
                 }
             }
-            preview.files.extend(public);
+            let remote_files = remote.files.into_iter()
+                .map(|file| (file.sha256.clone(), file)).collect::<BTreeMap<_, _>>();
+            // Local scan results are sorted by hash. Preserve that order and
+            // the per-hash copy order in the preview revision.
+            let mut copies = conn.prepare(
+                "SELECT sha256,id,state,due_at,expires_at,error,bytes
+                 FROM image_public_copies ORDER BY sha256,id",
+            )?;
+            let mut copies = copies.query([])?;
+            while let Some(copy) = copies.next()? {
+                let hash: String = copy.get(0)?;
+                let Some(mut row) = remote_files.get(&hash).cloned() else { continue };
+                let state: String = copy.get(2)?;
+                row.copy_id = Some(copy.get(1)?);
+                row.location = "s3".into();
+                row.bytes = copy.get(6)?;
+                if state == "legacy" {
+                    row.reasons.insert(Protection::Public);
+                }
+                row.state = Some(match state.as_str() {
+                    "deleting" | "restoring" => "copying".into(),
+                    "superseded" => "restored".into(),
+                    _ => state,
+                });
+                row.due_at = copy.get(3)?;
+                row.expires_at = copy.get(4)?;
+                row.error = copy.get(5)?;
+                preview.files.push(row);
+            }
             preview.revision=hex::encode(Sha256::digest(serde_json::to_vec(&preview.files).map_err(|e|crate::db::AppError::new("ASSET_REFERENCES",e.to_string()))?));
             Ok(preview)
         })
@@ -547,17 +572,21 @@ fn scan_mode(conn: &Connection, timestamp: i64, remote: bool) -> Result<Preview>
             }
         }
     }
-    let mut files: Vec<_> = grouped.into_values().collect();
-    for file in &mut files {
-        use rusqlite::OptionalExtension;
-        let job = conn.query_row("SELECT state,due_at,expires_at,error FROM image_version_cleanup WHERE sha256=?1 ORDER BY created_at DESC,id DESC LIMIT 1",[&file.sha256],|row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,Option<i64>>(2)?,row.get::<_,Option<String>>(3)?))).optional()?;
-        if let Some((state, due, expires, error)) = job {
-            file.state = Some(state);
-            file.due_at = Some(due);
-            file.expires_at = expires;
-            file.error = error;
+    let mut jobs = conn.prepare(
+        "SELECT sha256,state,due_at,expires_at,error FROM image_version_cleanup
+         ORDER BY sha256,created_at DESC,id DESC",
+    )?;
+    let mut jobs = jobs.query([])?;
+    while let Some(job) = jobs.next()? {
+        let hash: String = job.get(0)?;
+        if let Some(file) = grouped.get_mut(&hash) && file.state.is_none() {
+            file.state = Some(job.get(1)?);
+            file.due_at = Some(job.get(2)?);
+            file.expires_at = job.get(3)?;
+            file.error = job.get(4)?;
         }
     }
+    let files: Vec<_> = grouped.into_values().collect();
     let reclaimable_bytes = files
         .iter()
         .filter(|f| f.reasons.is_empty())

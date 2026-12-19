@@ -57,7 +57,7 @@ fn view(db: &Workspace, service: &ReviewService) -> Result<SettingsView> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn review_settings(
     db: State<'_, Workspace>,
     service: State<'_, ReviewService>,
@@ -65,7 +65,7 @@ pub fn review_settings(
     view(&db, &service)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn review_save_settings(
     db: State<'_, Workspace>,
     service: State<'_, ReviewService>,

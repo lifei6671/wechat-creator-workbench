@@ -21,6 +21,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub struct AiService {
     client: Client,
     loopback_client: Client,
+    settings_write: Mutex<()>,
     running: Mutex<HashMap<String, CancellationToken>>,
     finished: Notify,
 }
@@ -533,6 +534,7 @@ impl AiService {
         Ok(Self {
             client,
             loopback_client,
+            settings_write: Mutex::new(()),
             running: Mutex::new(HashMap::new()),
             finished: Notify::new(),
         })
@@ -895,7 +897,7 @@ pub fn ai_cancel(ai: State<'_, AiService>, id: String) {
     ai.cancel(&id);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_jobs(db: State<'_, Workspace>) -> Result<Vec<AiJob>> {
     db.read(|conn| {
         let mut statement = conn.prepare(

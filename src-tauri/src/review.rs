@@ -268,7 +268,7 @@ pub async fn review_test_connection(
         .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn review_usage(
     db: State<'_, Workspace>,
     service: State<'_, ReviewService>,
@@ -277,7 +277,7 @@ pub fn review_usage(
     cache::usage(&cache::open(&directory)?, now())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn review_cache_list(
     db: State<'_, Workspace>,
     service: State<'_, ReviewService>,
@@ -287,7 +287,7 @@ pub fn review_cache_list(
     cache::list(&cache::open(&directory)?, &entry_id, now())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn review_cache_delete(
     db: State<'_, Workspace>,
     service: State<'_, ReviewService>,
@@ -302,7 +302,7 @@ pub fn review_cache_delete(
     cache::delete(&mut cache::open(&directory)?, &entry_id, Some(&id))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn review_clear_cache(
     db: State<'_, Workspace>,
     service: State<'_, ReviewService>,

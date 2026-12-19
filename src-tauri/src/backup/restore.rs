@@ -241,6 +241,7 @@ pub(super) fn prepare_file(path: &Path, pending: &PendingRestore) -> Result<()> 
             }
         }
         tx.execute("DELETE FROM image_gc_remote",[])?;
+        tx.execute("DELETE FROM app_settings WHERE key='sync-image-catalog-v1'",[])?;
         tx.execute("DELETE FROM image_gc_barriers",[])?;
         tx.execute("UPDATE app_settings SET value='false' WHERE key LIKE 'asset-backup-state:%'",[])?;
         tx.execute("UPDATE backup_asset_manifests SET status='unverified'",[])?;
@@ -277,7 +278,8 @@ pub(super) fn prepare_file(path: &Path, pending: &PendingRestore) -> Result<()> 
             rusqlite::params![crate::db::id(), pending.name, now()])?;
         Ok(())
     })?;
-    db.read(checkpoint)?;
+    db.begin_exit();
+    db.close_for_restore(|| Ok(()))?;
     drop(db);
 
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;

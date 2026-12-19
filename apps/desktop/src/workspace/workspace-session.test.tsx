@@ -87,6 +87,7 @@ beforeEach(() => {
   vi.spyOn(desktop, "mcpStatus").mockResolvedValue({ running: false, config: { enabled: false, port: 8787, permission: "read" }, error: null });
   vi.spyOn(desktop, "restoreNotice").mockResolvedValue(null);
   vi.spyOn(desktop, "syncActivity").mockResolvedValue(null);
+  vi.spyOn(desktop, "syncPrepareApply").mockResolvedValue(true);
   vi.spyOn(desktop, "syncStatus").mockResolvedValue(null);
   vi.spyOn(desktop, "syncWake").mockResolvedValue();
   for (const event of ["onExit", "onHistory", "onHideRequested", "onSyncStatusChanged", "onWorkspaceChanged", "onTrashEmptied", "onAssetsChanged", "onBackupProgress", "onMcpStatusChanged"] as const) {
@@ -589,9 +590,12 @@ it("closes permanently removed tabs when the background trash cleaner reports th
   vi.spyOn(desktop, "onTrashEmptied").mockImplementation(async callback => { cleaned = callback; return () => {}; });
   flushSync(() => root.render(<DesktopShell />));
   await vi.waitFor(() => expect(openTabs()).toEqual(["old", "keep"]));
+  vi.mocked(desktop.library).mockClear();
   flushSync(() => cleaned(["old"]));
+  for (let i = 0; i < 40; i++) flushSync(() => cleaned(["deleted-" + i]));
   await vi.waitFor(() => expect(openTabs()).toEqual(["keep"]));
   expect(container.querySelector('[role="tab"][aria-selected=true]')?.id).toBe("tab-keep");
+  await vi.waitFor(() => expect(desktop.library).toHaveBeenCalledOnce());
 });
 
 const webClipping = `---
@@ -1191,6 +1195,74 @@ it("updates MCP dots from native events, exposes read errors and recovers", asyn
   expect(indicator().querySelector(".status-dot")?.getAttribute("data-state")).toBe("error");
   flushSync(() => indicator().click());
   await vi.waitFor(() => expect(document.querySelector('.settings-nav-item[aria-current="location"]')?.textContent).toBe("MCP 服务"));
+});
+
+it("retries manual replay once outside the editor lock and retains the merge archive", async () => {
+  let incoming = false;
+  vi.mocked(desktop.syncStatus).mockResolvedValue({
+    url: "https://sync.example.test", deviceId: "local", instanceId: "instance", epoch: "epoch", paused: false,
+  });
+  vi.mocked(desktop.syncActivity).mockImplementation(async () => ({
+    hasLocalContent: true, initialized: false, pending: false, incoming, issues: 0,
+    phase: "idle", error: null, lastExchangeAt: 1,
+  }));
+  vi.spyOn(desktop, "syncDevices").mockResolvedValue({ currentDeviceId: "local", devices: [] });
+  vi.spyOn(desktop, "syncConflicts").mockResolvedValue([]);
+  const exchange = vi.spyOn(desktop, "syncRun").mockImplementation(async () => { incoming = true; });
+  const apply = vi.spyOn(desktop, "syncApply").mockRejectedValueOnce({ code: "SYNC_BUSY" })
+    .mockImplementation(async () => {
+      incoming = false;
+      return { changedEntries: [], changedCollections: [], mergeArchive: "merge.zip" };
+    });
+  flushSync(() => root.render(<Theme><DesktopShell /></Theme>));
+  await vi.waitFor(() => expect(container.querySelector(".status-sync")).not.toBeNull());
+  flushSync(() => container.querySelector<HTMLButtonElement>(".status-sync")!.click());
+  const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>(".sync-settings button")]
+    .find(item => item.textContent === text);
+  await vi.waitFor(() => expect(button("立即同步")).toBeDefined());
+  flushSync(() => button("立即同步")!.click());
+  await vi.waitFor(() => expect(button("打开恢复副本位置")).toBeDefined());
+  expect(exchange).toHaveBeenCalledOnce();
+  expect(desktop.syncPrepareApply).toHaveBeenCalledTimes(2);
+  expect(apply).toHaveBeenCalledTimes(2);
+});
+
+it("keeps editing available during automatic archive preparation and rechecks focus before replay", async () => {
+  let changed!: () => void;
+  let finish!: (ready: boolean) => void;
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  vi.mocked(desktop.onSyncStatusChanged).mockImplementation(async fn => { changed = fn; return () => {}; });
+  vi.mocked(desktop.syncPrepareApply).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const apply = vi.spyOn(desktop, "syncApply").mockResolvedValue({ changedEntries: [], changedCollections: [] });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(desktop.syncActivity).toHaveBeenCalled());
+  vi.mocked(desktop.syncActivity).mockResolvedValue({
+    hasLocalContent: true, initialized: false, pending: true, incoming: true, issues: 0,
+    phase: "idle", error: null, lastExchangeAt: 1,
+  });
+  changed();
+  await vi.waitFor(() => expect(desktop.syncPrepareApply).toHaveBeenCalledWith(true));
+  const input = document.createElement("textarea");
+  container.append(input);
+  input.focus();
+  finish(true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(apply).not.toHaveBeenCalled();
+  input.remove();
+  changed();
+  await vi.waitFor(() => expect(apply).toHaveBeenCalledOnce());
+});
+
+it("only refreshes the storage target for configuration changes", async () => {
+  let changed!: Parameters<typeof desktop.onAssetsChanged>[0];
+  vi.mocked(desktop.onAssetsChanged).mockImplementation(async fn => { changed = fn; return () => {}; });
+  flushSync(() => root.render(<DesktopShell />));
+  await vi.waitFor(() => expect(desktop.imageStorageTarget).toHaveBeenCalledOnce());
+  changed("upload");
+  changed();
+  expect(desktop.imageStorageTarget).toHaveBeenCalledOnce();
+  changed("storage");
+  expect(desktop.imageStorageTarget).toHaveBeenCalledTimes(2);
 });
 
 it("updates the status bar through sync phases and opens sync settings from it", async () => {

@@ -142,7 +142,10 @@ pub(crate) fn import_remote(conn: &rusqlite::Connection, copy: &Value, job: &Val
         }
     };
     let string = |field: &str| copy[field].as_str().ok_or_else(protocol);
-    conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,object_version,state,remote,due_at,expires_at,job_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET job_id=COALESCE(excluded.job_id,job_id),expires_at=COALESCE(excluded.expires_at,expires_at),state=CASE WHEN excluded.state='uploading' AND image_public_copies.state='live' AND EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id) THEN image_public_copies.state ELSE excluded.state END",
+    conn.execute("INSERT INTO image_public_copies(id,sha256,profile_id,scope,object_key,generation,content_sha256,bytes,public_url,object_version,state,remote,due_at,expires_at,job_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET job_id=COALESCE(excluded.job_id,job_id),expires_at=COALESCE(excluded.expires_at,expires_at),state=CASE WHEN excluded.state='uploading' AND image_public_copies.state='live' AND EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id) THEN image_public_copies.state ELSE excluded.state END
+        WHERE (excluded.job_id IS NOT NULL AND job_id IS NOT excluded.job_id)
+           OR (excluded.expires_at IS NOT NULL AND expires_at IS NOT excluded.expires_at)
+           OR state IS NOT CASE WHEN excluded.state='uploading' AND image_public_copies.state='live' AND EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id) THEN image_public_copies.state ELSE excluded.state END",
         params![string("id")?,string("sha256")?,profile.id,string("scope")?,string("key")?,string("generation")?,string("contentSha256")?,copy["bytes"].as_i64().ok_or_else(protocol)?,url,copy["version"].as_str(),state,copy["dueAt"].as_i64(),job["expires_at"].as_i64(),job["id"].as_str()])?;
     if state == "uploading" {
         conn.execute("INSERT OR IGNORE INTO asset_locations(sha256,storage_profile_id,object_key,public_url,content_sha256) VALUES(?1,?2,?3,?4,?5)",params![string("sha256")?,profile.id,string("key")?,url,string("contentSha256")?])?;
@@ -151,7 +154,7 @@ pub(crate) fn import_remote(conn: &rusqlite::Connection, copy: &Value, job: &Val
         conn.execute("INSERT INTO asset_locations(sha256,storage_profile_id,object_key,public_url,uploaded_at,content_sha256) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(sha256,storage_profile_id) DO UPDATE SET object_key=excluded.object_key,public_url=excluded.public_url,uploaded_at=excluded.uploaded_at,deleted_at=NULL,content_sha256=excluded.content_sha256 WHERE asset_locations.deleted_at IS NOT NULL",
             params![string("sha256")?,profile.id,string("key")?,url,now(),string("contentSha256")?])?;
     } else if state != "uploading" {
-        conn.execute("UPDATE asset_locations SET deleted_at=?3 WHERE sha256=?1 AND storage_profile_id=?2 AND object_key=?4",params![string("sha256")?,profile.id,now(),string("key")?])?;
+        conn.execute("UPDATE asset_locations SET deleted_at=?3 WHERE sha256=?1 AND storage_profile_id=?2 AND object_key=?4 AND deleted_at IS NULL",params![string("sha256")?,profile.id,now(),string("key")?])?;
     }
     conn.execute("INSERT OR IGNORE INTO asset_urls SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM asset_locations WHERE sha256=?2 AND storage_profile_id=?3)",params![url,string("sha256")?,profile.id])?;
     Ok(())

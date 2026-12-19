@@ -473,7 +473,8 @@ export function MarkdownPreview({ title, markdown, themeId, revision, githubRepo
   useLayoutEffect(() => { updateAppearance(); }, [appearance]);
 
   useEffect(() => {
-    const listener = desktop.onAssetsChanged(() => {
+    const listener = desktop.onAssetsChanged(change => {
+      if (change === "upload") return;
       let refresh = false;
       for (const [url, item] of resources.current) {
         if (item.failed) { resources.current.delete(url); refresh = true; }
@@ -547,8 +548,16 @@ export function MarkdownPreview({ title, markdown, themeId, revision, githubRepo
       setReady(true);
     });
     // Paint the loading state before the renderer starts synchronous work.
-    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(render); });
-    return () => { cancelAnimationFrame(frame); alive = false; controller.abort(); };
+    let frame = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (displayed.current) timer = setTimeout(render, 150);
+    else frame = requestAnimationFrame(() => { frame = requestAnimationFrame(render); });
+    return () => {
+      clearTimeout(timer);
+      cancelAnimationFrame(frame);
+      alive = false;
+      controller.abort();
+    };
   }, [deferred, assetRevision, projectLinks]);
 
   return <div className="preview-device">

@@ -662,7 +662,7 @@ pub struct ConnectionInfo {
     access_key: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_connection_info(db: State<'_, Workspace>) -> Result<ConnectionInfo> {
     let binding = Binding::read(&db)?.ok_or_else(|| AppError::invalid("请先连接同步服务"))?;
     let access_key = Credential::read(&binding.key(&db)?)?

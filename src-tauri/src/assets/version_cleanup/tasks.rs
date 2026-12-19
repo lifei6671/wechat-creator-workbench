@@ -147,14 +147,53 @@ pub(crate) fn restore(conn: &Connection, root: &Path, hash: &str) -> Result<bool
     Ok(true)
 }
 
-pub(crate) fn restore_references(conn: &Connection, root: &Path) -> Result<()> {
+// Reuse the same local reference revision as cloud planning. The extra inputs to
+// SYNCED_HASHES are connection-local invalidators, not changes to the cloud plan.
+pub(crate) fn prepare_restore_tracking(conn: &Connection) -> Result<()> {
+    conn.execute_batch("CREATE TEMP TABLE restore_stamp(revision INTEGER, pins INTEGER);")?;
+    for table in ["sync_binding", "sync_revisions", "image_gc_remote"] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER restore_{table}_{event} AFTER {event} ON main.{table}
+                 BEGIN DELETE FROM restore_stamp; END;"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn restore_changed_references(conn: &Connection, root: &Path) -> Result<()> {
+    let unchanged = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM restore_stamp s JOIN sync_plan_meta m
+         ON m.local_revision=s.revision WHERE s.pins=image_session_size())",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    if unchanged {
+        return Ok(());
+    }
+    // The stamp rolls back with the user's write. If restoring changes any
+    // protected state, the next write must evaluate the new revision again.
+    conn.execute_batch("DELETE FROM restore_stamp;
+        INSERT INTO restore_stamp SELECT local_revision,image_session_size() FROM sync_plan_meta;")?;
+    restore_references(conn, root)
+}
+
+fn restore_references(conn: &Connection, root: &Path) -> Result<()> {
     conn.execute("INSERT OR IGNORE INTO asset_public_protection SELECT DISTINCT sha256,?1 FROM image_public_copies WHERE remote=0 AND EXISTS(SELECT 1 FROM sync_binding) AND NOT EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id)",[now()])?;
     conn.execute("UPDATE image_public_copies SET state='legacy' WHERE remote=0 AND state IN ('uploading','live','waiting') AND EXISTS(SELECT 1 FROM sync_binding) AND NOT EXISTS(SELECT 1 FROM image_public_registration p WHERE p.copy_id=image_public_copies.id)",[])?;
-    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM image_version_cleanup WHERE state IN ('copying','removed','failed','expired'))",[],|row|row.get::<_,bool>(0))? {
+    let mut candidates = conn.prepare(
+        "SELECT DISTINCT sha256 FROM image_version_cleanup WHERE state IN ('copying','removed','failed','expired')",
+    )?;
+    let candidates = candidates.query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    if candidates.is_empty() {
         return Ok(());
     }
     let files = scan(conn, now())?.files;
     for file in files {
+        if !candidates.contains(&file.sha256) {
+            continue;
+        }
         if file
             .reasons
             .iter()
@@ -184,7 +223,7 @@ pub(crate) fn restore_references(conn: &Connection, root: &Path) -> Result<()> {
             }
             // An unresolved recovery draft must remain durable even when its image cannot be restored.
             // The same reference is rejected if submitted to normal content or an external output.
-            conn.execute("UPDATE image_version_cleanup SET error=?2 WHERE sha256=?1 AND state IN ('failed','removed','expired')",params![file.sha256,error.to_string()])?;
+            conn.execute("UPDATE image_version_cleanup SET error=?2 WHERE sha256=?1 AND error IS NOT ?2 AND state IN ('failed','removed','expired')",params![file.sha256,error.to_string()])?;
         }
     }
     Ok(())

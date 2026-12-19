@@ -905,7 +905,13 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
             .unwrap()
     }
     trace(&url).await;
+    // A fresh client must revalidate the disk snapshot before publishing it.
+    let sync = super::super::SyncConnection::new().unwrap();
+    let remote = Remote::open(&db, &sync).await.unwrap();
+    assert_eq!(verified_revision(&db, &remote).unwrap(), None);
+    trace(&url).await;
     super::super::run(&db, &assets, &sync).await.unwrap();
+    assert!(verified_revision(&db, &remote).unwrap().is_some());
     assert_eq!(requests(&url).await, idle);
     let unchanged = trace(&url).await;
     let conditional = unchanged
@@ -929,6 +935,7 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
         0
     );
     for status in [429, 500] {
+        let sync = super::super::SyncConnection::new().unwrap();
         reqwest::get(format!("{url}__test/gc-fail?status={status}"))
             .await
             .unwrap()
@@ -947,6 +954,7 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
                 .iter()
                 .any(|request| request["status"] == status)
         );
+        assert!(sync.image_gc_feed.lock().unwrap().is_none());
         db.set_setting("gc-outage-local-save", &status).unwrap();
         assert_eq!(
             db.setting::<i32>("gc-outage-local-save").unwrap(),
@@ -1010,8 +1018,10 @@ async fn sync_reuses_one_gc_feed_and_defers_changed_or_stale_rounds() {
     assets
         .import_canvas(&db, "Second cache source", second_png.get_ref())
         .unwrap();
+    let sync = super::super::SyncConnection::new().unwrap();
     super::super::run(&db, &assets, &sync).await.unwrap();
     requests(&url).await;
+    let sync = super::super::SyncConnection::new().unwrap();
     super::super::run(&db, &assets, &sync).await.unwrap();
     requests(&url).await;
     let delta = sync

@@ -472,12 +472,32 @@ export function DesktopShell() {
     }
   }
 
+  function syncGateBusy(error: unknown) {
+    return typeof error === "object" && error !== null && "code" in error && error.code === "SYNC_BUSY";
+  }
+
+  async function applyManualSync(operation: () => Promise<SyncApplied>) {
+    try {
+      return await applySync(operation);
+    } catch (error) {
+      if (!syncGateBusy(error) || exit.current) throw error;
+      // Replay has not started. Wait outside the UI lock and retry once,
+      // even if a device-list request took the gate after preparation.
+      await desktop.syncPrepareApply(false);
+      if (exit.current || hasActiveSaveBarriers()) throw error;
+      return applySync(operation);
+    }
+  }
+
   async function runSync() {
     const applied = await withSync(async () => {
       await flushWorkspaceForSync();
       const applyIncoming = async () => {
         if (hasActiveSaveBarriers()) return;
-        if (!exit.current && (await desktop.syncActivity())?.incoming) return applySync(desktop.syncApply);
+        if (!exit.current && (await desktop.syncActivity())?.incoming
+          && await desktop.syncPrepareApply(false) && !exit.current && !hasActiveSaveBarriers()) {
+          return applyManualSync(desktop.syncApply);
+        }
       };
       try {
         await desktop.syncRun();
@@ -528,11 +548,18 @@ export function DesktopShell() {
     setSyncWaitingReason(waiting);
     if (waiting) return false;
     if (!(await desktop.syncActivity())?.incoming) return true;
+    if (!await desktop.syncPrepareApply(true)) return false;
     const latest = automaticSyncWaitingReason();
     setSyncWaitingReason(latest);
     if (latest) return false;
-    await withSync(() => applySync(desktop.syncApply));
-    return true;
+    try {
+      await withSync(() => applySync(desktop.syncApply));
+      return true;
+    } catch (error) {
+      // A new exchange may have won the gate between preparation and replay.
+      if (syncGateBusy(error)) return false;
+      throw error;
+    }
   });
   useEffect(() => {
     if (!workspaceId || storageMigrating) return;
@@ -556,7 +583,7 @@ export function DesktopShell() {
     wakeAutomaticSync.current = scheduler.wake;
     const statusChanged = desktop.onSyncStatusChanged(() => {
       if (!live) return;
-      scheduler.wake();
+      if (!scheduler.wake()) return;
       // Phase updates must remain visible while local replay holds the application loop.
       void readSyncStatus().catch(error => { if (live) setAutomaticSyncError(errorMessage(error)); });
     });
@@ -1472,12 +1499,20 @@ export function DesktopShell() {
     return true;
   }
 
-  function removePurgedEntries(ids: string[]) {
+  function closePurgedEntries(ids: string[]) {
     if (propertiesId && ids.includes(propertiesId)) {
       setPropertiesId(null); releasePropertiesQueue();
       if (rightPanel === "properties") setRightPanel(null);
     }
     for (const id of ids) if (queues.current.has(id)) remove(id);
+  }
+
+  function removePurgedEntries(ids: string[]) {
+    closePurgedEntries(ids);
+    refreshAfterPurge();
+  }
+
+  function refreshAfterPurge() {
     reloadCanvases(collectionTabs?.ids ?? []);
     refresh();
     setAssetsRevision(value => value + 1);
@@ -2150,7 +2185,8 @@ export function DesktopShell() {
       setGlobalLock(false);
     }
   });
-  const trashEmptiedEvent = useEffectEvent(removePurgedEntries);
+  const trashEmptiedEvent = useEffectEvent(closePurgedEntries);
+  const refreshPurged = useEffectEvent(refreshAfterPurge);
   const clipboardEvent = useEffectEvent((action: ClipboardAction, target: EventTarget | null, plainText?: boolean) => {
     if (exit.current) return false;
     if (collectionMode) {
@@ -2179,7 +2215,17 @@ export function DesktopShell() {
     const historyRequested = desktop.onHistory(editHistory);
     const hideRequested = desktop.onHideRequested(() => { void hideEvent(); });
     const workspaceChanged = desktop.onWorkspaceChanged(() => setRefreshCount(count => count + 1));
-    const trashEmptied = desktop.onTrashEmptied(ids => trashEmptiedEvent(ids));
+    let live = true;
+    let purgeTimer: ReturnType<typeof setTimeout> | undefined;
+    const trashEmptied = desktop.onTrashEmptied(ids => {
+      if (!live) return;
+      trashEmptiedEvent(ids);
+      if (purgeTimer !== undefined) return;
+      purgeTimer = setTimeout(() => {
+        purgeTimer = undefined;
+        refreshPurged();
+      }, 250);
+    });
     let mcpRequest = 0;
     function refreshMcp() {
       const request = ++mcpRequest;
@@ -2191,7 +2237,6 @@ export function DesktopShell() {
         if (request === mcpRequest) setMcpLoadError(errorMessage(error));
       });
     }
-    let live = true;
     const mcpChanged = desktop.onMcpStatusChanged(refreshMcp);
     void mcpChanged.then(() => { if (live) refreshMcp(); }, showError);
     let targetRequest = 0;
@@ -2200,9 +2245,10 @@ export function DesktopShell() {
       void desktop.imageStorageTarget().then(target => { if (request === targetRequest) setImageTarget(target); }, showError);
     }
     refreshImageTarget();
-    const assetsChanged = desktop.onAssetsChanged(() => {
+    const assetsChanged = desktop.onAssetsChanged(change => {
       setAssetsRevision(revision => revision + 1);
-      refreshImageTarget();
+      if (change === "upload") return;
+      if (change === "storage") refreshImageTarget();
       for (const handle of handles.current.values()) handle.retryMissingImages();
     });
     const backupChanged = desktop.onBackupProgress(stage => setBackupWorking(current => current ? backupProgress[stage] : current));
@@ -2216,6 +2262,7 @@ export function DesktopShell() {
     window.addEventListener("drop", preventFileNavigation);
     return () => {
       live = false;
+      clearTimeout(purgeTimer);
       mcpRequest++;
       targetRequest++;
       detachClipboard();
@@ -2940,7 +2987,7 @@ export function DesktopShell() {
               syncSettingsBusy.current = busy; wakeAutomaticSync.current?.();
             }}
             onResolve={async (entityType, entityId, choice, remoteRevision, localGeneration) => {
-              await applySync(() => desktop.syncResolve(entityType, entityId, choice, remoteRevision, localGeneration));
+              await applyManualSync(() => desktop.syncResolve(entityType, entityId, choice, remoteRevision, localGeneration));
             }} />;
           if (page === "images") return <ImageStorageSettings track={trackAssetTask} />;
           if (page === "backups") return <BackupPanel busy={backupWorking !== null || migrationWorking !== null} progress={backupWorking ?? ""} feedback={backupFeedback}

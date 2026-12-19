@@ -1,5 +1,5 @@
 import { useSettingsButtonFeedback } from "./settings-button-feedback";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertDialog, Button, Flex, TextArea, TextField } from "@radix-ui/themes";
 import { ChevronRight } from "lucide-react";
 import { desktop, errorMessage, type SyncActivity, type SyncBinding, type SyncConflict, type SyncDevice, type SyncDevices, type SyncResolution } from "../desktop";
@@ -76,6 +76,7 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
   const [error, setError] = useState("");
   const [addressError, setAddressError] = useState("");
   const [confirm, setConfirm] = useState<SyncDevice>();
+  const synchronizing = useRef(false);
   const [recoveryArchive, setRecoveryArchive] = useState("");
   const [needsReconnect, setNeedsReconnect] = useState(false);
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
@@ -98,7 +99,7 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
         setConflicts(issues);
         if (credentialRejected(state?.error)) setNeedsReconnect(true);
         const exchanged = state?.lastExchangeAt != null && state.lastExchangeAt !== deviceExchangeAt;
-        if ((loadDevices || exchanged) && saved && !saved.paused && !credentialRejected(state?.error)) {
+        if (!synchronizing.current && (loadDevices || exchanged) && saved && !saved.paused && !credentialRejected(state?.error)) {
           const list = await desktop.syncDevices();
           if (live && current === request) { setDevices(list); deviceExchangeAt = state?.lastExchangeAt; }
         }
@@ -108,7 +109,23 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
         if (credentialRejected(failure)) setNeedsReconnect(true);
       }
     }
-    const refreshLocal = () => { void refresh(); };
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let trailingRefresh = false;
+    const refreshLocal = () => {
+      if (!live) return;
+      if (refreshTimer !== undefined) {
+        trailingRefresh = true;
+        return;
+      }
+      void refresh();
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined;
+        if (trailingRefresh) {
+          trailingRefresh = false;
+          refreshLocal();
+        }
+      }, 100);
+    };
     const refreshDevices = () => { if (document.visibilityState === "visible") void refresh(true); };
     const subscription = desktop.onSyncStatusChanged(refreshLocal);
     void subscription.then(() => refresh(true), failure => { if (live) setError(errorMessage(failure)); });
@@ -116,6 +133,7 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
     document.addEventListener("visibilitychange", refreshDevices);
     return () => {
       live = false;
+      clearTimeout(refreshTimer);
       void subscription.then(unlisten => unlisten(), () => {});
       window.removeEventListener("focus", refreshDevices);
       document.removeEventListener("visibilitychange", refreshDevices);
@@ -155,12 +173,16 @@ export function SyncSettings({ onSync, onResolve, onRebuild, automaticError, wai
   }
 
   async function synchronize() {
+    synchronizing.current = true;
     try {
       const archive = await onSync();
       if (archive) setRecoveryArchive(archive);
       setActivity(await desktop.syncActivity());
       setDevices(await desktop.syncDevices());
-    } finally { setConflicts(await desktop.syncConflicts()); }
+    } finally {
+      synchronizing.current = false;
+      setConflicts(await desktop.syncConflicts());
+    }
   }
 
   async function connected(current: SyncBinding) {

@@ -531,7 +531,7 @@ const DIRTY_ORDER: &str = "CASE d.entity_type WHEN 'asset' THEN 0 WHEN 'category
     d.entity_id";
 
 fn stage_outbox(db: &Workspace) -> Result<Option<(Operation, Vec<i64>)>> {
-    db.write(|tx| {
+    db.write_named("sync.stage_outbox", |tx| {
         if let Some((action, versions)) = tx.query_row(
             "SELECT operation_json,generations_json FROM sync_outbox WHERE id=1",
             [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)),
@@ -814,7 +814,7 @@ async fn push_one(
     }
     if remote.client_planning {
         let result = planning::push(db, assets, remote, &operation, &wire).await?;
-        db.write(|tx| apply_outcome(tx, &operation, &generations, &result))?;
+        db.write_named("sync.apply_outcome", |tx| apply_outcome(tx, &operation, &generations, &result))?;
         return Ok(true);
     }
     remote.sync.phase("syncing");
@@ -826,8 +826,29 @@ async fn push_one(
     )
     .await?;
     let result = results.into_iter().next().ok_or_else(protocol_error)?;
-    db.write(|tx| apply_outcome(tx, &operation, &generations, &result))?;
+    db.write_named("sync.apply_outcome", |tx| apply_outcome(tx, &operation, &generations, &result))?;
     Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) fn benchmark_sync_receipt(db: &Workspace, cursor: i64) -> Result<()> {
+    let (operation, generations) = stage_outbox(db)?.expect("an edit must produce a sync operation");
+    let (wire, _) = wire_operation(&operation)?;
+    let declared = planning::declarations(db, &wire)?;
+    db.maintenance_named("sync.plan", |tx| {
+        tx.execute("UPDATE sync_outbox SET planning_json=?1 WHERE id=1", [encode(&declared)?])?;
+        Ok(())
+    })?;
+    let outcome = Outcome {
+        status: "applied".into(),
+        reason: None,
+        cursor: Some(cursor),
+        versions: Some(operation.mutations.iter().map(|m| Version {
+            key: m.key.clone(),
+            remote_revision: m.base_revision + 1,
+        }).collect()),
+    };
+    db.write_named("sync.apply_outcome", |tx| apply_outcome(tx, &operation, &generations, &outcome))
 }
 
 fn apply_outcome(
@@ -959,7 +980,7 @@ async fn lookup_outbox(db: &Workspace, remote: &Remote<'_>) -> Result<bool> {
     if result.status == "not_found" {
         return Ok(true);
     }
-    db.write(|tx| apply_outcome(tx, &operation, &generations, &result))?;
+    db.write_named("sync.apply_outcome", |tx| apply_outcome(tx, &operation, &generations, &result))?;
     Ok(false)
 }
 
@@ -1959,15 +1980,51 @@ pub async fn sync_run(
     super::scheduler::run(&app, &db, &assets, &sync, super::scheduler::RunSource::Manual).await
 }
 
+// Preparation can fetch missing originals. Keep the editor writable until the
+// caller rechecks its save barriers and starts the local transaction.
+#[tauri::command]
+pub async fn sync_prepare_apply(
+    db: State<'_, Workspace>,
+    assets: State<'_, Assets>,
+    sync: State<'_, SyncConnection>,
+    automatic: bool,
+) -> Result<bool> {
+    let _guard = if automatic {
+        let Ok(guard) = sync.gate.try_lock() else { return Ok(false) };
+        guard
+    } else {
+        sync.gate.lock().await
+    };
+    let needs_archive = db.read(|conn| {
+        let (initialized, bootstrap): (bool, Option<i64>) = conn.query_row(
+            "SELECT initialized,bootstrap_cursor FROM sync_progress WHERE id=1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(!initialized && bootstrap.is_some() && !empty_local(conn)?)
+    })?;
+    if needs_archive {
+        assets.prepare_image_project_export(&db).await?;
+    }
+    Ok(true)
+}
+
+#[tokio::test]
+async fn local_replay_never_waits_for_a_network_exchange() {
+    let sync = SyncConnection::new().unwrap();
+    let exchange = sync.gate.lock().await;
+    assert_eq!(local_apply_guard(&sync).unwrap_err().code(), "SYNC_BUSY");
+    drop(exchange);
+    assert!(local_apply_guard(&sync).is_ok());
+}
+
+fn local_apply_guard(sync: &SyncConnection) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+    sync.gate.try_lock().map_err(|_| AppError::new("SYNC_BUSY", "同步正在进行，请稍后重试"))
+}
+
 #[tauri::command]
 pub async fn sync_apply(app: tauri::AppHandle, sync: State<'_, SyncConnection>) -> Result<Applied> {
     use tauri::{Emitter, Manager};
-    let _guard = sync.gate.lock().await;
-    let needs_archive=app.state::<Workspace>().read(|conn|{
-        let (initialized,bootstrap):(bool,Option<i64>)=conn.query_row("SELECT initialized,bootstrap_cursor FROM sync_progress WHERE id=1",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        Ok(!initialized&&bootstrap.is_some()&&!empty_local(conn)?)
-    })?;
-    if needs_archive {app.state::<Assets>().prepare_image_project_export(&app.state::<Workspace>()).await?;}
+    let _guard = local_apply_guard(&sync)?;
     super::scheduler::set_phase(&sync, &app, "merging");
     let worker_app = app.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -1997,7 +2054,7 @@ pub async fn sync_apply(app: tauri::AppHandle, sync: State<'_, SyncConnection>) 
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_conflicts(db: State<'_, Workspace>) -> Result<Vec<Conflict>> {
     db.read(conflicts)
 }
@@ -2126,7 +2183,7 @@ pub async fn sync_resolve(
     remote_revision: i64,
     local_generation: i64,
 ) -> Result<Applied> {
-    let _guard = sync.gate.lock().await;
+    let _guard = local_apply_guard(&sync)?;
     if entity_type == Kind::Entry {
         let result = resolve(&db, &entity_id, choice, remote_revision, local_generation);
         super::scheduler::settled(&sync, &app, result.as_ref().err());

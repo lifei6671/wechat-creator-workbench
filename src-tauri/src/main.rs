@@ -58,7 +58,7 @@ use review::{
     settings::{review_save_settings, review_settings},
 };
 use sync::contents::{
-    sync_activity, sync_apply, sync_conflicts, sync_rebuild_apply, sync_rebuild_stage,
+    sync_activity, sync_prepare_apply, sync_apply, sync_conflicts, sync_rebuild_apply, sync_rebuild_stage,
     sync_resolve, sync_run,
 };
 use sync::{
@@ -192,6 +192,7 @@ fn main() {
             app.manage(ReviewService::new(
                 app.path().app_cache_dir()?.join("article-review"),
             )?);
+            app.manage(window_lifecycle::TrayPreference::load(&db)?);
             app.manage(db);
             app.manage(AnalyticsJobs::default());
             app.manage(McpServer::default());
@@ -376,6 +377,7 @@ fn main() {
             sync_generate_secret,
             sync_run,
             sync_activity,
+            sync_prepare_apply,
             sync_apply,
             sync_rebuild_stage,
             sync_rebuild_apply,

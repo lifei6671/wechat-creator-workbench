@@ -36,7 +36,7 @@ fn gpu_preference(marker: &Path, enabled: Option<bool>) -> io::Result<bool> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn gpu_acceleration(app: AppHandle, enabled: Option<bool>) -> Result<bool> {
     if !cfg!(windows) {
         return Err(AppError::new(

@@ -3,6 +3,8 @@ pub(crate) mod markdown;
 pub mod publication;
 pub mod recovery;
 mod search;
+#[cfg(test)]
+mod performance;
 pub(crate) use search::{MatchPage, WorkspaceSearch};
 pub(crate) mod sync;
 pub mod taxonomy;
@@ -403,10 +405,10 @@ impl Workspace {
         let mut search = filter
             .workspace_search
             .map(|search| search.parse(filter.compact_matches));
-        let index_error = self.search_index_error();
-        let (rows, next_offset, total, indexing) = self.read(|conn| {
-            let snapshot = conn.unchecked_transaction()?;
-            let conn = &snapshot;
+        let index_error = search.as_ref().and_then(|_| self.search_index_error());
+        let needs_index = search.is_some()
+            || filter.query.as_deref().is_some_and(|q| q.trim().chars().count() >= 3);
+        let load = |conn: &Connection| -> Result<_> {
             let index = crate::search_index::state(conn)?;
             if let Some(query) = &mut search { query.select_index(&index); }
             let mut values: Vec<Value> = Vec::new();
@@ -529,7 +531,16 @@ impl Workspace {
             let total = items.first().and_then(|(_, _, result)| result.as_ref().map(|(_, _, total)| *total)).unwrap_or(0);
             items.truncate(limit as usize);
             Ok((items, next_offset, total, index.table.is_none()))
-        })?;
+        };
+        let (rows, next_offset, total, indexing) = if needs_index {
+            self.read(|conn| {
+                crate::search_index::flush_pending(conn)?;
+                let snapshot = conn.unchecked_transaction()?;
+                load(&snapshot)
+            })?
+        } else {
+            self.read_snapshot(load)?
+        };
         let items = rows
             .into_iter()
             .map(|(mut row, preview, search_result)| {
@@ -556,7 +567,7 @@ impl Workspace {
     }
 
     pub fn get_entry(&self, id: &str) -> Result<Entry> {
-        self.read(|conn| get_entry(conn, id))
+        self.read_snapshot(|conn| get_entry(conn, id))
     }
 
     pub fn create_external(&self, kind: Kind, patch: EntryPatch) -> Result<Entry> {
@@ -1129,6 +1140,9 @@ pub(crate) fn save_in_transaction(
             }
             let timestamp = now();
             let source_id = validate_fields(tx, id, Kind::from_key(&kind), &fields, timestamp, false)?;
+            if matches!(mode, SaveMode::Auto) {
+                crate::search_index::defer_autosave(tx, id, &fields.title, &fields.content_md)?;
+            }
             if matches!(mode, SaveMode::AiReplace) {
                 record_revision(tx, id, "before_ai_replace", timestamp)?;
             }

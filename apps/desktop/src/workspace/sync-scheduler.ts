@@ -40,7 +40,11 @@ export function startSyncApplication({ read, apply, report }: {
   const timer = setInterval(() => void check(), 5_000);
   void check();
   return {
-    wake() { void check(); },
+    wake() {
+      const applying = running && !reading;
+      void check();
+      return applying;
+    },
     dispose() { stopped = true; clearInterval(timer); },
   };
 }

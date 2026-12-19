@@ -137,7 +137,7 @@ pub async fn image_storage_save(
 ) -> Result<()> {
     assets.configure(&db, target, secret, options)?;
     assets.kick();
-    let _ = app.emit("assets-changed", ());
+    let _ = app.emit("assets-changed", "storage");
     Ok(())
 }
 
@@ -159,7 +159,7 @@ pub struct ImageStorageSettings {
     options: UploadOptions,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn image_storage_target(db: State<'_, Workspace>) -> Result<Option<ActiveImageStorage>> {
     db.read(|conn| {
         super::s3::Profile::active(conn)?
@@ -182,7 +182,7 @@ pub struct ActiveImageStorage {
     auto_upload: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn image_storage_settings(
     webview: tauri::Webview,
     db: State<'_, Workspace>,

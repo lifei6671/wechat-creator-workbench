@@ -329,7 +329,7 @@ pub(crate) async fn open_project(
     Ok(value)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn image_project_save(
     db: State<'_, Workspace>,
     id: String,
@@ -442,7 +442,7 @@ fn prepared(id: &str) -> Value {
     let asset = format!("image-output-{id}");
     json!({"renderId":id,"outputAssetId":asset,"src":format!("asset://{asset}")})
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn image_render_prepare(
     db: State<'_, Workspace>,
     assets: State<'_, Assets>,
@@ -471,14 +471,14 @@ pub(crate) fn prepare_render(
     options: &Value,
     bytes: &[u8],
 ) -> Result<Value> {
-    let (format, width, height) = assets::image_header(bytes)?;
+    let (file, temporary) = assets.stage_canvas(bytes)?;
     db.save(|tx|{
         let p=project(tx,project_id)?;
         if p["version"]!=version || !p["deletedAt"].is_null(){return Err(AppError::new("VERSION_CONFLICT","图片工程已变更，请重新导出"));}
         let ids=validate_scene(tx,&p["scene"])?;
         let (w,h,mime)=export_options(options,&p["scene"])?;
-        if (w,h,mime)!=(width,height,format.to_mime_type()){return Err(AppError::invalid("成品格式或尺寸与导出设置不一致"));}
-        let file=assets.stage_canvas(bytes)?;
+        if (w,h,mime)!=(file.width,file.height,file.mime.as_str()){return Err(AppError::invalid("成品格式或尺寸与导出设置不一致"));}
+        assets.persist_canvas(&file, temporary)?;
         let scene=encode(&p["scene"])?;let hash=scene_hash(&p["scene"])?;let output=format!("image-output-{id}");
         if let Some(previous)=render_snapshot(tx,id)? {
             let output_hash=tx.query_row("SELECT sha256 FROM assets WHERE id=?1",[&output],|r|r.get::<_,String>(0))?;
@@ -498,7 +498,7 @@ pub(crate) fn prepare_render(
 #[cfg(test)]
 mod tests;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn image_render_commit(
     app: tauri::AppHandle,
     db: State<'_, Workspace>,
@@ -596,10 +596,22 @@ pub(crate) fn asset_referenced(conn: &Connection, id: &str) -> Result<bool> {
 pub(crate) fn required_asset_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     let lifecycle:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_version_cleanup')",[],|row|row.get(0))?;
     if lifecycle {
-        let mut query=conn.prepare("SELECT asset_id FROM image_project_assets UNION SELECT base_asset_id FROM image_projects
-            UNION SELECT r.output_asset_id FROM image_renders r WHERE NOT EXISTS(SELECT 1 FROM assets a JOIN image_version_cleanup c ON c.sha256=a.sha256 WHERE a.id=r.output_asset_id AND c.state IN ('removed','expired')) AND NOT EXISTS(SELECT 1 FROM assets a JOIN image_gc_remote g ON g.sha256=a.sha256 WHERE a.id=r.output_asset_id AND g.state IN ('retired','expired') AND g.payload_json->>'$.current'=1 AND g.payload_json->>'$.backend'='private')
-            UNION SELECT j.value FROM image_renders r,json_each(r.asset_ids_json) j WHERE NOT EXISTS(SELECT 1 FROM assets a JOIN image_version_cleanup c ON c.sha256=a.sha256 WHERE a.id=r.output_asset_id AND c.state IN ('removed','expired')) AND NOT EXISTS(SELECT 1 FROM assets a JOIN image_gc_remote g ON g.sha256=a.sha256 WHERE a.id=r.output_asset_id AND g.state IN ('retired','expired') AND g.payload_json->>'$.current'=1 AND g.payload_json->>'$.backend'='private')
-            UNION SELECT value FROM image_render_staging,json_each(asset_ids_json)")?;
+        let mut query = conn.prepare(
+            "WITH unavailable(hash) AS (
+                SELECT sha256 FROM image_version_cleanup WHERE state IN ('removed','expired')
+                UNION SELECT sha256 FROM image_gc_remote
+                    WHERE state IN ('retired','expired') AND payload_json->>'$.current'=1
+                    AND payload_json->>'$.backend'='private'
+             ), available AS MATERIALIZED (
+                SELECT r.output_asset_id,r.asset_ids_json FROM image_renders r
+                LEFT JOIN assets a ON a.id=r.output_asset_id
+                LEFT JOIN unavailable u ON u.hash=a.sha256 WHERE u.hash IS NULL
+             )
+             SELECT asset_id FROM image_project_assets UNION SELECT base_asset_id FROM image_projects
+             UNION SELECT output_asset_id FROM available
+             UNION SELECT j.value FROM available r,json_each(r.asset_ids_json) j
+             UNION SELECT value FROM image_render_staging,json_each(asset_ids_json)",
+        )?;
         return Ok(query.query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?);
     }
     let mut query = conn.prepare(

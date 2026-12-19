@@ -383,3 +383,22 @@ fn restoring_a_snapshot_invalidates_old_backup_knowledge_and_rebuilds_its_own_ha
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn preparing_large_restore_stops_background_checkpoint_before_truncate() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("incoming.db");
+    let (db, workspace) = populate(&path, "backup");
+    db.write(|tx| {
+        tx.execute("INSERT INTO jobs(id,kind,status,error,created_at,updated_at)
+            VALUES('old','cleanup','failed',hex(zeroblob(2500000)),0,0)", [])?;
+        Ok(())
+    }).unwrap();
+    drop(db);
+    prepare_file(&path, &PendingRestore {
+        workspace, name: "large.sqlite".into(), migration: None,
+    }).unwrap();
+    assert!(!root.path().join("incoming.db-wal").exists());
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(conn.query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i32>(0)).unwrap(), 0);
+}

@@ -163,6 +163,7 @@ fn main() {
             "sync_generate_secret",
             "sync_run",
             "sync_activity",
+            "sync_prepare_apply",
             "sync_apply",
             "sync_rebuild_stage",
             "sync_rebuild_apply",

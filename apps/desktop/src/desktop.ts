@@ -263,6 +263,7 @@ export const desktop = {
   syncWake: (source?: "foreground" | "immediate") => invoke<void>("sync_wake", { source }),
   syncActivity: () => invoke<SyncActivity | null>("sync_activity"),
   onSyncStatusChanged: (callback: () => void) => listen("sync-status-changed", callback),
+  syncPrepareApply: (automatic: boolean) => invoke<boolean>("sync_prepare_apply", { automatic }),
   syncApply: () => invoke<SyncApplied>("sync_apply"),
   syncRebuildStage: () => invoke<void>("sync_rebuild_stage"),
   syncRebuildApply: () => invoke<SyncApplied & { recoveryArchive: string }>("sync_rebuild_apply"),
@@ -344,7 +345,22 @@ export const desktop = {
   cancelCleanup: () => invoke<void>("cancel_asset_cleanup"),
   assetLibrary: (page = 0, query = "") => invoke<AssetLibrary>("asset_library", { page, query }),
   assetDetail: (id: string) => invoke<AssetRow | null>("asset_detail", { id }),
-  onAssetsChanged: (callback: () => void) => listen("assets-changed", callback),
+  async onAssetsChanged(callback: (change?: "upload" | "storage") => void) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending: "upload" | "storage" | undefined;
+    const remove = await listen<"upload" | "storage" | null>("assets-changed", ({ payload }) => {
+      if (payload === "storage" || pending === "storage") pending = "storage";
+      else if (!payload || timer === undefined) pending = payload ?? undefined;
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        const change = pending;
+        pending = undefined;
+        callback(change);
+      }, 60);
+    });
+    return () => { clearTimeout(timer); remove(); };
+  },
   assetImport: async (file: File, origin: "attachment" | "library" = "attachment") => {
     if (file.size > 20 * 1024 * 1024) throw new Error("单张图片不能超过 20 MB");
     return invoke<string>("asset_import", await file.arrayBuffer(), {

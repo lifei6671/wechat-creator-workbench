@@ -417,7 +417,7 @@ impl Assets {
         Ok(bytes)
     }
 
-    pub(crate) fn stage_canvas(&self, bytes: &[u8]) -> Result<CanvasFile> {
+    pub(crate) fn stage_canvas(&self, bytes: &[u8]) -> Result<(CanvasFile, tempfile::NamedTempFile)> {
         let (format, width, height) = image_header(bytes)?;
         let hash = hex::encode(Sha256::digest(bytes));
         let relative = format!("{}/{}/{}.{}", &hash[..2], &hash[2..4], hash, format.extensions_str()[0]);
@@ -426,8 +426,12 @@ impl Assets {
         std::fs::create_dir_all(parent).map_err(local_error)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(local_error)?;
         temporary.write_all(bytes).map_err(local_error)?;
-        temporary.persist(&path).map_err(|error| local_error(error.error))?;
-        Ok(CanvasFile { hash, relative, mime: format.to_mime_type().into(), bytes: bytes.len() as i64, width, height })
+        Ok((CanvasFile { hash, relative, mime: format.to_mime_type().into(), bytes: bytes.len() as i64, width, height }, temporary))
+    }
+
+    pub(crate) fn persist_canvas(&self, file: &CanvasFile, temporary: tempfile::NamedTempFile) -> Result<()> {
+        temporary.persist(self.root.join(&file.relative)).map_err(|error| local_error(error.error))?;
+        Ok(())
     }
 
     pub async fn fill(&self, db: &Workspace, asset_id: &str, bytes: Vec<u8>) -> Result<String> {
@@ -980,7 +984,7 @@ impl Assets {
                         break;
                     }
                 };
-                let _ = app.emit("assets-changed", ());
+                let _ = app.emit("assets-changed", "upload");
                 let outcome = self.perform_upload(db, &upload).await;
                 if let Err(error) = &outcome
                     && matches!(
@@ -994,7 +998,7 @@ impl Assets {
                     eprintln!("{error}");
                 }
                 self.activity.send_replace(());
-                let _ = app.emit("assets-changed", ());
+                let _ = app.emit("assets-changed", "upload");
             }
         }
     }

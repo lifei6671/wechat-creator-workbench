@@ -1,3 +1,7 @@
+mod background;
+#[cfg(test)]
+pub(crate) mod performance;
+
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -72,11 +76,79 @@ enum WriteKind {
     Content,
     EditorSave,
     Analytics,
+    Maintenance,
 }
 
-pub struct Workspace(Mutex<Database>);
+pub struct Workspace {
+    reader: Mutex<Option<Connection>>,
+    database: Mutex<Database>,
+    exit_committed: std::sync::atomic::AtomicBool,
+}
+
+struct DatabaseGuard<'a> {
+    guard: MutexGuard<'a, Database>,
+    // Drop the database guard before emitting slow-operation diagnostics.
+    _timing: LockTiming,
+}
+
+#[derive(Default)]
+struct MaintenanceTiming {
+    task: &'static str,
+    begin: Duration,
+    work: Duration,
+    commit: Duration,
+    restore: Duration,
+    wal: Option<(i32,i32)>,
+}
+
+struct LockTiming {
+    maintenance: Option<MaintenanceTiming>,
+    acquired: std::time::Instant,
+    waited: Duration,
+    caller: &'static std::panic::Location<'static>,
+}
+
+impl std::ops::Deref for DatabaseGuard<'_> {
+    type Target = Database;
+    fn deref(&self) -> &Database { &self.guard }
+}
+impl std::ops::DerefMut for DatabaseGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Database { &mut self.guard }
+}
+impl LockTiming {
+    fn slow_log(&self, held: Duration) -> Option<String> {
+        if held.max(self.waited) < Duration::from_millis(50) {
+            return None;
+        }
+        let detail = self.maintenance.as_ref().map(|m| {
+            let mut detail = format!(" task={} begin={}ms work={}ms commit={}ms", m.task,
+                m.begin.as_millis(), m.work.as_millis(), m.commit.as_millis());
+            if let Some((frames, done)) = m.wal {
+                detail.push_str(&format!(" wal_frames={frames} backfilled={done}"));
+            }
+            if !m.restore.is_zero() {
+                detail.push_str(&format!(" restore={}ms", m.restore.as_millis()));
+            }
+            detail
+        }).unwrap_or_default();
+        Some(format!("workspace {} wait={}ms hold={}ms{detail}", self.caller, self.waited.as_millis(), held.as_millis()))
+    }
+}
+
+impl Drop for LockTiming {
+    fn drop(&mut self) {
+        let held = self.acquired.elapsed();
+        #[cfg(test)]
+        performance::record(self, held);
+        if let Some(line) = self.slow_log(held) {
+            eprintln!("{line}");
+        }
+    }
+}
+
 pub struct Database {
     search_worker: Option<crate::search_index::Worker>,
+    background: Option<background::Worker>,
     assets_root: Option<std::path::PathBuf>,
     conn: Option<Connection>,
     phase: Phase,
@@ -139,6 +211,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0043_entry_author.sql"),
     include_str!("../migrations/0044_wechat_analytics.sql"),
     include_str!("../migrations/0045_analytics_sync.sql"),
+    include_str!("../migrations/0046_pending_search.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -163,6 +236,7 @@ impl Workspace {
         conn.busy_timeout(Duration::from_secs(2))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
 
         let version = conn.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?;
         if !(0..=SCHEMA_VERSION).contains(&version) {
@@ -175,19 +249,74 @@ impl Workspace {
         crate::search_index::prepare_empty(&conn)?;
         check_integrity(&conn)?;
         crate::assets::version_cleanup::prepare_connection(&conn)?;
-        Ok(Self(Mutex::new(Database {
-            search_worker: None,
-            assets_root: None,
-            conn: Some(conn),
-            phase: Phase::Running,
-            running: tokio_util::sync::CancellationToken::new(),
-        })))
+        crate::assets::version_cleanup::prepare_restore_tracking(&conn)?;
+        Ok(Self {
+            reader: Mutex::new(Self::open_reader(&conn)?),
+            database: Mutex::new(Database {
+                search_worker: None,
+                background: background::Worker::start(&mut conn)?,
+                assets_root: None,
+                conn: Some(conn),
+                phase: Phase::Running,
+                running: tokio_util::sync::CancellationToken::new(),
+            }),
+            exit_committed: false.into(),
+        })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Database> {
-        self.0.lock().expect("workspace database lock poisoned")
+    #[track_caller]
+    fn lock(&self) -> DatabaseGuard<'_> {
+        let start = std::time::Instant::now();
+        let guard = self.database.lock().expect("workspace database lock poisoned");
+        let acquired = std::time::Instant::now();
+        DatabaseGuard {
+            guard,
+            _timing: LockTiming {
+                maintenance: None,
+                acquired,
+                waited: acquired - start,
+                caller: std::panic::Location::caller(),
+            },
+        }
     }
 
+    fn open_reader(writer: &Connection) -> Result<Option<Connection>> {
+        let Some(path) = writer.path().filter(|path| !path.is_empty()) else {
+            return Ok(None);
+        };
+        let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        reader.busy_timeout(Duration::from_secs(2))?;
+        Ok(Some(reader))
+    }
+
+    // Pure UI reads can use the last committed WAL snapshot during a write.
+    // Never acquire the writer mutex while holding the reader mutex.
+    #[track_caller]
+    pub(crate) fn read_snapshot<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let start = std::time::Instant::now();
+        let reader = self.reader.lock().expect("workspace reader lock poisoned");
+        if let Some(conn) = reader.as_ref() {
+            let acquired = std::time::Instant::now();
+            let timing = LockTiming {
+                maintenance: None,
+                acquired,
+                waited: acquired - start,
+                caller: std::panic::Location::caller(),
+            };
+            let result = conn.unchecked_transaction().map_err(AppError::from)
+                .and_then(|tx| operation(&tx));
+            drop(reader);
+            drop(timing);
+            return result;
+        }
+        drop(reader);
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            operation(&tx)
+        })
+    }
+
+    #[track_caller]
     pub fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         operation(self.lock().conn.as_ref().ok_or_else(closed)?)
     }
@@ -207,6 +336,7 @@ impl Workspace {
         self.lock().search_worker.as_ref().and_then(crate::search_index::Worker::error)
     }
 
+    #[track_caller]
     pub fn read_running<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let db = self.lock();
         if db.phase != Phase::Running {
@@ -215,6 +345,7 @@ impl Workspace {
         operation(db.conn.as_ref().ok_or_else(closed)?)
     }
 
+    #[track_caller]
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         self.read(|conn| {
             conn.query_row(
@@ -231,10 +362,12 @@ impl Workspace {
         })
     }
 
+    #[track_caller]
     pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
         self.set_setting_with(key, value, || Ok(()))
     }
 
+    #[track_caller]
     pub fn set_setting_with<T: Serialize>(
         &self,
         key: &str,
@@ -249,10 +382,12 @@ impl Workspace {
         })
     }
 
+    #[track_caller]
     pub fn write<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.transaction(WriteKind::Content, operation)
     }
 
+    #[track_caller]
     pub(crate) fn write_analytics<T>(
         &self,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
@@ -264,25 +399,39 @@ impl Workspace {
         self.lock().assets_root = Some(root.to_owned());
     }
 
+    #[track_caller]
     pub fn save<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.transaction(WriteKind::EditorSave, operation)
     }
 
+    #[track_caller]
     pub(crate) fn maintenance<T>(
         &self,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut db = self.lock();
-        let tx = db
-            .conn
-            .as_mut()
-            .ok_or_else(closed)?
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = operation(&tx)?;
-        tx.commit()?;
-        Ok(result)
+        let task = std::any::type_name_of_val(&operation).trim_end_matches("::{{closure}}");
+        self.maintenance_named(task, operation)
     }
 
+    #[track_caller]
+    pub(crate) fn maintenance_named<T>(
+        &self,
+        task: &'static str,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.transaction_named(WriteKind::Maintenance, task, operation)
+    }
+
+    #[track_caller]
+    pub(crate) fn write_named<T>(
+        &self,
+        task: &'static str,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.transaction_named(WriteKind::Content, task, operation)
+    }
+
+    #[track_caller]
     pub(crate) fn cleanup_assets<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<Option<T>> {
         let mut db = self.lock();
         if db.phase != Phase::Cleaning { return Ok(None); }
@@ -292,44 +441,95 @@ impl Workspace {
         Ok(Some(result))
     }
 
+    #[track_caller]
     fn transaction<T>(
         &self,
         kind: WriteKind,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        let task = std::any::type_name_of_val(&operation).trim_end_matches("::{{closure}}");
+        self.transaction_named(kind, task, operation)
+    }
+
+    #[track_caller]
+    fn transaction_named<T>(
+        &self,
+        kind: WriteKind,
+        task: &'static str,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut db = self.lock();
-        if db.phase != Phase::Running
+        if kind != WriteKind::Maintenance && db.phase != Phase::Running
             && !(kind == WriteKind::EditorSave && db.phase == Phase::SavingForExit)
         {
             return Err(AppError::new("EXIT_PENDING", "正在保存并退出"));
         }
-        let assets_root = db.assets_root.clone();
-        let tx = db
-            .conn
-            .as_mut()
-            .ok_or_else(closed)?
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = operation(&tx)?;
-        if kind != WriteKind::Analytics
-            && let Some(root) = assets_root
-        {
-            crate::assets::version_cleanup::restore_references(&tx, &root)?;
+        let assets_root = match kind {
+            WriteKind::Content | WriteKind::EditorSave => db.assets_root.clone(),
+            _ => None,
+        };
+        let acquired = db._timing.acquired;
+        let timing = db._timing.maintenance.insert(MaintenanceTiming { task, ..Default::default() });
+        let conn = db.guard.conn.as_mut().ok_or_else(closed)?;
+        let start = std::time::Instant::now();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate);
+        timing.begin = start.elapsed();
+        let tx = tx?;
+        let start = std::time::Instant::now();
+        let result = operation(&tx);
+        timing.work = start.elapsed();
+        let result = result?;
+        if let Some(root) = assets_root {
+            let start = std::time::Instant::now();
+            let restored = crate::assets::version_cleanup::restore_changed_references(&tx, &root);
+            timing.restore = start.elapsed();
+            restored?;
         }
-        tx.commit()?;
+        let start = std::time::Instant::now();
+        let committed = tx.commit();
+        timing.commit = start.elapsed();
+        committed?;
+        if acquired.elapsed() >= Duration::from_millis(50) {
+            timing.wal = conn.wal_checkpoint_v2(Some("main"), rusqlite::wal::CheckpointMode::NOOP).ok();
+        }
         Ok(result)
     }
 
     pub fn begin_exit(&self) {
         let mut db = self.lock();
         db.phase = Phase::SavingForExit;
+        self.exit_committed.store(false, std::sync::atomic::Ordering::Release);
         db.running.cancel();
+        *self.reader.lock().expect("workspace reader lock poisoned") = None;
+        db.background = None;
         if let Some(worker) = &mut db.search_worker { worker.stop(); }
     }
     pub fn cancel_exit(&self) {
         let mut db = self.lock();
         db.phase = Phase::Running;
+        self.exit_committed.store(false, std::sync::atomic::Ordering::Release);
         if db.running.is_cancelled() {
             db.running = tokio_util::sync::CancellationToken::new();
+        }
+        if let Some(conn) = db.conn.as_ref() {
+            let mut reader = self.reader.lock().expect("workspace reader lock poisoned");
+            if reader.is_none() {
+                match Self::open_reader(conn) {
+                    Ok(reopened) => *reader = reopened,
+                    Err(err) => eprintln!("workspace reader restart: {err}"),
+                }
+            }
+        }
+        if db.background.is_none() && let Some(conn) = db.conn.as_mut() {
+            match background::Worker::start(conn) {
+                Ok(worker) => db.background = worker,
+                Err(err) => {
+                    eprintln!("workspace maintenance restart: {err}");
+                    if let Err(err) = conn.pragma_update(None, "wal_autocheckpoint", 1000) {
+                        eprintln!("workspace auto-checkpoint: {err}");
+                    }
+                }
+            }
         }
         if let Some(worker) = &mut db.search_worker { worker.resume(); }
     }
@@ -352,10 +552,16 @@ impl Workspace {
     pub fn finish_exit(&self) {
         let mut db = self.lock();
         if let Some(worker) = &mut db.search_worker { worker.stop(); }
+        *self.reader.lock().expect("workspace reader lock poisoned") = None;
+        db.background = None;
+        if let Some(conn) = &db.conn && let Err(err) = checkpoint(conn) {
+            eprintln!("workspace exit checkpoint: {err}");
+        }
         db.phase = Phase::Exiting;
+        self.exit_committed.store(true, std::sync::atomic::Ordering::Release);
     }
     pub fn exit_committed(&self) -> bool {
-        self.lock().phase == Phase::Exiting
+        self.exit_committed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn close_for_restore(&self, mark: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -380,6 +586,7 @@ impl Workspace {
         }
         db.search_worker = None;
         db.phase = Phase::Exiting;
+        self.exit_committed.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -391,9 +598,12 @@ impl Workspace {
         self.close_for_restore(|| Ok(()))?;
         if let Err(error) = relocate() {
             let reopened = Self::open_existing(&source.join("content.db"))?;
+            reopened.begin_exit();
             let mut db = self.lock();
-            db.conn = reopened.lock().conn.take();
+            let mut source = reopened.lock();
+            db.conn = source.conn.take();
             db.phase = Phase::SavingForExit;
+            self.exit_committed.store(false, std::sync::atomic::Ordering::Release);
             return Err(error);
         }
         Ok(())
@@ -544,6 +754,21 @@ pub(crate) fn legacy_database(path:&Path,version:i64)->Result<Connection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_maintenance_log_separates_wait_and_transaction_phases() {
+        let ms = std::time::Duration::from_millis;
+        let timing = super::LockTiming {
+            acquired: std::time::Instant::now(), waited: ms(4), caller: std::panic::Location::caller(),
+            maintenance: Some(super::MaintenanceTiming {
+                task: "image_gc.import", begin: ms(2), work: ms(40), commit: ms(8), ..Default::default()
+            }),
+        };
+        assert!(timing.slow_log(ms(49)).is_none());
+        assert!(timing.slow_log(ms(50)).unwrap().ends_with(
+            "wait=4ms hold=50ms task=image_gc.import begin=2ms work=40ms commit=8ms"
+        ));
+    }
+
     #[test]
     #[ignore = "requires an isolated migration-probe.db copy of an existing workspace"]
     fn upgrades_existing_workspace_probe() {

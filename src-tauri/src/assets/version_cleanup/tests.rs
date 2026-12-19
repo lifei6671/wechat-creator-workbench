@@ -61,6 +61,40 @@ fn synced_protection_reads_the_remote_snapshot_once_and_respects_retirement_scop
         eprintln!("synced protection fullscan_steps={scans}");
         Ok(())
     }).unwrap();
+    // A retained expiry record must not make unrelated saves rescan history.
+    db.set_setting("unrelated", &0).unwrap();
+    let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = lookups.clone();
+    db.read(|conn| {
+        // No pins in this fixture. Count actual visits, including read-only scans.
+        conn.create_scalar_function("image_session_has", 1, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(false)
+        })?;
+        Ok(())
+    }).unwrap();
+    let start = std::time::Instant::now();
+    for i in 1..=100 {
+        db.set_setting("unrelated", &i).unwrap();
+    }
+    eprintln!("100 settings writes with expired versions {:?}", start.elapsed());
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::Relaxed), 0);
+    db.write(|tx| {
+        tx.execute("UPDATE entries SET cover_asset_id='source' WHERE id='article'", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(lookups.load(std::sync::atomic::Ordering::Relaxed) >= 1625);
+    db.read(|conn| {
+        let ids = crate::image_canvas::required_asset_ids(conn)?;
+        for i in 0..8 {
+            assert_eq!(ids.contains(&format!("output-{i}")), matches!(i, 4 | 5 | 7));
+        }
+        assert!(ids.contains("source"));
+        Ok(())
+    }).unwrap();
+    let start = std::time::Instant::now();
+    assets.image_version_preview(&db).unwrap();
+    eprintln!("image version preview {:?}", start.elapsed());
     let stamp = now();
     for round in 0..2 {
         let start = std::time::Instant::now();

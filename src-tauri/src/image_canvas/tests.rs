@@ -498,6 +498,48 @@ async fn reopening_old_output_uses_immutable_snapshot_and_survives_origin_deleti
     assert!(assets.is_referenced(&db, &input).unwrap());
 }
 #[tokio::test]
+#[ignore = "isolated large-image latency benchmark"]
+async fn canvas_export_under_foreground_reads() {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use std::time::{Duration, Instant};
+    let (_root, db, assets, bytes) = fixture();
+    let input = assets.import_canvas(&db, "原图", &bytes).unwrap();
+    let opened = open_project(&db, &assets, "article", &format!("asset://{input}")).await.unwrap();
+    let pid = opened["id"].as_str().unwrap();
+    let mut scene = opened["scene"].clone();
+    scene["artboard"]["width"] = json!(2048);
+    scene["artboard"]["height"] = json!(1536);
+    save_project(&db, pid, 1, &scene).unwrap();
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Uncompressed, FilterType::NoFilter)
+        .write_image(&vec![127; 2048 * 1536 * 4], 2048, 1536, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let start = Instant::now();
+    let mut samples = Vec::new();
+    std::thread::scope(|scope| {
+        let export = scope.spawn(|| {
+            for _ in 0..4 {
+                prepare_render(&db, &assets, &crate::db::id(), pid, 2, &options(), &png).unwrap();
+            }
+        });
+        while !export.is_finished() {
+            let read = Instant::now();
+            db.read_running(|conn| project(conn, pid)).unwrap();
+            samples.push(read.elapsed());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        export.join().unwrap();
+    });
+    samples.sort();
+    let n = samples.len();
+    assert!(n > 10);
+    eprintln!("canvas exports=4 bytes={} elapsed={:?} reads={n} p95={:?} max={:?}",
+        png.len(), start.elapsed(), samples[n * 95 / 100], samples[n - 1]);
+    assert!(samples[n * 95 / 100] < Duration::from_millis(50));
+    assert!(samples[n - 1] < Duration::from_millis(250));
+}
+
+#[tokio::test]
 async fn staged_output_rejects_wrong_dimensions_and_reused_render_parameters() {
     let (_root, db, assets, bytes) = fixture();
     let input = assets.import_canvas(&db, "原图", &bytes).unwrap();

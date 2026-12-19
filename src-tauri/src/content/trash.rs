@@ -5,6 +5,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const RETENTION: &str = "trash_retention_days";
+const PURGE_BATCH: usize = 16;
 const DAY: i64 = 86_400_000;
 
 fn retention(conn: &Connection) -> Result<u32> {
@@ -52,9 +53,9 @@ fn purge_before(conn: &Connection, cutoff: Option<i64>, timestamp: i64) -> Resul
     let ids = conn
         .prepare(
             "SELECT id FROM entries WHERE deleted_at IS NOT NULL AND purged_at IS NULL
-        AND (?1 IS NULL OR deleted_at<=?1) ORDER BY id",
+        AND (?1 IS NULL OR deleted_at<=?1) ORDER BY id LIMIT ?2",
         )?
-        .query_map([cutoff], |row| row.get::<_, String>(0))?
+        .query_map(params![cutoff, if cutoff.is_some() { PURGE_BATCH as i64 } else { -1 }], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in &ids {
         purge_entry(conn, id, timestamp)?;
@@ -85,18 +86,16 @@ pub(super) fn purge_entry(conn: &Connection, id: &str, timestamp: i64) -> Result
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn trash_retention(db: State<'_, Workspace>, days: Option<u32>) -> Result<u32> {
     db.trash_retention(days)
 }
 
-#[tauri::command]
-pub fn empty_trash(app: AppHandle, db: State<'_, Workspace>) -> Result<Vec<String>> {
-    let ids = db.empty_trash()?;
-    if !ids.is_empty() {
-        let _ = app.emit("trash-emptied", &ids);
-    }
-    Ok(ids)
+#[tauri::command(async)]
+pub fn empty_trash(db: State<'_, Workspace>) -> Result<Vec<String>> {
+    // The invoking workspace applies the result immediately. Only background
+    // batches need a separate notification.
+    db.empty_trash()
 }
 
 pub fn spawn(app: AppHandle) {
@@ -105,14 +104,35 @@ pub fn spawn(app: AppHandle) {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
-            match app.state::<Workspace>().cleanup_expired_trash(now()) {
-                Ok(ids) if !ids.is_empty() => {
+            let timestamp = now();
+            let started = std::time::Instant::now();
+            let mut total = 0;
+            loop {
+                let worker = app.clone();
+                let ids = match tokio::task::spawn_blocking(move || {
+                    worker.state::<Workspace>().cleanup_expired_trash(timestamp)
+                }).await {
+                    Ok(Ok(ids)) => ids,
+                    Ok(Err(error)) if error.code() == "EXIT_PENDING" => break,
+                    Ok(Err(error)) => {
+                        eprintln!("Could not clean expired trash: {error}");
+                        break;
+                    }
+                    Err(error) => {
+                        eprintln!("Trash cleanup worker: {error}");
+                        return;
+                    }
+                };
+                let count = ids.len();
+                if count > 0 {
+                    total += count;
                     let _ = app.emit("trash-emptied", ids);
                 }
-                Err(error) if error.code() != "EXIT_PENDING" => {
-                    eprintln!("Could not clean expired trash: {error}")
-                }
-                _ => {}
+                if count < PURGE_BATCH { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if total > 0 {
+                eprintln!("trash cleanup rows={total} elapsed={}ms", started.elapsed().as_millis());
             }
         }
     });
@@ -192,6 +212,25 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn background_trash_yields_and_rechecks_retention_between_batches() {
+        let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
+        for i in 0..(PURGE_BATCH * 4 + 1) {
+            deleted(&db, i as i64 + 1);
+        }
+        let mut samples = Vec::new();
+        for _ in 0..4 {
+            let start = std::time::Instant::now();
+            assert_eq!(db.cleanup_expired_trash(10 * DAY).unwrap().len(), PURGE_BATCH);
+            samples.push(start.elapsed());
+            db.trash_retention(Some(0)).unwrap();
+            assert!(db.cleanup_expired_trash(10 * DAY).unwrap().is_empty());
+            db.trash_retention(Some(7)).unwrap();
+        }
+        eprintln!("trash batches {samples:?}");
+        assert_eq!(db.empty_trash().unwrap().len(), 1);
     }
 
     #[test]

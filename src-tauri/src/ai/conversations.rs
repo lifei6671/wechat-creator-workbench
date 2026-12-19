@@ -26,7 +26,7 @@ fn not_found() -> AppError {
     AppError::new("NOT_FOUND", "找不到该对话或修改提案")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_threads_list(db: State<'_, Workspace>, entry_id: Option<String>) -> Result<Vec<Thread>> {
     list_threads(&db, entry_id.as_deref())
 }
@@ -42,7 +42,7 @@ fn list_threads(db: &Workspace, entry_id: Option<&str>) -> Result<Vec<Thread>> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_thread_get(
     db: State<'_, Workspace>,
     entry_id: Option<String>,
@@ -59,7 +59,7 @@ pub fn ai_thread_get(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_thread_create(db: State<'_, Workspace>, entry_id: Option<String>) -> Result<String> {
     create_thread(&db, entry_id.as_deref())
 }
@@ -78,7 +78,7 @@ fn create_thread(db: &Workspace, entry_id: Option<&str>) -> Result<String> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_thread_update(
     db: State<'_, Workspace>,
     thread_id: String,
@@ -120,7 +120,7 @@ fn archive_other_threads(tx: &Transaction<'_>, current: &str) -> Result<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_thread_delete(db: State<'_, Workspace>, thread_id: String) -> Result<()> {
     db.write(|tx| {
         tx.execute("DELETE FROM ai_threads WHERE id=?1", [thread_id])?;
@@ -150,7 +150,7 @@ struct Proposal {
     description: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_messages_list(db: State<'_, Workspace>, thread_id: String) -> Result<Vec<HistoryItem>> {
     list_messages(&db, &thread_id)
 }
@@ -180,7 +180,7 @@ fn list_messages(db: &Workspace, thread_id: &str) -> Result<Vec<HistoryItem>> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_message_save(
     db: State<'_, Workspace>,
     thread_id: String,
@@ -253,7 +253,7 @@ pub enum ProposalStatus {
     Conflicted,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_proposal_status(
     db: State<'_, Workspace>,
     proposal_id: String,

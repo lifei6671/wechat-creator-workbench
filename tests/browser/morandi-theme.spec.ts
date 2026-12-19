@@ -125,9 +125,21 @@ test("registers Morandi in the existing publication panel and preserves the save
 });
 
 test("Morandi renders long articles through the existing renderer", async ({ page }) => {
+  let workers = 0;
+  page.on("worker", worker => { if (worker.url().includes("preview-worker")) workers++; });
   await page.goto("/tests/morandi-theme.html?long=1");
   const preview = page.getByRole("region", { name: "公众号排版预览" });
   await expect(preview).toHaveAttribute("aria-busy", "false", { timeout: 60_000 });
+  const probe = await page.evaluateHandle(() => {
+    const gaps: number[] = [];
+    let last = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      gaps.push(now - last);
+      last = now;
+    }, 16);
+    return () => { clearInterval(timer); return gaps; };
+  });
   const durations: Record<string, number[]> = { "plainly-tech": [], morandi: [] };
   for (const theme of ["plainly-tech", "morandi", "plainly-tech", "morandi"]) {
     const start = performance.now();
@@ -135,6 +147,15 @@ test("Morandi renders long articles through the existing renderer", async ({ pag
     await expect(page.locator(".preview-theme-label")).toHaveText(theme === "morandi" ? "莫兰迪" : "技术风格", { timeout: 30_000 });
     durations[theme].push(performance.now() - start);
   }
+  const gaps = await probe.evaluate(stop => stop());
+  await probe.dispose();
+  gaps.sort((a, b) => a - b);
+  const p95 = gaps[Math.floor(gaps.length * .95)];
+  console.log("Preview timer gaps (ms)", { workers, samples: gaps.length, p95, max: gaps.at(-1) });
+  expect(workers).toBeGreaterThanOrEqual(5);
+  expect(gaps.length).toBeGreaterThan(10);
+  expect(p95).toBeLessThan(100);
+  expect(gaps.at(-1)).toBeLessThan(1000);
   expect(await preview.locator("p").count()).toBeGreaterThan(400);
   console.log(`Warm long article render (${test.info().project.name}): ${JSON.stringify(durations)}`);
 });
