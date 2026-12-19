@@ -451,7 +451,7 @@ async fn connected(db: &Workspace, sync: &SyncConnection) -> Result<(Url, String
 }
 
 #[tauri::command]
-pub fn sync_status(db: State<'_, Workspace>) -> Result<Option<Binding>> {
+pub async fn sync_status(db: State<'_, Workspace>) -> Result<Option<Binding>> {
     Binding::read(&db)
 }
 

@@ -1740,7 +1740,7 @@ pub(super) fn activity(db: &Workspace) -> Result<Option<SyncActivity>> {
 }
 
 #[tauri::command]
-pub fn sync_activity(
+pub async fn sync_activity(
     db: State<'_, Workspace>,
     sync: State<'_, SyncConnection>,
 ) -> Result<Option<ActivitySnapshot>> {

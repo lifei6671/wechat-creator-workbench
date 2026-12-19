@@ -26,6 +26,56 @@ fn fixture() -> (tempfile::TempDir, Workspace, super::super::Assets) {
 }
 
 #[test]
+fn synced_protection_reads_the_remote_snapshot_once_and_respects_retirement_scope() {
+    let (_directory, db, assets) = fixture();
+    db.write(|tx| {
+        tx.execute_batch(r#"
+            INSERT INTO sync_binding(id,url,instance_id,epoch,device_id)
+                VALUES(1,'https://sync.example.test','instance','epoch','device');
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1625)
+            INSERT INTO assets(id,kind,sha256,created_at)
+                SELECT 'asset-'||i,'original','live-'||i,0 FROM n;
+            INSERT INTO image_gc_remote
+                SELECT id,sha256,'live','instance','epoch','{"backend":"private","current":true}'
+                FROM assets WHERE id LIKE 'asset-%';
+            INSERT INTO image_gc_remote VALUES
+                ('a','hash-0','retired','instance','epoch','{"backend":"private","current":true}'),
+                ('b','hash-1','expired','instance','epoch','{"backend":"private","current":true}'),
+                ('c','hash-6','retired','instance','old','{"backend":"private","current":true}'),
+                ('d','hash-3','expired','other','epoch','{"backend":"private","current":true}'),
+                ('e','hash-4','expired','instance','epoch','{"backend":"public","current":true}'),
+                ('f','hash-5','retired','instance','epoch','{"backend":"private","current":false}');
+            UPDATE assets SET relative_path=NULL WHERE id='output-2';
+            INSERT INTO image_version_cleanup(id,sha256,relative_path,bytes,state,created_at,due_at)
+                VALUES('local','hash-2','file-2.png',100,'expired',0,0);
+        "#)?;
+        let mut query = tx.prepare(SYNCED_HASHES)?;
+        let hashes = query.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        assert_eq!(hashes.len(), 1625 + 1 + 5);
+        for index in 0..8 {
+            assert_eq!(hashes.contains(&format!("hash-{index}")), index >= 3);
+        }
+        let scans = query.get_status(rusqlite::StatementStatus::FullscanStep);
+        assert!(scans < 5000, "scanned {scans} rows for 1634 assets and 1631 remote copies");
+        eprintln!("synced protection fullscan_steps={scans}");
+        Ok(())
+    }).unwrap();
+    let stamp = now();
+    for round in 0..2 {
+        let start = std::time::Instant::now();
+        assets.maintain_image_versions(&db, stamp + round * 600_000).unwrap();
+        eprintln!("local image maintenance round={round} elapsed={:?}", start.elapsed());
+    }
+    let waiting = db.read(|conn| {
+        Ok(conn.prepare("SELECT sha256 FROM image_version_cleanup WHERE state='waiting' ORDER BY sha256")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }).unwrap();
+    assert_eq!(waiting, ["hash-0", "hash-1"]);
+}
+
+#[test]
 fn distinguishes_originals_and_keeps_latest_five_without_self_rooting_all_history() {
     let (_directory, db, assets) = fixture();
     let preview = assets.image_version_preview(&db).unwrap();

@@ -71,7 +71,7 @@ pub fn create_main_window(app: &tauri::App) -> std::result::Result<(), Box<dyn s
         window = window.additional_browser_args(&format!("{args} --disable-gpu"));
     }
     let window = window.build()?;
-    set_window_small_icon(window.hwnd()?)?;
+    set_window_icons(window.hwnd()?)?;
     // Validate the normal bounds before showing the window or restoring maximized state.
     window.restore_state(StateFlags::SIZE | StateFlags::POSITION)?;
     ensure_usable_window_size(&window.as_ref().window())?;
@@ -112,7 +112,7 @@ pub(crate) fn ensure_usable_window_size(window: &tauri::Window) -> tauri::Result
 }
 
 #[cfg(windows)]
-fn set_window_small_icon(hwnd: windows::Win32::Foundation::HWND) -> windows::core::Result<()> {
+fn set_window_icons(hwnd: windows::Win32::Foundation::HWND) -> windows::core::Result<()> {
     use tauri::utils::platform::WINDOWS_APP_ICON_RESOURCE_ID;
     use windows::{
         Win32::{
@@ -121,8 +121,8 @@ fn set_window_small_icon(hwnd: windows::Win32::Foundation::HWND) -> windows::cor
             UI::{
                 HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
                 WindowsAndMessaging::{
-                    ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXSMICON, SM_CYSMICON,
-                    SendMessageW, WM_SETICON,
+                    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON,
+                    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
                 },
             },
         },
@@ -134,20 +134,25 @@ fn set_window_small_icon(hwnd: windows::Win32::Foundation::HWND) -> windows::cor
     unsafe {
         let instance = GetModuleHandleW(PCWSTR::null())?;
         let dpi = GetDpiForWindow(hwnd);
-        let icon = LoadImageW(
-            Some(HINSTANCE(instance.0)),
-            PCWSTR::from_raw(usize::from(WINDOWS_APP_ICON_RESOURCE_ID) as *const u16),
-            IMAGE_ICON,
-            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
-            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
-            LR_SHARED,
-        )?;
-        SendMessageW(
-            hwnd,
-            WM_SETICON,
-            Some(WPARAM(ICON_SMALL as usize)),
-            Some(LPARAM(icon.0 as isize)),
-        );
+        for (kind, width, height) in [
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+        ] {
+            let icon = LoadImageW(
+                Some(HINSTANCE(instance.0)),
+                PCWSTR::from_raw(usize::from(WINDOWS_APP_ICON_RESOURCE_ID) as *const u16),
+                IMAGE_ICON,
+                GetSystemMetricsForDpi(width, dpi),
+                GetSystemMetricsForDpi(height, dpi),
+                LR_SHARED,
+            )?;
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
     }
     Ok(())
 }
@@ -155,6 +160,35 @@ fn set_window_small_icon(hwnd: windows::Win32::Foundation::HWND) -> windows::cor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn window_exposes_both_caption_and_taskbar_icons() {
+        use windows::{
+            Win32::{
+                Foundation::WPARAM,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, ICON_BIG, ICON_SMALL, SendMessageW,
+                    WINDOW_EX_STYLE, WM_GETICON, WS_POPUP,
+                },
+            },
+            core::w,
+        };
+
+        // A hidden native window exercises the same icon resource as the desktop app.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""), WS_POPUP,
+                0, 0, 100, 100, None, None, None, None,
+            ).unwrap();
+            set_window_icons(hwnd).unwrap();
+            let icons = [ICON_SMALL, ICON_BIG].map(|kind| {
+                SendMessageW(hwnd, WM_GETICON, Some(WPARAM(kind as usize)), None).0
+            });
+            DestroyWindow(hwnd).unwrap();
+            assert!(icons.iter().all(|&icon| icon != 0), "{icons:?}");
+        }
+    }
 
     #[test]
     fn gpu_acceleration_defaults_on_and_persists_changes() {
