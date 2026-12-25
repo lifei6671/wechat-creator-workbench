@@ -88,7 +88,8 @@ export function WorkspaceSearch({ query, caseSensitive, inputRef, onQuery, onCas
     setOpen(false);
   }}>
     <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Anchor virtualRef={anchor} />
+      {/* Activity 恢复时 Radix 可能仍引用已卸载的触发按钮，打开时重新注册输入框。 */}
+      <Popover.Anchor key={open ? "open" : "closed"} virtualRef={anchor} />
       <div ref={anchor} className="workspace-search-field">
         <Search size={15} aria-hidden="true" />
         <input autoFocus ref={element => {

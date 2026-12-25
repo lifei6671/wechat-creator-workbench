@@ -81,7 +81,13 @@ for (const platform of ["Win32", "MacIntel"]) for (const view of ["folders", "se
       await expect(more).toBeEnabled();
       await more.click();
       await expect(panel.locator(".entry-row")).toHaveCount(90);
-      await panel.getByRole("textbox", { name: "搜索笔记", exact: true }).fill("保留");
+      const input = panel.getByRole("textbox", { name: "搜索笔记", exact: true });
+      await input.click();
+      const field = (await panel.locator(".workspace-search-field").boundingBox())!;
+      const syntax = page.getByRole("dialog", { name: "搜索语法", exact: true });
+      await expect(syntax).toBeVisible();
+      await expect.poll(async () => (await syntax.boundingBox())!.y).toBeGreaterThan(field.y + field.height);
+      await input.fill("保留");
       await expect(panel.locator(".entry-row")).toHaveCount(30);
       await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBe(0);
     } else {
