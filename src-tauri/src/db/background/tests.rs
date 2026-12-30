@@ -136,7 +136,7 @@ fn crossing_target_coalesces_follow_up_commits_before_backfilling() {
     }
     db.read(|conn| {
         let (frames, done) = progress(conn);
-        assert!(frames >= TARGET && frames < HIGH_WATER);
+        assert!((TARGET..HIGH_WATER).contains(&frames));
         assert_eq!(
             done,
             0,
