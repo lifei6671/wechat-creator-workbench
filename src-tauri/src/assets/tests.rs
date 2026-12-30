@@ -386,7 +386,7 @@ fn active_or_external_svg_content_cannot_be_stored_or_uploaded_as_an_original() 
 async fn external_svg_limits_reject_dtd_and_oversized_images() {
     let dtd = br#"<!DOCTYPE svg [<!ENTITY external SYSTEM "file:///example.txt">]>
         <svg xmlns="http://www.w3.org/2000/svg" width="10" height="4"><text>&external;</text></svg>"#;
-    let oversized = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="1"/>"#;
+    let oversized = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16001" height="1"/>"#;
     assert_eq!(
         remote_image::normalize(dtd.to_vec())
             .await
@@ -401,6 +401,33 @@ async fn external_svg_limits_reject_dtd_and_oversized_images() {
             .code(),
         "IMAGE_SIZE"
     );
+}
+
+#[tokio::test]
+async fn large_svg_keeps_original_dimensions_and_scales_the_whole_bitmap() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="780" height="1660" viewBox="0 0 390 830">
+        <rect x="370" y="810" width="20" height="20" fill="#f00"/>
+    </svg>"##;
+    let original = remote_image::normalize(svg.to_vec()).await.unwrap();
+    assert_eq!(original, svg);
+    assert_eq!(asset_header(&original).unwrap(), (AssetFormat::Svg, 780, 1660));
+    let png = remote_image::bitmap(original).unwrap();
+    let rendered = image::load_from_memory(&png).unwrap().to_rgba8();
+    let (w, h) = rendered.dimensions();
+    assert!(w * h <= 1024 * 1024);
+    assert!((w as f64 - h as f64 * 780.0 / 1660.0).abs() < 1.0);
+    assert_eq!(rendered.get_pixel(w - 5, h - 5).0, [255, 0, 0, 255]);
+}
+
+#[tokio::test]
+async fn external_svg_is_rasterized_within_the_edge_limit() {
+    for (height, expected) in [(1, 1), (3, 2)] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="{height}" onload="alert(1)"/>"#
+        );
+        let png = remote_image::normalize(svg.into_bytes()).await.unwrap();
+        assert_eq!(image_header(&png).unwrap(), (ImageFormat::Png, 2048, expected));
+    }
 }
 
 #[tokio::test]
