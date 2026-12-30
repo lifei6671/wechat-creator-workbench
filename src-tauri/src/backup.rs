@@ -22,6 +22,7 @@ pub struct Backups {
     files: Files,
     prepared: Mutex<Option<(String, PendingRestore)>>,
     notice: Option<RestoreNotice>,
+    has_migrated_preferences: bool,
 }
 
 impl Backups {
@@ -38,11 +39,18 @@ impl Backups {
     pub fn open(root: &Path) -> Result<(Workspace, Self)> {
         let files = Files::new(root)?;
         let (db, notice) = files.open()?;
+        // Only an imported database can supply these settings. Inspect it before
+        // background maintenance starts competing for the first paint.
+        let has_migrated_preferences = db.read(|conn| Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_settings WHERE key='migration_preferences')",
+            [], |row| row.get(0),
+        )?))?;
         Ok((
             db,
             Self {
                 files,
                 prepared: Mutex::new(None),
+                has_migrated_preferences,
                 notice,
             },
         ))
@@ -75,7 +83,7 @@ fn progress(app: &AppHandle, stage: &'static str) {
     let _ = app.emit_to("main", "backup-progress", stage);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_settings(db: State<'_, Workspace>) -> Result<BackupSettings> {
     Ok(BackupSettings {
         settings: store::settings(&db)?,
@@ -83,7 +91,7 @@ pub fn backup_settings(db: State<'_, Workspace>) -> Result<BackupSettings> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_configure(
     db: State<'_, Workspace>,
     target: Target,
@@ -92,7 +100,7 @@ pub fn backup_configure(
     store::configure(&db, target, secret)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_use_image_storage(db: State<'_, Workspace>) -> Result<()> {
     let profile = db
         .read(crate::assets::s3::Profile::active)?
@@ -273,11 +281,15 @@ pub async fn backup_export_workspace(
     Ok(Some(saved))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_take_preferences(
+    backups: State<'_, Backups>,
     db: State<'_, Workspace>,
 ) -> Result<Option<std::collections::BTreeMap<String, serde_json::Value>>> {
     use rusqlite::OptionalExtension;
+    if !backups.has_migrated_preferences {
+        return Ok(None);
+    }
     db.write(|tx| {
         let value: Option<String> = tx
             .query_row(
@@ -360,7 +372,7 @@ pub async fn backup_commit_restore(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_restore_notice(backups: State<'_, Backups>) -> Option<RestoreNotice> {
     backups.notice.clone()
 }

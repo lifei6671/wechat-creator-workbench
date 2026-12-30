@@ -9,6 +9,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod pending;
+pub(crate) use pending::{defer_autosave, flush_pending};
+
 static JIEBA: LazyLock<Jieba> = LazyLock::new(Jieba::new);
 // Update together with the pinned jieba-rs version, dictionary, or tokenization rules.
 // A different signature keeps old tokens out of queries until the background rebuild switches.

@@ -485,6 +485,7 @@ fn rank(conn: &Connection, input: &Input, pool: Vec<Candidate>) -> Result<Vec<Ca
         .join(" OR ");
     let mut body_rank = HashMap::new();
     if !fts_query.is_empty() {
+        crate::search_index::flush_pending(conn)?;
         let eligible = serde_json::to_string(
             &pool
                 .iter()

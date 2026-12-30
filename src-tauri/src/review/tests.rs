@@ -6,6 +6,18 @@ use tokio::{
     net::TcpListener,
 };
 
+#[test]
+fn cache_history_reads_do_not_queue_behind_an_active_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let writer = cache::open(directory.path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let reader = cache::open(directory.path()).unwrap();
+    reader.busy_timeout(Duration::ZERO).unwrap();
+    assert!(cache::list(&reader, "article", now()).unwrap().is_empty());
+    cache::usage(&reader, now()).unwrap();
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
 fn response(fragment: &str, label: u8) -> Value {
     json!({"status":"success","labels_ratio":{"0":0.2,"1":0.5,"2":0.3},
         "ratio_confidence":0.8,"softmax_confidence":0.9,

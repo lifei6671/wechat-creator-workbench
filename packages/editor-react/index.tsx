@@ -8,7 +8,7 @@ import { DOMParser, DOMSerializer, Fragment, Slice, type Node as ProseNode } fro
 import { AllSelection, NodeSelection, Plugin, PluginKey, Selection, TextSelection, type EditorState, type Transaction } from "@milkdown/kit/prose/state";
 import { cellAround, CellSelection, isInTable } from "@milkdown/kit/prose/tables";
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
-import { Transform } from "@milkdown/kit/prose/transform";
+import { AddMarkStep, Transform } from "@milkdown/kit/prose/transform";
 import { $prose, $useKeymap, $view } from "@milkdown/kit/utils";
 import { DomTooltips, Tooltip } from "../ui-react/Tooltip";
 import DOMPurify from "dompurify";
@@ -28,7 +28,7 @@ import "@milkdown/kit/prose/view/style/prosemirror.css";
 import "@milkdown/kit/prose/tables/style/tables.css";
 import "@milkdown/kit/prose/gapcursor/style/gapcursor.css";
 import "./editor.css";
-import { completeInlineLink, inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairImageOpeningBracket, repairInlineStrong } from "./inline-changes";
+import { completeInlineMarkdown, inlineChangedBlocks, insertCodeFence, promoteCodeFence, repairInlineStrong } from "./inline-changes";
 import type { WorkspaceSearchHit } from "../shared-types";
 import { locateSearchHit } from "./search-location";
 import { projectReviewText, reviewRanges, type ReviewSnapshot, type ReviewMark, type ReviewRange } from "./review-projection";
@@ -144,7 +144,7 @@ const imageUploadUpdate = new PluginKey("workbenchImageUploadUpdate");
 const pasteProgress = new PluginKey("workbenchPasteProgress");
 const searchHighlights = new PluginKey<DecorationSet>("workbenchSearchHighlights");
 const workspaceSearchHighlights = new PluginKey<DecorationSet>("workspaceSearchHighlights");
-const embeddedImage = /^data:(image\/(?:png|jpeg|gif|webp));base64,/i;
+const embeddedImage = /^data:(image\/(?:png|jpeg|gif|webp|svg\+xml));base64,/i;
 
 async function readPaste(io: ClipboardIO, plainText?: boolean): Promise<ClipboardContent> {
   const payload = await io.read(plainText);
@@ -164,7 +164,7 @@ async function readPaste(io: ClipboardIO, plainText?: boolean): Promise<Clipboar
       task = (async () => {
         const bytes = Uint8Array.from(atob(source.slice(mime[0].length)), char => char.charCodeAt(0));
         const type = mime[1].toLowerCase();
-        return importImage(new File([bytes], `粘贴图片.${type.split("/")[1]}`, { type }));
+        return importImage(new File([bytes], `粘贴图片.${type.split(/[\/+]/)[1]}`, { type }));
       })().catch(error => { io.onError(error); return source; });
       imported.set(source, task);
     }
@@ -800,7 +800,7 @@ export function MarkdownEditor(props: Props) {
                 const lastEdit = changes.filter(change => change.docChanged).at(-1);
                 const tr = promoteCodeFence(view.state, changes)
                   ?? (lastEdit?.doc === view.state.doc
-                    ? repairImageOpeningBracket(lastEdit, view.state, source => ctx.get(remarkCtx).parse(source))
+                    ? completeInlineMarkdown(lastEdit, view.state, source => ctx.get(remarkCtx).parse(source))
                       ?.setMeta("composition", lastEdit.getMeta("composition")) : null);
                 if (tr) view.dispatch(tr);
               }, 0);
@@ -970,7 +970,16 @@ export function MarkdownEditor(props: Props) {
       .use($prose(ctx => new Plugin({
         appendTransaction(transactions, _old, state) {
           const transaction = transactions.at(-1);
-          if (!transaction || isHistoryTransaction(transaction)) return null;
+          if (!transaction) return null;
+          if (isHistoryTransaction(transaction)) {
+            // History restores the link, but not the stored marks for typing after it.
+            const last = transaction.steps.at(-1);
+            if (last instanceof AddMarkStep && last.mark.type.name === "link"
+              && state.selection.empty && state.selection.from === last.to) {
+              return state.tr.removeStoredMark(last.mark);
+            }
+            return null;
+          }
           if (transaction.docChanged && !transaction.getMeta(documentLayout)) {
             const changes = [...fenceComposition, ...transactions];
             fenceComposition = [];
@@ -980,8 +989,7 @@ export function MarkdownEditor(props: Props) {
               if (fence) return fence;
             }
           }
-          return (ctx.get(editorViewCtx).composing ? null : repairImageOpeningBracket(transaction, state, source => ctx.get(remarkCtx).parse(source)))
-            ?? completeInlineLink(transaction, state, source => ctx.get(remarkCtx).parse(source))
+          return (ctx.get(editorViewCtx).composing ? null : completeInlineMarkdown(transaction, state, source => ctx.get(remarkCtx).parse(source)))
             ?? repairInlineStrong(transaction, state, source => ctx.get(parserCtx)(source));
         },
       })))
@@ -1474,7 +1482,7 @@ export function MarkdownEditor(props: Props) {
               if (!plainText && io.localizeImage) tr.mapping.maps[0]?.forEach((_oldFrom, _oldTo, start, end) => {
                 if (start < end) images.push(...pastedImages(tr.doc, start, end));
               });
-              view.dispatch(tr.setMeta("uiEvent", "paste"));
+              view.dispatch(tr.setMeta("uiEvent", "paste").setMeta("plainText", plainText));
               if (io.localizeImage) localizeImages(view, images, io.localizeImage, io.onError, tr.doc);
             }, io.onError, { pasteOffset: asText ? undefined : 0 });
             return true;

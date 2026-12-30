@@ -16,7 +16,7 @@ fn number(value: &Value, key: &str) -> Result<i64> {
     value[key].as_i64().ok_or_else(super::super::protocol_error)
 }
 
-fn catalog_key(feed: &Feed) -> Result<String> {
+pub(super) fn catalog_key(feed: &Feed) -> Result<String> {
     let devices = feed.active_devices.iter().collect::<BTreeSet<_>>();
     serde_json::to_string(&(&feed.data_tag, devices)).map_err(super::super::invalid_response)
 }
@@ -29,8 +29,19 @@ pub(super) fn import(conn: &Connection, feed: &Feed, ids: Option<&BTreeSet<Strin
     if feed.data_unchanged {
         return Ok(());
     }
+    let before = conn.total_changes();
     if !feed.data_delta {
-        conn.execute_batch("DELETE FROM sync_plan_jobs;DELETE FROM sync_plan_heads;DELETE FROM sync_plan_copies;DELETE FROM sync_plan_protections;")?;
+        // Drop only absent keys, in foreign-key order, before reusing object keys.
+        let keys = |items: &[Value]| -> Result<String> {
+            let ids = items.iter().map(|v| text(v, "id")).collect::<Result<Vec<_>>>()?;
+            serde_json::to_string(&ids).map_err(super::super::invalid_response)
+        };
+        let copies = keys(&feed.copies)?;
+        conn.execute("DELETE FROM sync_plan_jobs WHERE id NOT IN (SELECT value FROM json_each(?1))
+            OR (restored_copy_id IS NOT NULL AND restored_copy_id NOT IN (SELECT value FROM json_each(?2)))",
+            params![keys(&feed.jobs)?, copies])?;
+        conn.execute("DELETE FROM sync_plan_heads WHERE copy_id NOT IN (SELECT value FROM json_each(?1))", [&copies])?;
+        conn.execute("DELETE FROM sync_plan_copies WHERE id NOT IN (SELECT value FROM json_each(?1))", [&copies])?;
     }
     for id in &feed.removed_jobs {
         conn.execute("DELETE FROM sync_plan_jobs WHERE id=?1", [id])?;
@@ -44,45 +55,62 @@ pub(super) fn import(conn: &Connection, feed: &Feed, ids: Option<&BTreeSet<Strin
         .iter()
         .filter(|copy| ids.is_none_or(|ids| copy["id"].as_str().is_some_and(|id| ids.contains(id))))
     {
-        conn.execute("INSERT INTO sync_plan_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,due_at,created_epoch)
+        conn.prepare_cached("INSERT INTO sync_plan_copies(id,backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,due_at,created_epoch)
           VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(id) DO UPDATE SET
-          state=excluded.state,due_at=excluded.due_at,managed=excluded.managed,created_epoch=excluded.created_epoch",params![
+          (backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,due_at,created_epoch) =
+          (excluded.backend,excluded.scope,excluded.object_key,excluded.generation,excluded.source_sha256,excluded.content_sha256,excluded.size_bytes,excluded.managed,excluded.state,excluded.created_at,excluded.due_at,excluded.created_epoch)
+          WHERE (backend,scope,object_key,generation,source_sha256,content_sha256,size_bytes,managed,state,created_at,due_at,created_epoch) IS NOT
+          (excluded.backend,excluded.scope,excluded.object_key,excluded.generation,excluded.source_sha256,excluded.content_sha256,excluded.size_bytes,excluded.managed,excluded.state,excluded.created_at,excluded.due_at,excluded.created_epoch)")?.execute(params![
             text(copy,"id")?,text(copy,"backend")?,text(copy,"scope")?,text(copy,"key")?,text(copy,"generation")?,text(copy,"sha256")?,
             text(copy,"contentSha256")?,number(copy,"bytes")?,copy["managed"].as_bool().ok_or_else(super::super::protocol_error)?,text(copy,"state")?,
             number(copy,"createdAt")?,copy["dueAt"].as_i64(),text(copy,"createdEpoch")?])?;
-        if copy["backend"] == "private" {
-            if copy["current"] == true {
-                conn.execute("INSERT INTO sync_plan_heads VALUES(?1,?2) ON CONFLICT(sha256) DO UPDATE SET copy_id=excluded.copy_id",params![text(copy,"sha256")?,text(copy,"id")?])?;
-            } else {
-                conn.execute(
-                    "DELETE FROM sync_plan_heads WHERE copy_id=?1",
-                    [text(copy, "id")?],
-                )?;
-            }
+        if copy["backend"] == "private" && copy["current"] == true {
+            conn.prepare_cached("INSERT INTO sync_plan_heads VALUES(?1,?2) ON CONFLICT(sha256)
+                DO UPDATE SET copy_id=excluded.copy_id WHERE copy_id IS NOT excluded.copy_id")?
+                .execute(params![text(copy,"sha256")?,text(copy,"id")?])?;
+        } else {
+            conn.prepare_cached("DELETE FROM sync_plan_heads WHERE sha256=?1 AND copy_id=?2")?
+                .execute(params![text(copy,"sha256")?,text(copy,"id")?])?;
         }
     }
     for job in feed.jobs.iter().filter(|job| {
         ids.is_none_or(|ids| job["copy_id"].as_str().is_some_and(|id| ids.contains(id)))
     }) {
-        conn.execute("INSERT INTO sync_plan_jobs(id,copy_id,generation,round_id,executor,state,backup_verified,created_at,removed_at,expires_at,error,restored_copy_id)
+        conn.prepare_cached("INSERT INTO sync_plan_jobs(id,copy_id,generation,round_id,executor,state,backup_verified,created_at,removed_at,expires_at,error,restored_copy_id)
           VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO UPDATE SET
-          state=excluded.state,backup_verified=excluded.backup_verified,removed_at=excluded.removed_at,expires_at=excluded.expires_at,
-          error=excluded.error,restored_copy_id=excluded.restored_copy_id,executor=excluded.executor",params![text(job,"id")?,text(job,"copy_id")?,
+          (copy_id,generation,round_id,executor,state,backup_verified,created_at,removed_at,expires_at,error,restored_copy_id) =
+          (excluded.copy_id,excluded.generation,excluded.round_id,excluded.executor,excluded.state,excluded.backup_verified,excluded.created_at,excluded.removed_at,excluded.expires_at,excluded.error,excluded.restored_copy_id)
+          WHERE (copy_id,generation,round_id,executor,state,backup_verified,created_at,removed_at,expires_at,error,restored_copy_id) IS NOT
+          (excluded.copy_id,excluded.generation,excluded.round_id,excluded.executor,excluded.state,excluded.backup_verified,excluded.created_at,excluded.removed_at,excluded.expires_at,excluded.error,excluded.restored_copy_id)")?.execute(params![text(job,"id")?,text(job,"copy_id")?,
             text(job,"generation")?,text(job,"round_id")?,text(job,"executor")?,text(job,"state")?,number(job,"backup_verified")?,number(job,"created_at")?,
             job["removed_at"].as_i64(),job["expires_at"].as_i64(),job["error"].as_str(),job["restored_copy_id"].as_str()])?;
     }
     for hash in &feed.removed_protections {
         conn.execute("DELETE FROM sync_plan_protections WHERE sha256=?1", [hash])?;
     }
+    // Deltas carry the complete set of owners for each changed hash.
+    if !feed.data_delta || !feed.protections.is_empty() {
+        let pins = serde_json::to_string(&feed.protections).map_err(super::super::invalid_response)?;
+        conn.execute("WITH incoming AS MATERIALIZED (
+              SELECT value->>'sha256' AS sha256, value->>'reason' AS reason, value->>'owner' AS owner FROM json_each(?1)
+            ) DELETE FROM sync_plan_protections WHERE (sha256,reason,owner) IN (
+              SELECT sha256,reason,owner FROM sync_plan_protections WHERE ?2 OR sha256 IN (SELECT sha256 FROM incoming)
+              EXCEPT SELECT * FROM incoming)", params![pins, !feed.data_delta])?;
+    }
     for pin in &feed.protections {
-        conn.execute("INSERT INTO sync_plan_protections VALUES(?1,?2,?3,?4) ON CONFLICT(sha256,reason,owner) DO NOTHING",params![
+        conn.prepare_cached("INSERT INTO sync_plan_protections VALUES(?1,?2,?3,?4) ON CONFLICT(sha256,reason,owner)
+            DO UPDATE SET created_at=excluded.created_at WHERE created_at IS NOT excluded.created_at")?.execute(params![
             text(pin,"sha256")?,text(pin,"reason")?,text(pin,"owner")?,number(pin,"created_at")?])?;
+    }
+    // A full repair can replace missing rows even when the server tag is unchanged.
+    if conn.total_changes() != before {
+        conn.execute("UPDATE sync_plan_meta SET cached_revision=-1 WHERE cached_revision<>-1", [])?;
     }
     Ok(())
 }
 
 fn decisions(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result<Decisions> {
-    db.maintenance(|conn| {
+    db.maintenance_named("image_gc.decisions", |conn| {
         let now=crate::db::now();
         let catalog=catalog_key(feed)?;
         let (revision,local,session,cached):(i64,i64,i64,Option<String>)=conn.query_row("SELECT revision,local_revision,image_session_size(),

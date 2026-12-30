@@ -263,7 +263,7 @@ fn copy_verified(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn storage_status(storage: State<'_, LocalStorage>) -> StorageStatus {
     StorageStatus {
         directory: display_path(&storage.root),

@@ -232,7 +232,7 @@ fn delete_key(entry: &keyring::Entry) -> Result<()> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_settings(db: State<'_, Workspace>) -> Result<SettingsView> {
     Ok(Settings::load(&db)?.view())
 }
@@ -246,22 +246,25 @@ pub async fn ai_agent_versions() -> [(Agent, Option<String>); 2] {
     [(Agent::Codex, codex), (Agent::ClaudeCode, claude_code)]
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_save_preferences(
+    service: State<'_, super::AiService>,
     db: State<'_, Workspace>,
     preferences: Preferences,
 ) -> Result<SettingsView> {
+    let _write = service.settings_write.lock().expect("AI settings lock poisoned");
     Settings::load(&db)?.save_preferences(&db, preferences)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_model_has_key(db: State<'_, Workspace>, id: String) -> Result<bool> {
     let settings = Settings::load(&db)?;
     Ok(read_key(&settings.model(&id)?.credential(&db)?)?.is_some())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_save_model(
+    service: State<'_, super::AiService>,
     db: State<'_, Workspace>,
     id: Option<String>,
     kind: ModelKind,
@@ -269,6 +272,7 @@ pub fn ai_save_model(
     config: ModelConfig,
     api_key: Option<String>,
 ) -> Result<SettingsView> {
+    let _write = service.settings_write.lock().expect("AI settings lock poisoned");
     let mut settings = Settings::load(&db)?;
     let config = config.validate(kind)?;
     let name = name.trim().to_owned();
@@ -320,8 +324,13 @@ pub fn ai_save_model(
     Ok(settings.view())
 }
 
-#[tauri::command]
-pub fn ai_delete_model(db: State<'_, Workspace>, id: String) -> Result<SettingsView> {
+#[tauri::command(async)]
+pub fn ai_delete_model(
+    service: State<'_, super::AiService>,
+    db: State<'_, Workspace>,
+    id: String,
+) -> Result<SettingsView> {
+    let _write = service.settings_write.lock().expect("AI settings lock poisoned");
     let mut settings = Settings::load(&db)?;
     let entry = settings.model(&id)?.credential(&db)?;
     settings.models.retain(|model| model.id != id);

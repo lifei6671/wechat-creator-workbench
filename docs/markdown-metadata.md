@@ -1,8 +1,8 @@
 # Markdown 属性导入与导出
 
-“导出 Markdown”和“Markdown 和图片”中的 `article.md` 都在文件顶部写入 YAML frontmatter，格式参考 [Obsidian Properties](https://obsidian.md/help/properties)。
+“导出 Markdown”和“Markdown 和图片”中的 `article.md` 都在文件顶部写入 YAML frontmatter，格式参考 [Obsidian Properties](https://obsidian.md/help/properties)。文档标题保留在 `title` 属性中，并在元数据下方显示为一级标题。标题为空时直接输出正文。
 
-```yaml
+```markdown
 ---
 title: 文章标题
 kind: article
@@ -20,7 +20,9 @@ customPropertyTypes:
   截止日期: date
   相关项目: tags
 ---
-# 正文标题
+# 文章标题
+
+## 正文章节
 
 正文内容。
 ```
@@ -35,7 +37,7 @@ customPropertyTypes:
 
 导入其他工具生成的 frontmatter 时，无类型记录的自定义文本、`YYYY-MM-DD` 日期和文本列表会自动识别；数字、布尔值转为文本。自定义嵌套对象不支持，导入会报错。YAML 语法错误、重复字段和不符合属性类型的值也会报错。
 
-元数据中有 `title` 时，正文首行标题保留；没有 `title` 时，使用正文开头的一级标题，其次使用文件名。没有 frontmatter 的 Markdown 和 TXT 保持原有导入规则。
+元数据中有 `title` 时，重新导入会将紧跟元数据的同名文档标题识别为标题，保留正文中的其他标题。没有 `title` 时，使用正文开头的一级标题，其次使用文件名。没有 frontmatter 的 Markdown 和 TXT 保持原有导入规则。
 
 ## 图片与工作区信息
 

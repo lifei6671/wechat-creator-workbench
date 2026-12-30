@@ -211,7 +211,7 @@ impl Workspace {
     }
 
     pub fn library_with_article_counts(&self, include_counts: bool) -> Result<Library> {
-        self.read(|conn| {
+        self.read_snapshot(|conn| {
             let categories = conn.prepare("SELECT id, parent_id, name, sort_order, icon, icon_color FROM categories ORDER BY sort_order, id")?
                 .query_map([], category_row)?
                 .collect::<rusqlite::Result<_>>()?;

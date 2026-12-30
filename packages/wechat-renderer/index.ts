@@ -1,4 +1,5 @@
 import juice from "juice";
+import { highlightCode, inlineStyles } from "./format";
 import dollarmath from "markdown-it-dollarmath";
 import footnote from "markdown-it-footnote";
 import type { PluginSimple } from "markdown-it";
@@ -218,6 +219,20 @@ export function parseWechat(markdown: string, sources: SourceFragment[], githubR
   return { body: sanitizeRenderedMarkdown(parser.render(markdown), { githubRepo, preserveFigures }), fragments, markerPrefix };
 }
 
+// Each revision owns one worker and sends one request at a time.
+function formatPreview<T>(worker: Worker, task: object, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  let cancel: () => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    cancel = () => reject(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
+    worker.onmessage = ({ data }) => data.error === undefined ? resolve(data.result) : reject(new Error(data.error));
+    worker.onerror = event => reject(new Error(event.message));
+    worker.postMessage(task);
+  });
+  return promise.finally(() => signal?.removeEventListener("abort", cancel));
+}
+
 export async function renderWechat(input: RenderInput, services: RenderServices): Promise<RenderedWechat> {
   const theme = wechatThemes.find(theme => theme.id === input.themeId) ?? wechatThemes[0];
   const sources = /\$|mermaid/.test(input.markdown) ? await services.sources(input.markdown) : [];
@@ -276,6 +291,7 @@ export async function renderWechat(input: RenderInput, services: RenderServices)
   const warnings: string[] = [];
   const blobUrls: string[] = [];
   const captionImages: HTMLImageElement[] = [];
+  let worker: Worker | undefined;
   const dispose = () => blobUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
 
   function insertImage(node: Element, image: ImageResult, alt: string, inline = false, caption = false) {
@@ -334,14 +350,19 @@ export async function renderWechat(input: RenderInput, services: RenderServices)
 
     const code = Array.from(article.querySelectorAll<HTMLElement>("pre > code"));
     services.signal?.throwIfAborted();
-    if (code.some(node => Array.from(node.classList).some(cl => cl.startsWith("language-")))) {
-      const { default: highlighter } = await import("highlight.js/lib/common");
-      for (const node of code) {
-        const language = Array.from(node.classList).find(cl => cl.startsWith("language-"))?.slice(9);
-        if (language && highlighter.getLanguage(language)) {
-          node.innerHTML = highlighter.highlight(node.textContent ?? "", { language, ignoreIllegals: true }).value;
-        }
-      }
+    if (input.output === "preview" && input.markdown.length >= 4096 && typeof Worker !== "undefined") {
+      worker = new Worker(new URL("./preview-worker.ts", import.meta.url), { type: "module" });
+    }
+    const blocks = code.map(node => ({
+      language: Array.from(node.classList).find(cl => cl.startsWith("language-"))?.slice(9) ?? "",
+      text: node.textContent ?? "",
+    }));
+    if (blocks.some(block => block.language)) {
+      const highlighted = worker
+        ? await formatPreview<Awaited<ReturnType<typeof highlightCode>>>(worker, { blocks }, services.signal)
+        : await highlightCode(blocks);
+      services.signal?.throwIfAborted();
+      highlighted.forEach((html, i) => { if (html !== null) code[i].innerHTML = html; });
     }
     for (const figure of article.querySelectorAll("figure")) {
       const section = document.createElement("section");
@@ -377,7 +398,11 @@ export async function renderWechat(input: RenderInput, services: RenderServices)
     if (gzhDesign) applyGzhDesign(article);
     if (theme.id === "morandi") applyMorandi(article);
     const template = document.createElement("template");
-    template.innerHTML = juice.inlineContent(article.outerHTML, wechatThemeCss(theme), { removeStyleTags: true, preserveImportant: true });
+    const html = article.outerHTML;
+    const css = wechatThemeCss(theme);
+    template.innerHTML = worker
+      ? await formatPreview<string>(worker, { html, css }, services.signal)
+      : inlineStyles(html, css);
     // Plainly's WeChat converter supplies an explicit width attribute for full-width tables.
     for (const table of template.content.querySelectorAll("table")) {
       if (table.style.width === "100%" && !table.hasAttribute("width")) table.setAttribute("width", "100%");
@@ -426,5 +451,7 @@ export async function renderWechat(input: RenderInput, services: RenderServices)
   } catch (error) {
     dispose();
     throw error;
+  } finally {
+    worker?.terminate();
   }
 }

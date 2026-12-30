@@ -23,6 +23,36 @@ for (const source of [`[${title}](${url})`, `[**${title}**](${url})`, `**[${titl
   });
 }
 
+test("recognizes a URL pasted into both parts of a hand-typed []()", async ({ page }) => {
+  await page.goto("/tests/editor-link-input.html");
+  const editor = page.getByRole("textbox", { name: "正文", exact: true });
+  await expect.poll(() => page.evaluate(() => window.editorLinkInput.markdown())).toBe("");
+  await editor.click();
+  await page.keyboard.type("前文[]()。");
+  const pasteUrl = () => page.evaluate(value => {
+    document.dispatchEvent(new Event("selectionchange"));
+    window.editorLinkInput.paste(value);
+  }, url);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowLeft");
+  await pasteUrl();
+  await expect(editor).toHaveText(`前文[${url}]()。`);
+  await expect(editor.locator("a")).toHaveCount(0);
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await pasteUrl();
+  await expect(editor.locator("a")).toHaveAttribute("href", url);
+  await expect(editor.locator("a")).toHaveText(url);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(editor).toHaveText(`前文[${url}]()。`);
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect(editor.locator("a")).toHaveAttribute("href", url);
+  await page.keyboard.type("续");
+  await expect(editor.locator("a")).toHaveText(url);
+  await page.evaluate(() => window.editorLinkInput.reload());
+  await expect(editor.locator("a")).toHaveAttribute("href", url);
+  await expect(editor).toContainText("续。");
+});
+
 test("preserves pasted Markdown and leaves escaped syntax and bare URLs as text", async ({ page }) => {
   await page.goto("/tests/editor-link-input.html");
   const editor = page.getByRole("textbox", { name: "正文", exact: true });

@@ -32,22 +32,55 @@ pub use macos_instance::macos_instance;
 
 const CLOSE_TO_TRAY: &str = "close_to_tray";
 
-#[tauri::command]
-pub fn close_to_tray(db: State<'_, Workspace>, enabled: Option<bool>) -> Result<bool> {
-    close_to_tray_preference(&db, enabled)
+pub struct TrayPreference {
+    enabled: AtomicBool,
+    write: std::sync::Mutex<()>,
 }
 
-fn close_to_tray_preference(db: &Workspace, enabled: Option<bool>) -> Result<bool> {
-    if let Some(enabled) = enabled {
+impl TrayPreference {
+    pub fn load(db: &Workspace) -> Result<Self> {
+        let enabled = match db.setting::<bool>(CLOSE_TO_TRAY) {
+            Ok(value) => value.unwrap_or(true),
+            Err(error) if error.code() == "SETTINGS" => {
+                eprintln!("Invalid close_to_tray setting, using the default: {error}");
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            enabled: AtomicBool::new(enabled),
+            write: std::sync::Mutex::new(()),
+        })
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn update(&self, db: &Workspace, enabled: bool) -> Result<()> {
+        let _write = self.write.lock().expect("tray preference lock poisoned");
         db.set_setting(CLOSE_TO_TRAY, &enabled)?;
+        self.enabled.store(enabled, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[tauri::command(async)]
+pub fn close_to_tray(
+    db: State<'_, Workspace>,
+    preference: State<'_, TrayPreference>,
+    enabled: Option<bool>,
+) -> Result<bool> {
+    if let Some(enabled) = enabled {
+        preference.update(&db, enabled)?;
         return Ok(enabled);
     }
-    Ok(db.setting(CLOSE_TO_TRAY)?.unwrap_or(true))
+    Ok(preference.enabled())
 }
 
 pub fn close_workspace(window: &Window) -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
-    if close_to_tray_preference(&window.state::<Workspace>(), None)? {
+    if window.state::<TrayPreference>().enabled() {
         let pending = window.state::<HideRequest>();
         if !pending.0.swap(true, Ordering::AcqRel)
             && let Err(error) = window.emit("app-hide-requested", ())
@@ -128,16 +161,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_close_checks_remain_responsive_while_the_workspace_is_locked() {
+        use std::time::{Duration, Instant};
+        let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
+        let tray = TrayPreference::load(&db).unwrap();
+        let (ready, held) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let workspace = &db;
+            scope.spawn(move || workspace.write(|_| {
+                ready.send(()).unwrap();
+                done.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            }).unwrap());
+            held.recv().unwrap();
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                assert!(tray.enabled());
+                assert!(!db.exit_committed());
+            }
+            eprintln!("10000 native close checks during a write: {:?}", start.elapsed());
+            release.send(()).unwrap();
+        });
+        db.finish_exit();
+        assert!(db.exit_committed());
+    }
+
+    #[test]
+    fn invalid_imported_tray_preference_can_be_corrected_after_startup() {
+        let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
+        db.set_setting(CLOSE_TO_TRAY, &serde_json::Value::Null).unwrap();
+        let tray = TrayPreference::load(&db).unwrap();
+        assert!(tray.enabled());
+        tray.update(&db, false).unwrap();
+        assert_eq!(db.setting::<bool>(CLOSE_TO_TRAY).unwrap(), Some(false));
+    }
+
+    #[test]
     fn closing_to_tray_defaults_on_and_persists_changes() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("workspace.db");
         let db = Workspace::open(&path).unwrap();
-        assert!(close_to_tray_preference(&db, None).unwrap());
-        assert!(!close_to_tray_preference(&db, Some(false)).unwrap());
+        let tray = TrayPreference::load(&db).unwrap();
+        assert!(tray.enabled());
+        tray.update(&db, false).unwrap();
         drop(db);
         let db = Workspace::open(&path).unwrap();
-        assert!(!close_to_tray_preference(&db, None).unwrap());
-        assert!(close_to_tray_preference(&db, Some(true)).unwrap());
-        assert!(close_to_tray_preference(&db, None).unwrap());
+        let tray = TrayPreference::load(&db).unwrap();
+        assert!(!tray.enabled());
+        tray.update(&db, true).unwrap();
+        assert!(tray.enabled());
+        db.begin_exit();
+        assert!(tray.update(&db, false).is_err());
+        assert!(tray.enabled());
     }
 }

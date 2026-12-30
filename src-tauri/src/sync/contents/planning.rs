@@ -217,7 +217,7 @@ pub(super) fn frozen(db: &Workspace) -> Result<Option<Value>> {
     })
 }
 
-fn declarations(db: &Workspace, operation: &Operation) -> Result<Value> {
+pub(super) fn declarations(db: &Workspace, operation: &Operation) -> Result<Value> {
     db.read(|conn| {
         let mut pins = std::collections::BTreeMap::new();
         let mut blobs = std::collections::BTreeMap::new();

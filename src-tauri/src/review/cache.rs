@@ -32,6 +32,9 @@ pub(super) fn open(directory: &Path) -> Result<Connection> {
         Connection::open(directory.join("review-cache.sqlite3")).map_err(|_| storage_error())?;
     conn.busy_timeout(Duration::from_secs(2))?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 2 {
+        return Ok(conn);
+    }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS review_cache (
@@ -152,7 +155,14 @@ fn set_context(conn: &Connection, key: &str, context: Option<&ReviewContext>) ->
 }
 
 pub(super) fn list(conn: &Connection, entry_id: &str, now: i64) -> Result<Vec<CacheEntry>> {
-    prune(conn, now)?;
+    let expired: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM review_cache WHERE checked_at < ?1)
+         OR EXISTS(SELECT 1 FROM review_usage WHERE month < strftime('%Y-%m',?2/1000.0,'unixepoch','-11 months'))",
+        params![now - RETENTION_MS, now], |row| row.get(0),
+    )?;
+    if expired {
+        prune(conn, now)?;
+    }
     let mut statement = conn.prepare(
         "SELECT c.cache_key,a.title,a.scope,c.checked_at,c.result_json
         FROM review_cache_articles a JOIN review_cache c ON c.cache_key=a.cache_key

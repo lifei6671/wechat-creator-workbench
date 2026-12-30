@@ -14,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const REGISTRATION_REJECTED: &str = "SYNC_GC_IDENTITY";
+mod catalog;
 mod client_plan;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Feed {
     #[serde(default)]
@@ -54,7 +55,7 @@ pub(super) struct Feed {
 
 #[derive(Clone)]
 pub(crate) struct CachedFeed {
-    workspace: String,
+    local_scope: String,
     server: url::Url,
     identity: (String, String, String),
     etag: String,
@@ -68,8 +69,8 @@ struct CheckpointAck {
 }
 
 impl CachedFeed {
-    fn matches(&self, workspace: &str, remote: &Remote<'_>) -> bool {
-        self.workspace == workspace
+    fn matches(&self, local_scope: &str, remote: &Remote<'_>) -> bool {
+        self.local_scope == local_scope
             && self.server == remote.base
             && self.identity
                 == (
@@ -81,14 +82,14 @@ impl CachedFeed {
 }
 
 pub(super) fn verified_revision(db: &Workspace, remote: &Remote<'_>) -> Result<Option<i64>> {
-    let workspace = db.read(crate::db::workspace_id)?;
+    let local_scope = db.read(catalog::local_scope)?;
     Ok(remote
         .sync
         .image_gc_feed
         .lock()
         .expect("image GC cache lock poisoned")
         .as_ref()
-        .filter(|c| c.matches(&workspace, remote))
+        .filter(|c| c.matches(&local_scope, remote))
         .map(|c| c.feed.revision))
 }
 
@@ -221,9 +222,10 @@ async fn register_public_uploads(db: &Workspace, remote: &Remote<'_>) -> Result<
 }
 
 async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
-    let (workspace, imported) =
+    let start = std::time::Instant::now();
+    let (local_scope, imported) =
         db.read(|conn| {
-            Ok((crate::db::workspace_id(conn)?, conn.query_row(
+            Ok((catalog::local_scope(conn)?, conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM image_gc_remote WHERE instance_id=?1 AND epoch=?2)",
             params![remote.binding.instance_id, remote.binding.epoch], |row| row.get::<_, bool>(0),
         )?))
@@ -240,9 +242,15 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
         .expect("image GC cache lock poisoned")
         .as_ref()
         .filter(|cached| {
-            cached.matches(&workspace, remote) && (imported || cached.feed.copies.is_empty())
+            cached.matches(&local_scope, remote) && (imported || cached.feed.copies.is_empty())
         })
         .cloned();
+    let memory_hit = cached.is_some();
+    let cached = match cached {
+        Some(cached) => Some(cached),
+        None => catalog::load(db, &local_scope, remote)?,
+    };
+    let lookup = start.elapsed();
     let mut request = remote.request(Method::GET, "v1/sync/image-gc")?;
     if let Some(cached) = &cached {
         request = request.header(reqwest::header::IF_NONE_MATCH, &cached.etag);
@@ -257,9 +265,15 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
         .await
         .map_err(super::super::network_error)?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-        return cached
-            .map(|cached| cached.feed)
-            .ok_or_else(super::protocol_error);
+        let cached = cached.ok_or_else(super::protocol_error)?;
+        if !memory_hit {
+            let feed = cached.feed.clone();
+            *remote.sync.image_gc_feed.lock().expect("image GC cache lock poisoned") = Some(cached);
+            eprintln!("image_gc.feed cache=disk status=304 lookup={}ms request={}ms copies={}",
+                lookup.as_millis(), (start.elapsed()-lookup).as_millis(), feed.copies.len());
+            return Ok(feed);
+        }
+        return Ok(cached.feed);
     }
     let response = super::super::received(response).await?;
     let etag = response
@@ -326,56 +340,13 @@ async fn read_feed(db: &Workspace, remote: &Remote<'_>) -> Result<Feed> {
         merge_catalog(&mut feed.jobs, &previous.feed.jobs, &feed.removed_jobs)?;
         import_ids = Some(ids);
     }
-    db.maintenance(|conn| {
-        if let Some(tag) = &feed.expiry_tag {
-            let value = serde_json::to_string(&(&remote.binding.url,&remote.binding.instance_id,&remote.binding.epoch,&remote.binding.device_id,tag))
-                .map_err(super::super::invalid_response)?;
-            conn.execute("INSERT INTO app_settings(key,value) VALUES('sync-image-expiry',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE app_settings.value IS NOT excluded.value",[value])?;
-        } else {
-            conn.execute("DELETE FROM app_settings WHERE key='sync-image-expiry'",[])?;
-        }
-        if feed.planning_version == 2 {client_plan::import(conn, &feed, import_ids.as_ref())?;}
-        if !feed.data_unchanged {
-        conn.execute("DELETE FROM image_gc_remote WHERE instance_id<>?1 OR epoch<>?2",params![remote.binding.instance_id,remote.binding.epoch])?;
-        for id in &feed.removed_copies {
-            conn.execute("DELETE FROM image_gc_remote WHERE copy_id=?1", [id])?;
-        }
-        for copy in feed.copies.iter().filter(|copy| import_ids.as_ref().is_none_or(|ids| copy["id"].as_str().is_some_and(|id| ids.contains(id)))) {
-            let hash=copy["sha256"].as_str().filter(|h|valid_hash(h)).ok_or_else(super::protocol_error)?;
-            let id=copy["id"].as_str().ok_or_else(super::protocol_error)?;
-            let state=copy["state"].as_str().ok_or_else(super::protocol_error)?;
-            crate::assets::version_cleanup::s3::import_remote(conn,copy,feed.jobs.iter().find(|job|job["copy_id"]==copy["id"]).unwrap_or(&Value::Null))?;
-            conn.execute("INSERT INTO image_gc_remote VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(copy_id) DO UPDATE SET state=excluded.state,payload_json=excluded.payload_json",
-                params![id,hash,state,remote.binding.instance_id,remote.binding.epoch,{
-                    let mut payload=copy.clone();
-                    payload["planningVersion"]=json!(feed.planning_version);
-                    payload["roundId"]=json!(feed.round_id);
-                    payload["job"]=feed.jobs.iter().find(|job|job["copy_id"]==copy["id"]).cloned().unwrap_or(Value::Null);
-                    payload.to_string()
-                }])?;
-        }
-        // Resolve live replacements after importing the whole feed, independent of UUID order.
-        if import_ids.as_ref().is_none_or(|ids| !ids.is_empty()) {
-        conn.execute("UPDATE asset_locations AS l SET (object_key,public_url,content_sha256)=(SELECT c.object_key,c.public_url,c.content_sha256 FROM image_public_copies c WHERE c.sha256=l.sha256 AND c.profile_id=l.storage_profile_id AND c.state='live' ORDER BY c.id LIMIT 1),uploaded_at=?1,deleted_at=NULL WHERE l.deleted_at IS NOT NULL AND EXISTS(SELECT 1 FROM image_public_copies c WHERE c.sha256=l.sha256 AND c.profile_id=l.storage_profile_id AND c.state='live')",[crate::db::now()])?;
-        }
-        }
-        for candidate in &feed.candidates {
-            let hash=candidate["sha256"].as_str().filter(|h|valid_hash(h)).ok_or_else(super::protocol_error)?;
-            conn.execute("INSERT INTO image_gc_barriers VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(sha256) DO UPDATE SET instance_id=excluded.instance_id,epoch=excluded.epoch,round_id=excluded.round_id,revision=excluded.revision,cursor=excluded.cursor",
-                params![hash,remote.binding.instance_id,remote.binding.epoch,feed.round_id,feed.revision,feed.cursor])?;
-            if feed.data_unchanged || feed.data_delta {
-                conn.execute("UPDATE image_gc_remote SET payload_json=json_set(payload_json,'$.roundId',?2) WHERE copy_id=?1",
-                    params![candidate["id"].as_str().ok_or_else(super::protocol_error)?,feed.round_id])?;
-            }
-        }
-        Ok(())
-    })?;
+    catalog::apply(db, &local_scope, remote, &feed, import_ids.as_ref())?;
     *remote
         .sync
         .image_gc_feed
         .lock()
         .expect("image GC cache lock poisoned") = etag.map(|etag| CachedFeed {
-        workspace,
+        local_scope,
         server: remote.base.clone(),
         identity,
         etag,
@@ -490,14 +461,14 @@ async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result
     if progress(db)?.2 != feed.cursor {
         return Ok(());
     }
-    let workspace = db.read(crate::db::workspace_id)?;
+    let local_scope = db.read(catalog::local_scope)?;
     let acknowledged = remote
         .sync
         .image_gc_feed
         .lock()
         .expect("image GC cache lock poisoned")
         .as_ref()
-        .filter(|cached| cached.matches(&workspace, remote))
+        .filter(|cached| cached.matches(&local_scope, remote))
         .and_then(|cached| cached.checkpoint.as_ref())
         .is_some_and(|ack| feed.etag.as_deref() == Some(&ack.etag) && roots == ack.roots);
     if !acknowledged {
@@ -524,7 +495,7 @@ async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result
                 .expect("image GC cache lock poisoned");
             if let Some(cached) = cache
                 .as_mut()
-                .filter(|cached| cached.matches(&workspace, remote) && cached.etag == *etag)
+                .filter(|cached| cached.matches(&local_scope, remote) && cached.etag == *etag)
             {
                 cached.checkpoint = Some(Arc::new(CheckpointAck {
                     etag: etag.clone(),
@@ -598,6 +569,74 @@ async fn acknowledge(db: &Workspace, remote: &Remote<'_>, feed: &Feed) -> Result
     Ok(())
 }
 
+#[test]
+fn batched_references_follow_nested_renders_once_under_load() {
+    let db = Workspace::open(std::path::Path::new(":memory:")).unwrap();
+    db.write(|conn| {
+        conn.execute_batch(r#"
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1625)
+            INSERT INTO assets(id,kind,sha256,created_at)
+                SELECT 'asset-'||i,'original','hash-'||i,0 FROM n;
+            INSERT INTO image_gc_remote
+                SELECT id,sha256,'live','instance','epoch','{"backend":"private","current":true}' FROM assets;
+            INSERT INTO entries(id,kind,title,status,content_md,created_at,updated_at)
+                VALUES('article','article','test','draft','',0,0);
+            INSERT INTO image_projects(id,origin_entry_id,base_asset_id,scene_json,created_at,updated_at)
+                VALUES('project','article','asset-1','{}',0,0);
+            INSERT INTO image_renders VALUES
+                ('one','project','{}','scene','asset-1','["asset-1500"]','{}','konva-2',0),
+                ('two','project','{}','scene','asset-1500','["asset-1600","asset-1"]','{}','konva-2',0);
+            UPDATE image_gc_remote SET state='retired' WHERE sha256 IN ('hash-1600','hash-1625');
+        "#)?;
+        let ids = serde_json::to_string(&(1..=123).map(|i| format!("asset-{i}")).collect::<Vec<_>>()).unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            let hashes = reference_hashes(conn, &ids, "instance", "epoch")?;
+            samples.push(start.elapsed());
+            assert_eq!(hashes, BTreeSet::from(["hash-1600".to_owned()]));
+        }
+        samples.sort();
+        eprintln!("123 refs / 1625 copies, n=20 p50={:?} p95={:?} max={:?}", samples[9], samples[18], samples[19]);
+        assert!(samples[9] < std::time::Duration::from_millis(150));
+        Ok(())
+    }).unwrap();
+}
+
+fn reference_hashes(
+    conn: &rusqlite::Connection,
+    ids: &str,
+    instance: &str,
+    epoch: &str,
+) -> Result<BTreeSet<String>> {
+    let rejected: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM json_each(?1) requested
+         JOIN assets a ON a.id=requested.value
+         JOIN image_public_copies c ON c.sha256=a.sha256
+         JOIN image_public_registration p ON p.copy_id=c.id
+         WHERE p.instance_id=?2 AND p.epoch=?3 AND c.error=?4)",
+        params![ids, instance, epoch, REGISTRATION_REJECTED], |row| row.get(0),
+    )?;
+    if rejected {
+        return Err(AppError::new("SYNC_IMAGE_REGISTRATION", "关联图片的云端登记被拒绝，请处理图片后重试同步"));
+    }
+    let mut query = conn.prepare(
+        "WITH RECURSIVE refs(id) AS (
+            SELECT value FROM json_each(?1)
+            UNION SELECT a.value FROM refs r JOIN image_renders x ON x.output_asset_id=r.id,
+                json_each(x.asset_ids_json) a
+        )
+        SELECT DISTINCT a.sha256 FROM refs r JOIN assets a ON a.id=r.id
+        JOIN image_gc_remote g ON g.sha256=a.sha256
+        WHERE g.state NOT IN ('live','waiting') AND (
+          (g.payload_json->>'$.backend'='private' AND g.payload_json->>'$.current'=1)
+          OR (g.payload_json->>'$.backend'='s3' AND g.payload_json->>'$.job.restored_copy_id' IS NULL)
+        )",
+    )?;
+    let hashes = query.query_map([ids], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(hashes)
+}
+
 pub(super) async fn prepare_references(
     db: &Workspace,
     assets: &Assets,
@@ -632,20 +671,12 @@ pub(super) async fn prepare_references(
             }
         }
     }
-    let hashes=db.read(|conn| {
-        let mut hashes=BTreeSet::new();
-        for id in &ids {
-            let rejected:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM assets a JOIN image_public_copies c ON c.sha256=a.sha256
-                JOIN image_public_registration p ON p.copy_id=c.id
-                WHERE a.id=?1 AND p.instance_id=?2 AND p.epoch=?3 AND c.error=?4)",
-                params![id,remote.binding.instance_id,remote.binding.epoch,REGISTRATION_REJECTED],|r|r.get(0))?;
-            if rejected {
-                return Err(AppError::new("SYNC_IMAGE_REGISTRATION", "关联图片的云端登记被拒绝，请处理图片后重试同步"));
-            }
-            let mut query=conn.prepare("WITH RECURSIVE refs(id) AS (SELECT ?1 UNION SELECT a.value FROM refs r JOIN image_renders x ON x.output_asset_id=r.id,json_each(x.asset_ids_json) a) SELECT DISTINCT a.sha256 FROM refs r JOIN assets a ON a.id=r.id JOIN image_gc_remote g ON g.sha256=a.sha256 WHERE g.state NOT IN ('live','waiting') AND ((g.payload_json->>'$.backend'='private' AND g.payload_json->>'$.current'=1) OR (g.payload_json->>'$.backend'='s3' AND g.payload_json->>'$.job.restored_copy_id' IS NULL))")?;
-            hashes.extend(query.query_map([id],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
-        }
-        Ok(hashes)
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let requested = serde_json::to_string(&ids).expect("asset IDs serialize");
+    let hashes = db.read(|conn| {
+        reference_hashes(conn, &requested, &remote.binding.instance_id, &remote.binding.epoch)
     })?;
     for hash in hashes {
         let urls=db.read(|conn|{let mut query=conn.prepare("SELECT public_url FROM image_public_copies WHERE sha256=?1 AND state IN ('removed','deleting','restoring')")?;Ok(query.query_map([&hash],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)})?;

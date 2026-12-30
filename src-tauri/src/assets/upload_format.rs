@@ -1,3 +1,4 @@
+use super::AssetFormat;
 use crate::db::{AppError, Result};
 use chrono::{DateTime, Utc};
 use image::{
@@ -52,12 +53,15 @@ impl UploadOptions {
         Ok(format!("{stem}-{name}"))
     }
 
-    pub fn encode(&self, bytes: Vec<u8>) -> Result<(ImageFormat, Vec<u8>)> {
+    pub fn encode(&self, bytes: Vec<u8>) -> Result<(AssetFormat, Vec<u8>)> {
         let error =
             |err: image::ImageError| AppError::new("IMAGE_FORMAT", format!("无法压缩图片：{err}"));
-        let (format, ..) = super::image_header(&bytes)?;
+        let (asset, ..) = super::asset_header(&bytes)?;
+        let AssetFormat::Raster(format) = asset else {
+            return Ok((asset, bytes));
+        };
         let (scale, quality) = match self.quality {
-            Quality::Original => return Ok((format, bytes)),
+            Quality::Original => return Ok((asset, bytes)),
             Quality::High => (85, 90.0),
             Quality::Standard => (65, 75.0),
             Quality::Economy => (45, 55.0),
@@ -68,7 +72,7 @@ impl UploadOptions {
                     .map_err(error)?
                     .has_animation())
         {
-            return Ok((format, bytes));
+            return Ok((asset, bytes));
         }
         let mut decoder = ImageReader::with_format(Cursor::new(&bytes), format)
             .into_decoder()
@@ -96,7 +100,7 @@ impl UploadOptions {
                 "转换后的 WebP 超过 20 MB，请选择更低的清晰度",
             ));
         }
-        Ok((ImageFormat::WebP, encoded.to_vec()))
+        Ok((AssetFormat::Raster(ImageFormat::WebP), encoded.to_vec()))
     }
 }
 
@@ -116,7 +120,7 @@ pub(crate) fn original_name(name: &str, hash: &str) -> bool {
         && hash
             .bytes()
             .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
-        && matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp")
+        && matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
         && (stem == hash
             || stem
                 .strip_suffix(hash)
@@ -169,7 +173,7 @@ mod tests {
                 UploadOptions::default()
                     .encode(source_bytes.clone())
                     .unwrap(),
-                (source, source_bytes.clone())
+                (AssetFormat::Raster(source), source_bytes.clone())
             );
             for (quality, width, height) in [
                 (Quality::High, 85, 68),
@@ -181,7 +185,7 @@ mod tests {
                     ..UploadOptions::default()
                 };
                 let (format, compressed) = options.encode(source_bytes.clone()).unwrap();
-                assert_eq!(format, ImageFormat::WebP);
+                assert_eq!(format, AssetFormat::Raster(ImageFormat::WebP));
                 assert_eq!(image::guess_format(&compressed).unwrap(), ImageFormat::WebP);
                 let decoded = image::load_from_memory(&compressed).unwrap();
                 assert_eq!((decoded.width(), decoded.height()), (width, height));
@@ -231,7 +235,7 @@ mod tests {
                 };
                 assert_eq!(
                     options.encode(original.clone()).unwrap(),
-                    (format, original.clone())
+                    (AssetFormat::Raster(format), original.clone())
                 );
             }
         }

@@ -1,4 +1,4 @@
-use super::{AssetFile, Assets, image_header, local_error};
+use super::{AssetFile, Assets, asset_header, local_error};
 use crate::db::{AppError, Result, Workspace};
 use image::ImageFormat;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -35,11 +35,12 @@ impl Snapshot {
         {
             return Err(AppError::invalid("素材哈希无效"));
         }
-        let format = match self.mime_type.as_deref() {
-            Some("image/png") => ImageFormat::Png,
-            Some("image/jpeg") => ImageFormat::Jpeg,
-            Some("image/gif") => ImageFormat::Gif,
-            Some("image/webp") => ImageFormat::WebP,
+        let extension = match self.mime_type.as_deref() {
+            Some("image/png") => ImageFormat::Png.extensions_str()[0],
+            Some("image/jpeg") => ImageFormat::Jpeg.extensions_str()[0],
+            Some("image/gif") => ImageFormat::Gif.extensions_str()[0],
+            Some("image/webp") => ImageFormat::WebP.extensions_str()[0],
+            Some("image/svg+xml") => "svg",
             _ => return Err(AppError::invalid("云端素材的图片格式不受支持")),
         };
         Ok(Some(format!(
@@ -47,7 +48,7 @@ impl Snapshot {
             &hash[..2],
             &hash[2..4],
             hash,
-            format.extensions_str()[0]
+            extension
         )))
     }
 }
@@ -167,8 +168,8 @@ impl Assets {
             return Ok(None);
         };
         let bytes = crate::sync::synced_blob(db, hash, size).await?;
-        let (format, _, _) = image_header(&bytes)?;
-        if relative.rsplit('.').next() != Some(format.extensions_str()[0]) {
+        let (format, _, _) = asset_header(&bytes)?;
+        if relative.rsplit('.').next() != Some(format.extension()) {
             return Err(AppError::new("SYNC_ASSET", "同步图片格式与记录不一致"));
         }
         self.cache_original(relative,&bytes)?;

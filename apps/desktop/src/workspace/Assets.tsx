@@ -5,6 +5,7 @@ import { Button, Checkbox, Select, TextField } from "@radix-ui/themes";
 import { readS3Settings, S3Fields, SettingRow } from "./Settings";
 import { ChevronLeft, ChevronRight, CloudUpload, Grid2X2, Grid3X3, History, ImageOff, Plus, Search, Settings2 } from "lucide-react";
 import { ImageVersions } from "./ImageVersions";
+import { assetBlob } from "../asset-blob";
 import { desktop, errorMessage, type AssetLibrary, type AssetRow, type ImageTarget, type ImageUploadOptions } from "../desktop";
 import { persist, Tool, Tooltip, useStoredInitial } from "../ui";
 
@@ -23,7 +24,7 @@ export function imageMarkdown(id: string, label: string) {
   return `![${alt || "图片"}](asset://${id})`;
 }
 
-const acceptedImages = "image/png,image/jpeg,image/gif,image/webp";
+const acceptedImages = "image/png,image/jpeg,image/gif,image/webp,image/svg+xml";
 
 const states = {
   queued: "等待上传", running: "上传中", retrying: "等待重试", failed: "上传失败", completed: "图床",
@@ -323,7 +324,7 @@ export function useAssetImage(url: string | null, small = false) {
     const request = localThumbnail ? desktop.assetThumbnail(url.slice("asset://".length)) : desktop.assetRead(url);
     void request.then(async bytes => {
       if (!live) return;
-      objectUrl = URL.createObjectURL(new Blob([bytes], { type: localThumbnail ? "image/png" : "" }));
+      objectUrl = URL.createObjectURL(localThumbnail ? new Blob([bytes], { type: "image/png" }) : assetBlob(bytes));
       if (!localThumbnail) {
         const image = new Image();
         image.src = objectUrl;
