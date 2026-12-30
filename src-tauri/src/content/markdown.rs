@@ -55,6 +55,28 @@ pub(crate) fn split_frontmatter(markdown: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn document_heading(title: &str) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut heading = String::from("# ");
+    for ch in title.replace("\r\n", "\n").chars() {
+        match ch {
+            '\r' | '\n' => heading.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | '<' | '~' | '&' => {
+                heading.push('\\');
+                heading.push(ch);
+            }
+            _ => heading.push(ch),
+        }
+    }
+    if heading.ends_with('#') && heading.trim_end_matches('#').ends_with([' ', '\t']) {
+        heading.insert(heading.len() - 1, '\\');
+    }
+    Some(heading)
+}
+
 pub(crate) fn parse(markdown: &str, filename: &str) -> Result<Document> {
     let markdown = markdown.trim_start_matches('\u{feff}');
     let frontmatter = split_frontmatter(markdown);
@@ -86,8 +108,17 @@ pub(crate) fn parse(markdown: &str, filename: &str) -> Result<Document> {
         .transpose()
         .map_err(|error| AppError::invalid(format!("Markdown 内容类型无效：{error}")))?
         .unwrap_or(Kind::Article);
-    // An explicit metadata title means the first heading belongs to the body.
-    let (title, body) = if metadata.contains_key("title") {
+    let (title, body) = if let Some(value) = metadata.get("title") {
+        // Remove only the exported heading and its separator, keeping body whitespace intact.
+        let body = value
+            .as_str()
+            .and_then(document_heading)
+            .and_then(|heading| body.strip_prefix(&heading))
+            .and_then(|rest| {
+                rest.strip_prefix("\n\n")
+                    .or_else(|| rest.strip_prefix("\r\n\r\n"))
+            })
+            .unwrap_or(body);
         (filename.to_owned(), body)
     } else {
         let heading_body = if frontmatter.is_some() {
@@ -216,7 +247,21 @@ pub(crate) fn encode(entry: &Entry, body: &str) -> Result<String> {
             format!("无法生成 Markdown 元数据：{error}"),
         )
     })?;
-    Ok(format!("---\n{yaml}---\n{body}"))
+    let mut markdown = format!("---\n{yaml}---\n");
+    let first_line = body
+        .trim_start_matches(['\r', '\n'])
+        .lines()
+        .next()
+        .unwrap_or("");
+    if let Some(heading) = document_heading(&entry.row.title)
+        && first_line != heading
+        && first_line.strip_prefix("# ") != Some(entry.row.title.trim())
+    {
+        markdown.push_str(&heading);
+        markdown.push_str("\n\n");
+    }
+    markdown.push_str(body);
+    Ok(markdown)
 }
 
 impl Workspace {
@@ -307,6 +352,43 @@ mod tests {
             .unwrap()
             .create(&memory(), None)
             .unwrap();
+    }
+
+    #[test]
+    fn exported_heading_is_stable_and_never_replaces_a_section() {
+        let db = memory();
+        for (title, body, expected) in [
+            ("标题", "正文", "# 标题\n\n正文"),
+            ("标题", "# 标题\n\n正文", "# 标题\n\n正文"),
+            ("标题", "## 标题\n正文", "# 标题\n\n## 标题\n正文"),
+            ("标题", "", "# 标题\n\n"),
+            ("", "正文", "正文"),
+        ] {
+            let entry = Document::plain(title.into(), body.into())
+                .create(&db, None)
+                .unwrap();
+            let (_, output) = db.export_markdown(&entry.row.id).unwrap();
+            assert_eq!(split_frontmatter(&output).unwrap().1, expected);
+            let imported = parse(&output, "renamed")
+                .unwrap()
+                .create(&db, None)
+                .unwrap();
+            assert_eq!(db.export_markdown(&imported.row.id).unwrap().1, output);
+        }
+    }
+
+    #[test]
+    fn exported_title_is_literal_and_crlf_import_preserves_leading_body_lines() {
+        let db = memory();
+        let title = "示例 ![图](asset://missing) **文本** #";
+        let entry = Document::plain(title.into(), "\n正文".into())
+            .create(&db, None)
+            .unwrap();
+        let (_, output) = db.export_markdown(&entry.row.id).unwrap();
+        let heading = split_frontmatter(&output).unwrap().1;
+        assert_eq!(crate::file_import::import_title(heading).unwrap().0, title);
+        let document = parse(&output.replace('\n', "\r\n"), "renamed").unwrap();
+        assert_eq!(document.body(), "\r\n正文");
     }
 
     #[test]

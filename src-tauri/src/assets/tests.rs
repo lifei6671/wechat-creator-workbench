@@ -1876,6 +1876,7 @@ async fn repeated_import_keeps_one_file_and_exports_one_copy() {
         .unwrap()
         .read_to_string(&mut markdown)
         .unwrap();
+    assert!(markdown.contains("\n---\n# 测试\n\n![一](assets/"));
     assert_eq!(markdown.matches("assets/").count(), 5);
     assert!(!markdown.contains("asset://"));
     assert!(markdown.contains("![二](assets/"));
@@ -1896,6 +1897,7 @@ async fn markdown_metadata_file_roundtrip_preserves_properties_and_local_images_
     let path = folder.path().join("article.md");
     assets.export_markdown_file(&db, &markdown, &path).await.unwrap();
     let output = std::fs::read_to_string(&path).unwrap();
+    assert!(output.contains("\n---\n# 元数据标题\n\n# 正文标题\n\n![图](assets/"));
     let mut document = crate::content::markdown::parse(&output, "renamed").unwrap();
     assert!(document.body().contains("assets/"));
     let (body, unavailable) = assets.import_markdown_images(&db, document.body(), folder.path()).await.unwrap();
