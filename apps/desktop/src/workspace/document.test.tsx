@@ -549,9 +549,9 @@ it("renames through the focused breadcrumb and applies publication themes withou
   }
 });
 
-it("shows only the current import result in the dialog", async () => {
+it.each([null, "IMAGE_SIZE: SVG 尺寸超出限制"])("shows the current import result once with error %s", async error => {
   const importNow = vi.spyOn(desktop, "importLink").mockResolvedValue({ kind: "wechat", job: {
-    id: "job", url: "https://mp.weixin.qq.com/s/demo", status: "partial", entryId: "entry", error: null, pendingImages: 2,
+    id: "job", url: "https://mp.weixin.qq.com/s/demo", status: "partial", entryId: "entry", error, pendingImages: 2,
   }});
   const onOpen = vi.fn();
   const onImported = vi.fn();
@@ -567,6 +567,8 @@ it("shows only the current import result in the dialog", async () => {
   expect(onImported).toHaveBeenCalledOnce();
   expect(onOpen).not.toHaveBeenCalled();
   expect(document.querySelectorAll(".wechat-job")).toHaveLength(1);
+  expect(document.querySelectorAll(".inline-error")).toHaveLength(error ? 1 : 0);
+  if (error) expect(document.querySelector('.wechat-job [role="alert"]')?.textContent).toBe(error);
 });
 
 it("keeps the source and publishing fields available on an imported note", async () => {

@@ -100,7 +100,8 @@ export function LinkImportDialog({ categoryId, downloadImages, onClose, track, o
         if (job.status === "completed" && job.entryId) await onOpen(job.entryId);
         else {
           setJob(job);
-          if (job.error) throw new Error(job.error);
+          buttons.finish("import", !job.error);
+          return;
         }
       }
       buttons.finish("import", true);
@@ -135,7 +136,7 @@ export function LinkImportDialog({ categoryId, downloadImages, onClose, track, o
       {job && <section className="wechat-job" aria-label="本次导入结果">
           <div className="wechat-job-status"><strong>{importStatus[job.status]}</strong>
             <span title={job.url}>{job.url}</span></div>
-          {<div className="action-error-slot" tabIndex={(job.error) ? 0 : -1}>{job.error ? <p className="inline-error">{job.error}</p> : null}</div>}
+          <div className="action-error-slot" tabIndex={job.error ? 0 : -1}>{job.error ? <p role="alert" className="inline-error">{job.error}</p> : null}</div>
           <div className="button-strip">
             {job.entryId && <Button size="1" variant="soft" {...buttons.props("open", busy)} onClick={() => void openImported(job.entryId!)}>{adding ? "添加到画布" : "打开笔记"}</Button>}
             {job.entryId && job.pendingImages > 0 && <Button size="1" variant="soft" {...buttons.props("import", busy)}
