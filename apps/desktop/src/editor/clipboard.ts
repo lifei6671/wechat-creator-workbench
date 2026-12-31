@@ -1,6 +1,7 @@
 import type { ClipboardAction, ClipboardIO } from "../../../../packages/editor-react";
 import { desktop } from "../desktop";
 import { assetBlob } from "../asset-blob";
+import { previewSelection } from "./preview-clipboard";
 
 type HandleEditorClipboard = (action: ClipboardAction, target: EventTarget | null, plainText?: boolean) => boolean;
 
@@ -71,7 +72,15 @@ export function attachClipboard(editor: HandleEditorClipboard, onError: Clipboar
       void editClipboardField(field, action).catch(onError);
     } else if (action === "copy") {
       const selection = document.getSelection();
-      if (!selection || selection.isCollapsed) return;
+      if (!selection) return;
+      try {
+        const preview = previewSelection(selection);
+        if (preview) {
+          void writeClipboard(selection.toString(), preview.innerHTML).catch(onError);
+          return;
+        }
+      } catch (error) { onError(error); return; }
+      if (selection.isCollapsed) return;
       const content = document.createElement("div");
       for (let index = 0; index < selection.rangeCount; index++) {
         const range = selection.getRangeAt(index);

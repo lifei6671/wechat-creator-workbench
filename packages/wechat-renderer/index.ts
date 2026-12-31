@@ -156,6 +156,19 @@ function checkWechatLinks(root: ParentNode) {
   }
 }
 
+export function prepareWechatClipboardLinks(root: ParentNode) {
+  checkWechatLinks(root);
+  for (const anchor of root.querySelectorAll("a")) {
+    if (isWechatArticleLink(anchor.getAttribute("href") ?? "")) continue;
+    const span = document.createElement("span");
+    for (const attribute of Array.from(anchor.attributes)) {
+      if (attribute.name !== "href") span.setAttribute(attribute.name, attribute.value);
+    }
+    span.append(...anchor.childNodes);
+    anchor.replaceWith(span);
+  }
+}
+
 export function parseWechat(markdown: string, sources: SourceFragment[], githubRepo?: string, preserveFigures = false) {
   const parser = createMarkdownParser();
   const fragments: Omit<SourceFragment, "line">[] = [];
@@ -410,18 +423,7 @@ export async function renderWechat(input: RenderInput, services: RenderServices)
     for (const table of template.content.querySelectorAll("table")) {
       if (table.style.width === "100%" && !table.hasAttribute("width")) table.setAttribute("width", "100%");
     }
-    if (input.output === "clipboard") {
-      checkWechatLinks(template.content);
-      for (const anchor of template.content.querySelectorAll("a")) {
-        if (isWechatArticleLink(anchor.getAttribute("href") ?? "")) continue;
-        const span = document.createElement("span");
-        for (const attribute of Array.from(anchor.attributes)) {
-          if (attribute.name !== "href") span.setAttribute(attribute.name, attribute.value);
-        }
-        span.append(...anchor.childNodes);
-        anchor.replaceWith(span);
-      }
-    }
+    if (input.output === "clipboard") prepareWechatClipboardLinks(template.content);
     // WeChat turns bare text after a list item's inline element into a block.
     // A styled span survives its HTML cleanup and keeps the text on the same line.
     for (const item of template.content.querySelectorAll("li")) {

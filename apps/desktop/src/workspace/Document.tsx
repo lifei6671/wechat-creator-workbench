@@ -26,6 +26,7 @@ import { AddToCollectionMenu } from "./CollectionMenu";
 import { useImageCanvasEditor } from "./ImageCanvasHost";
 import { usePointerDrag } from "./pointer-drag";
 import { applyPreviewAppearance, type PreviewAppearance } from "./preview-appearance";
+import { registerPreviewClipboard } from "../editor/preview-clipboard";
 
 export type ViewMode = "edit" | "preview";
 export type TabAction = "closeOthers" | "reading" | "properties" | "search"
@@ -456,10 +457,12 @@ export function MarkdownPreview({ title, markdown, themeId, revision, githubRepo
     const content = document.createElement("div");
     article.append(titleElement, content);
     root.replaceChildren(style, article);
+    const detachClipboard = registerPreviewClipboard(root, article, lightStyles.current);
     heading.current = titleElement;
     body.current = content;
     const cache = resources.current;
     return () => {
+      detachClipboard();
       displayed.current?.dispose();
       for (const item of cache.values()) void item.image.then(image => image.dispose(), () => {});
       cache.clear();
@@ -530,6 +533,7 @@ export function MarkdownPreview({ title, markdown, themeId, revision, githubRepo
             });
           });
         } else {
+          link.dataset.previewHref = href;
           link.removeAttribute("href");
         }
       }

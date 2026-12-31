@@ -279,6 +279,8 @@ Radix 的 Theme 支持 appearance、accentColor、grayColor、panelBackground、
 
 两种复制快捷键处理当前文章的完整草稿，复用复制入口的反馈和锁定；普通复制仍处理选区。复制公众号格式使用当前排版及链接投影，键盘操作不同时触发编辑器格式命令。输入法组合、AltGraph、长按重复以及弹窗中的按键不触发工作区操作；专题画布不执行文章复制、保存及查找命令。
 
+在公众号排版预览中选中内容，按 Ctrl+C 或 Command+C 只复制选区。复制结果保留当前公众号主题的原始配色、文字格式、引用、列表和表格结构，沿用全文复制的链接规则。暗色预览和表格滚动容器不进入剪贴板。
+
 ### 5.5 反馈与错误
 
 本节的状态可见、错误可识别和辅助技术可感知原则参考 [Nielsen 可用性原则](https://www.nngroup.com/articles/ten-usability-heuristics/)、[WCAG 状态消息](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html)及[错误识别](https://www.w3.org/WAI/WCAG22/Understanding/error-identification.html)。固定 1 秒、按钮颜色、图标动画与错误区预留方式是本项目的统一实现约定，不是上述标准规定的唯一方案。

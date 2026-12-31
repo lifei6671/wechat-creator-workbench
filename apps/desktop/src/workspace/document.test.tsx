@@ -8,6 +8,7 @@ import { type MarkdownEditorHandle } from "../../../../packages/editor-react";
 import type { Entry } from "../../../../packages/shared-types";
 import { desktop } from "../desktop";
 import { SaveQueue } from "../editor/save-queue";
+import { attachClipboard } from "../editor/clipboard";
 import { DocumentEditor, DocumentTabs, DocumentToolbar, MarkdownPreview, type DocumentActions } from "./Document";
 import { Outline } from "./Outline";
 import { LinkImportDialog } from "./Publishing";
@@ -145,6 +146,67 @@ it("shows preview progress before rendering and gives each table a scroll region
     expect(table.parentElement?.matches(".preview-table-scroll[tabindex='0']")).toBe(true);
   }
   expect(tables[0].parentElement?.nextElementSibling?.textContent).toBe("中间段落");
+});
+
+it("copies only the preview selection with original WeChat styles, structure and link rules", async () => {
+  vi.spyOn(desktop, "onAssetsChanged").mockResolvedValue(() => {});
+  const copy = vi.spyOn(desktop, "copyHtml").mockResolvedValue();
+  const onError = vi.fn();
+  const markdown = [
+    "不选开头", "> 引用 **重点文字** 后文", "1. 第一项\n2. 第二项", "| 表头 |\n| --- |\n| 内容 |",
+    "[微信](https://mp.weixin.qq.com/s/news)", "[TOC]", "## 章节", "[外链](https://example.com)", "不选结尾",
+  ].join("\n\n");
+  flushSync(() => root.render(<MarkdownPreview title="示例" markdown={markdown} revision={0} />));
+  const host = container.querySelector<HTMLElement>(".markdown-preview")!;
+  await vi.waitFor(() => expect(host.getAttribute("aria-busy")).toBe("false"));
+  const shadow = host.shadowRoot!;
+  const article = shadow.querySelector("article > div > section")!;
+  const style = article.getAttribute("style");
+  const strong = article.querySelector("strong")!.firstChild!;
+  const range = document.createRange();
+  range.setStart(strong, 1);
+  range.setEnd(strong, 3);
+  // WebKit exposes a collapsed document selection while the composed range contains the text.
+  vi.spyOn(document, "getSelection").mockReturnValue({
+    isCollapsed: true, rangeCount: 1, toString: () => range.toString(),
+    getComposedRanges: ({ shadowRoots }: GetComposedRangesOptions) => shadowRoots?.includes(shadow) ? [range] : [],
+  } as unknown as Selection);
+  const detach = attachClipboard(() => false, onError);
+  const result = document.createElement("template");
+  try {
+    flushSync(() => container.querySelectorAll<HTMLButtonElement>(".preview-appearance button")[1].click());
+    const dark = article.innerHTML;
+    host.dispatchEvent(new KeyboardEvent("keydown", { key: "c", metaKey: true, bubbles: true }));
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    result.innerHTML = copy.mock.lastCall![0];
+    expect(result.content.firstElementChild?.getAttribute("style")).toBe(style);
+    expect(result.content.querySelector("section > blockquote p strong")?.textContent).toBe("点文");
+    expect(result.content.textContent).toBe("点文");
+    expect(copy.mock.lastCall![1]).toBe("点文");
+    range.setEndAfter(article.querySelector("h2")!);
+    host.dispatchEvent(new Event("copy", { bubbles: true }));
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledTimes(2));
+    result.innerHTML = copy.mock.lastCall![0];
+    expect(result.content.querySelector("ol li span")?.textContent).toBe("第一项");
+    expect(result.content.querySelector("table td")?.textContent).toBe("内容");
+    expect(result.content.querySelectorAll("a")).toHaveLength(1);
+    expect(result.content.querySelector("a")?.getAttribute("href")).toBe("https://mp.weixin.qq.com/s/news");
+    expect(result.content.textContent).toContain("1　章节");
+    expect(result.content.textContent).not.toContain("不选");
+    expect(result.content.querySelector("[class], [data-line], [tabindex]")).toBeNull();
+    expect(article.innerHTML).toBe(dark);
+    expect(onError).not.toHaveBeenCalled();
+    range.selectNodeContents(article.querySelector("ol li:nth-child(2) span")!);
+    host.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true }));
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledTimes(3));
+    result.innerHTML = copy.mock.lastCall![0];
+    expect(result.content.querySelector("section > ol[start='2'] > li span")?.textContent).toBe("第二项");
+    expect(result.content.textContent).toBe("第二项");
+    range.selectNodeContents([...article.querySelectorAll("a")].at(-1)!);
+    host.dispatchEvent(new Event("copy", { bubbles: true }));
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("外部链接") })));
+    expect(copy).toHaveBeenCalledTimes(3);
+  } finally { detach(); }
 });
 
 it("jumps to the requested occurrence of duplicate headings from [TOC] in the preview", async () => {
