@@ -32,6 +32,75 @@ function MarkdownEditor({ onChange, ref, ...props }: Omit<ComponentProps<typeof 
 }
 
 const nativeHitTest = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+
+it("keeps [TOC] live through heading moves, typing, undo and reopening the saved Markdown", async () => {
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  let handle: MarkdownEditorHandle | null = null;
+  const mount = async (value: string, readOnly = false) => {
+    flushSync(() => root.render(<RichEditor key={value} entryId="toc" value={value} readOnly={readOnly}
+      ref={value => { handle = value; }} onDocumentChanged={() => {}} onBlur={() => {}} />));
+    await vi.waitFor(() => expect(handle).not.toBeNull());
+    return handle!;
+  };
+  const rows = () => [...container.querySelectorAll<HTMLAnchorElement>(".rich-toc a")];
+  try {
+    const editor = await mount("[TOC]\n\n## 甲\n\n#### **子节**\n\n## 乙");
+    expect(rows().map(row => row.textContent)).toEqual(["1　甲", "　1.1　子节", "2　乙"]);
+    const [first, second] = editor.getOutline();
+    expect(editor.moveOutlineSection(first, second, "after")).toBe(true);
+    expect(rows().map(row => row.textContent)).toEqual(["1　乙", "2　甲", "　2.1　子节"]);
+    rows()[1].click();
+    editor.insert("新");
+    expect(rows()[1].textContent).toBe("2　新甲");
+    editor.command("undo");
+    expect(rows()[1].textContent).toBe("2　甲");
+    const saved = editor.captureMarkdown().markdown;
+    expect(saved).toBe("[TOC]\n\n## 乙\n\n## 甲\n\n#### **子节**");
+    const reading = await mount(saved, true);
+    rows()[2].click();
+    expect(reading.target().from).toBe(reading.getOutline()[1].children[0].from + 1);
+    expect(reading.captureMarkdown().markdown).toBe(saved);
+  } finally { flushSync(() => root.unmount()); container.remove(); }
+});
+
+it("accepts [TOC] on Enter or paste and keeps inline and escaped markers literal", async () => {
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  let handle: MarkdownEditorHandle | null = null;
+  const paste = async (text: string) => {
+    handle!.clipboard("paste", { read: async () => text, write: vi.fn(), onError: error => { throw error; } });
+    await handle!.pendingEdits();
+  };
+  try {
+    flushSync(() => root.render(<RichEditor entryId="toc" value="" readOnly={false}
+      ref={value => { handle = value; }} onDocumentChanged={() => {}} onBlur={() => {}} />));
+    await vi.waitFor(() => expect(handle).not.toBeNull());
+    handle!.focus();
+    handle!.clipboard("paste", { read: async () => "[TOC]", write: vi.fn(), onError: vi.fn() }, undefined, true);
+    await handle!.pendingEdits();
+    expect(container.querySelector(".rich-toc")).toBeNull();
+    container.querySelector(".ProseMirror")!.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", keyCode: 13, bubbles: true, cancelable: true,
+    }));
+    expect(container.querySelector(".rich-toc")?.textContent).toBe("[TOC]");
+    handle!.command("selectAll");
+    await paste("[TOC]");
+    expect(container.querySelector(".rich-toc")?.textContent).toBe("[TOC]");
+    expect(handle!.captureMarkdown().markdown).toBe("[TOC]");
+    handle!.insert("继续写作");
+    expect(handle!.captureMarkdown().markdown).toBe("[TOC]\n\n继续写作");
+    handle!.command("selectAll");
+    await paste("[TOC]\n\n## 章节\n\n\\[TOC]\n\n`[TOC]`\n\n正文");
+    expect(container.querySelectorAll(".rich-toc")).toHaveLength(1);
+    expect(container.querySelector(".rich-toc a")?.textContent).toBe("1　章节");
+    handle!.scrollToHeading(handle!.getOutline()[0]);
+    await paste("[TOC]");
+    expect(container.querySelectorAll(".rich-toc")).toHaveLength(1);
+    expect(handle!.getOutline()[0].title).toBe("[TOC]章节");
+  } finally { flushSync(() => root.unmount()); container.remove(); }
+});
+
 it("prepares one exact image replacement, blocks edits during handoff, and keeps a single undo item", async () => {
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);

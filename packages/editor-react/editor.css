@@ -101,6 +101,12 @@ button.rich-code-language:hover { background: var(--gray-a4); }
 .rich-code-block:not(.rich-code-active, :focus-within) :is(.hljs-title, .hljs-built_in, .hljs-type) { color: var(--blue-11); }
 .rich-code-block:not(.rich-code-active, :focus-within) :is(.hljs-comment, .hljs-quote) { color: var(--gray-11); }
 .rich-editor a { color: var(--accent-11); text-underline-offset: 2px; }
+.rich-editor .rich-toc { margin-block: 1em; line-height: 1.8; cursor: default; }
+.rich-editor .rich-toc.ProseMirror-selectednode { outline: none; }
+.rich-editor .ProseMirror-focused .rich-toc.ProseMirror-selectednode { background: var(--accent-a3); }
+.rich-toc-title { margin-bottom: .25em; font-weight: 600; }
+.rich-editor .rich-toc a { display: block; width: fit-content; max-width: 100%; cursor: pointer; text-decoration: none; }
+.rich-editor .rich-toc a:hover { text-decoration: underline; }
 .rich-editor hr { border: 0; border-top: var(--hairline); margin: 16px 0; }
 .rich-editor :is(td, th) { padding: 4px 8px; border: var(--hairline); text-align: start; }
 .rich-editor th { background: var(--gray-3); }

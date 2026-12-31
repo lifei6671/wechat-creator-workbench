@@ -147,6 +147,18 @@ it("shows preview progress before rendering and gives each table a scroll region
   expect(tables[0].parentElement?.nextElementSibling?.textContent).toBe("中间段落");
 });
 
+it("jumps to the requested occurrence of duplicate headings from [TOC] in the preview", async () => {
+  vi.spyOn(desktop, "onAssetsChanged").mockResolvedValue(() => {});
+  flushSync(() => root.render(<MarkdownPreview title="示例" markdown={"[TOC]\n\n## 同名\n\n## 同名"} revision={0} />));
+  const preview = container.querySelector<HTMLElement>(".markdown-preview")!;
+  await vi.waitFor(() => expect(preview.getAttribute("aria-busy")).toBe("false"));
+  const body = preview.shadowRoot!;
+  const target = body.querySelectorAll("h2")[1];
+  target.scrollIntoView = vi.fn();
+  body.querySelectorAll<HTMLAnchorElement>("a")[1].click();
+  expect(target.scrollIntoView).toHaveBeenCalledOnce();
+});
+
 it("shows the rendered theme below the phone and updates it when the theme changes", async () => {
   vi.spyOn(desktop, "onAssetsChanged").mockResolvedValue(() => {});
   const mount = (themeId: string) => flushSync(() => root.render(<Theme appearance="dark"><MarkdownPreview title="示例" markdown="正文" themeId={themeId} revision={0} /></Theme>));

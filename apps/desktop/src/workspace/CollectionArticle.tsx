@@ -3,7 +3,7 @@ import { Button } from "@radix-ui/themes";
 import footnote from "markdown-it-footnote";
 import type { PluginSimple } from "markdown-it";
 import { MarkdownEditor, type ClipboardIO, type MarkdownEditorHandle } from "../../../../packages/editor-react";
-import { createMarkdownParser, footnoteId, sanitizeRenderedMarkdown } from "../../../../packages/markdown-core";
+import { articleAnchorId, createMarkdownParser, sanitizeRenderedMarkdown } from "../../../../packages/markdown-core";
 import type { Entry } from "../../../../packages/shared-types";
 import { desktop, errorMessage } from "../desktop";
 import type { SaveQueue } from "../editor/save-queue";
@@ -84,7 +84,7 @@ function ArticleMarkdown({ body, githubRepo, onError }: { body: string; githubRe
     const href = link?.getAttribute("href");
     if (!href) return;
     event.preventDefault();
-    if (href.startsWith("#") && footnoteId.test(href.slice(1))) {
+    if (href.startsWith("#") && articleAnchorId.test(href.slice(1))) {
       content.current?.querySelector(`#${CSS.escape(href.slice(1))}`)?.scrollIntoView({ block: "nearest" });
     } else if (/^(https?:\/\/|mailto:)/i.test(href)) void desktop.openLink(href).catch(onError);
   }} />;

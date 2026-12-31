@@ -7,7 +7,7 @@ import {
 import type { Category, CategoryPlacement, Collection } from "../../../../packages/shared-types";
 import { MarkdownEditor, type ClipboardIO, type ImageContext, type MarkdownEditorHandle } from "../../../../packages/editor-react";
 import { readImageUploadState } from "../editor/image-upload-state";
-import { footnoteId } from "../../../../packages/markdown-core";
+import { articleAnchorId } from "../../../../packages/markdown-core";
 import { renderWechat, wechatEditorStyles, wechatThemeId, wechatThemes, type RenderedWechat } from "../../../../packages/wechat-renderer";
 import "../styles/article.css";
 import type { ChatSelection } from "../ai/context";
@@ -522,10 +522,12 @@ export function MarkdownPreview({ title, markdown, themeId, revision, githubRepo
       }
       for (const link of content.querySelectorAll<HTMLAnchorElement>("a[href]")) {
         const href = link.getAttribute("href")!;
-        if (href.startsWith("#") && footnoteId.test(href.slice(1))) {
+        if (href.startsWith("#") && articleAnchorId.test(href.slice(1))) {
           link.addEventListener("click", event => {
             event.preventDefault();
-            content.querySelector(`#${CSS.escape(href.slice(1))}`)?.scrollIntoView({ block: "nearest" });
+            host.current!.shadowRoot!.getElementById(href.slice(1))?.scrollIntoView({
+              block: href.startsWith("#toc-") ? "start" : "nearest",
+            });
           });
         } else {
           link.removeAttribute("href");

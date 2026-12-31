@@ -6,6 +6,40 @@ import fixture from "../../../../fixtures/wechat-format.json?raw";
 
 const gzhThemes = wechatThemes.filter(theme => theme.id.startsWith("gzh-"));
 
+it.each(["preview", "html", "clipboard"] as const)("renders [TOC] from article headings for %s", async output => {
+  const markdown = [
+    "## **开始**", "[TOC]", "#### `选项` &amp; &lt;img&gt;", "> # 引用", "#### 选项", "## 开始",
+    "正文[^1]", "[^1]: 注解", "    # 脚注标题",
+  ].join("\n\n");
+  const result = await renderWechat({ markdown, themeId: "morandi", revision: 1, output }, {
+    sources: vi.fn(), derive: vi.fn(), image: vi.fn(),
+  });
+  try {
+    const template = document.createElement("template");
+    template.innerHTML = result.html;
+    const toc = template.content.querySelector("section > section")!;
+    expect(toc.textContent?.trim().split("\n")).toEqual([
+      "目录", "1　开始", "　1.1　选项 & <img>", "　　1.1.1　引用", "　1.2　选项", "2　开始",
+    ]);
+    expect(result.text).toContain(toc.textContent!.trim());
+    expect(result.html).not.toContain("[TOC]");
+    expect(toc.querySelector("img, code, strong, h2")).toBeNull();
+    const links = [...toc.querySelectorAll("a")];
+    expect(links).toHaveLength(output === "clipboard" ? 0 : 5);
+    const headings = template.content.querySelectorAll("h1,h2,h4");
+    links.forEach((link, index) => expect(template.content.querySelector(link.getAttribute("href")!)).toBe(headings[index]));
+  } finally { result.dispose(); }
+});
+
+it("only expands standalone [TOC] paragraphs and omits empty tables of contents", () => {
+  expect(parseWechat("[TOC]\n\n正文", []).body.textContent?.trim()).toBe("正文");
+  const literals = ["正文 [TOC]", "\\[TOC]", "`[TOC]`", "> [TOC]", "- [TOC]", "```\n[TOC]\n```", "[TOC](https://example.org)"];
+  const { body } = parseWechat(["# 开始", ...literals].join("\n\n"), []);
+  expect(body.querySelector("[id], .workbench-toc")).toBeNull();
+  expect(body.textContent?.match(/\[TOC\]/g)).toHaveLength(6);
+  expect(body.querySelector("a")?.textContent).toBe("TOC");
+});
+
 it.each(wechatThemes)("preserves code spacing and isolates it from publisher text alignment in $label", async theme => {
   const code = 'sh -c "$(curl -fsSL https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh || wget -qO- https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh)"\n  printf "a  b\\n"\n\tprintf "<tag> & text"\n';
   const markdown = `正文与 \`inline\`。\n\n\`\`\`shell\n${code}\`\`\``;

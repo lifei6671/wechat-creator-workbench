@@ -19,6 +19,8 @@ import { hrefPattern, richCommonmark, richSchema } from "./schema";
 import { imageContext, imagePattern, imageReplacement, prepareImageContext, type EditorImages, type ImageContext } from "./image-view";
 import { editorPresentation, foldedSections, showContextCaret } from "./presentation";
 import { editorOutline, lastBodyBlock } from "./outline";
+import { insertToc, tableOfContents, tocView } from "./toc";
+import { tocMarker } from "../markdown-core/toc";
 import { cellParagraph, isTableSlice, prepareTableContext, preservesTableSelection, replaceSelectedCells, runTableAction, tableView, type TableAction, type TableContext } from "./table-view";
 import { codeView } from "./code-view";
 import { editorBlockTools } from "./slash-menu";
@@ -337,6 +339,7 @@ function clipboardSlice(editor: Editor, view: EditorView, payload: ClipboardCont
     if (hasFootnote) return markdown;
   }
   if (semanticHtml) return rich;
+  if (markdown.content.firstChild?.type.name === "table_of_contents" && markdown.content.childCount === 1) return markdown;
   if (styled && !code) {
     let hasHeading = false;
     let sourceBlocks = 0;
@@ -656,13 +659,19 @@ export function MarkdownEditor(props: Props) {
       doc.forEach((child, pos) => {
         if (pos < end && child.type.name === "footnote_definition") moved.push({ node: child, pos });
       });
-      if (!tail && !moved.length) return null;
+      // A leading or newly pasted TOC can be the only selectable node until the trailing paragraph exists.
+      const afterToc = selection instanceof AllSelection
+        ? doc.childCount === 1 && node?.type.name === "table_of_contents"
+        : selection instanceof NodeSelection && selection.node.type.name === "table_of_contents"
+          && (initializing || tail && selection.to === end);
+      if (!tail && !moved.length && !afterToc) return null;
       const tr = viewState.tr;
       for (const footnote of moved.slice().reverse()) tr.delete(footnote.pos, footnote.pos + footnote.node.nodeSize);
       const at = tr.mapping.map(end, -1);
       const blocks = moved.map(footnote => footnote.node);
       if (tail) blocks.unshift(tail);
       tr.insert(at, Fragment.fromArray(blocks));
+      if (afterToc) tr.setSelection(Selection.near(tr.doc.resolve(tr.mapping.map(selection.to, -1))));
       if (selection instanceof TextSelection) {
         let pos = at + (tail?.nodeSize ?? 0);
         for (const footnote of moved) {
@@ -789,6 +798,12 @@ export function MarkdownEditor(props: Props) {
             "aria-label": "正文", role: "textbox", "aria-multiline": "true", "aria-readonly": String(latest.current.readOnly),
           }),
           handleDOMEvents: {
+            focus: view => {
+              // Keyboard focus can leave the native selection empty before a non-editable first block.
+              if (view.editable && view.state.doc.firstChild?.type.name === "table_of_contents"
+                && !view.dom.ownerDocument.getSelection()?.rangeCount) view.focus();
+              return false;
+            },
             compositionend: view => {
               // Let ProseMirror flush the final composition mutations before using mapped ranges.
               clearTimeout(compositionTimer);
@@ -909,7 +924,10 @@ export function MarkdownEditor(props: Props) {
         }));
       })
       .use(richCommonmark).use(gfm).use(history).use(richSchema(() => latest.current, failedImages))
+      .use(tableOfContents)
+      .use($view(tableOfContents.node, () => () => tocView(() => outline?.actions, outlineListeners)))
       .use($useKeymap("workbenchEditor", {
+        InsertTableOfContents: { shortcuts: "Enter", priority: 100, command: () => insertToc },
         DeletePreviousCodeBlock: {
           shortcuts: "Backspace",
           priority: 100,
@@ -1124,6 +1142,7 @@ export function MarkdownEditor(props: Props) {
         outlineListeners.add(listener);
         return () => { outlineListeners.delete(listener); };
       }, () => !disposed && latest.current.active !== false);
+      for (const listener of outlineListeners) listener();
       const handle: MarkdownEditorHandle = {
         ...outline.actions,
         captureReview(scope) {
@@ -1470,10 +1489,15 @@ export function MarkdownEditor(props: Props) {
               const slice = clipboardSlice(editor, view, payload, plainText);
               if (!slice.size) return;
               const { doc, schema } = view.state;
-              const cell = cellAround(doc.resolve(from));
+              const start = doc.resolve(from);
+              const cell = cellAround(start);
               const inCell = cell && cell.pos === cellAround(doc.resolve(to))?.pos;
               const tr = view.state.tr;
-              if (inCell) {
+              if (slice.content.childCount === 1 && slice.content.firstChild?.type === schema.nodes.table_of_contents
+                && start.parent.inlineContent && start.sameParent(doc.resolve(to))
+                && (start.depth !== 1 || start.parent.type !== schema.nodes.paragraph || to - from !== start.parent.content.size)) {
+                tr.insertText(tocMarker, from, to);
+              } else if (inCell) {
                 const paragraph = cellParagraph(schema, slice);
                 if (!paragraph) return;
                 tr.replaceWith(from, to, paragraph.content);
@@ -1491,6 +1515,7 @@ export function MarkdownEditor(props: Props) {
           const range = textRange(view);
           const text = view.state.doc.textBetween(range.from, range.to, "\n", node =>
             node.type.name === "table_line_break" ? "\n"
+              : node.type.name === "table_of_contents" ? tocMarker
               : node.attrs.alt || node.attrs.label || (node.type.name.startsWith("math_") ? node.attrs.value : ""),
           );
           let html: string | undefined;

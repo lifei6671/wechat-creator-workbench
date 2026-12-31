@@ -11,6 +11,7 @@ import { remarkMarkHighlight } from "@ai-markdown/remark-mark-highlight";
 import remarkMath from "remark-math";
 import { renderMarkdown, sanitizeRenderedMarkdown } from "../markdown-core";
 import { readCalloutMarker } from "../markdown-core/callouts";
+import { tocMarker } from "../markdown-core/toc";
 import { editorIconButton, imageView, type EditorImages } from "./image-view";
 import { documentLinkFootnotes } from "./link-footnotes";
 
@@ -49,6 +50,11 @@ const richNodes = $remark("workbenchRichNodes", ctx =>
         }
         const start = child.position?.start.offset;
         const end = child.position?.end.offset;
+        if (parent === tree && child.type === "paragraph" && child.children?.[0]?.type === "text"
+          && child.children[0].value === tocMarker && source.slice(start, end).trim() === tocMarker) {
+          child.type = "tableOfContents";
+          delete child.children;
+        }
         if (child.type === "blockquote" && child.children?.[0]?.type === "paragraph") {
           const first = child.children[0].children?.[0];
           const from = first?.position?.start.offset;

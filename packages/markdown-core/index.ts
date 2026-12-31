@@ -3,9 +3,10 @@ import mark from "markdown-it-mark";
 import { tasklist } from "@mdit/plugin-tasklist";
 import createDOMPurify from "dompurify";
 import { renderCallouts } from "./callouts";
+import { renderToc } from "./toc";
 
 export function createMarkdownParser() {
-  const parser = new MarkdownIt({ html: true }).use(mark).use(renderCallouts).use(tasklist, { label: false });
+  const parser = new MarkdownIt({ html: true }).use(mark).use(renderCallouts).use(tasklist, { label: false }).use(renderToc);
   parser.core.ruler.before("task_list", "workbench_task_spacing", state => {
     state.tokens.forEach((token, index, tokens) => {
       if (token.type === "inline" && tokens[index - 1]?.type === "paragraph_open" && tokens[index - 2]?.type === "list_item_open") {
@@ -41,7 +42,7 @@ const contentAttrs = ["href", "src", "alt", "title", "start", "open", "colspan",
 const rendererAttrs = ["id", "data-line", "data-wechat-fragment", "class"];
 interface RenderOptions { githubRepo?: string; embedded?: boolean; preserveFigures?: boolean }
 
-export const footnoteId = /^fn(?:ref)?\d+(?::\d+)?$/;
+export const articleAnchorId = /^(?:fn(?:ref)?\d+(?::\d+)?|toc-\d+)$/;
 
 DOMPurify.addHook("uponSanitizeAttribute", (_node, attribute) => {
   if (attribute.attrName === "href" && !/^(?:https?:\/\/|mailto:|#)/i.test(attribute.attrValue)) {
@@ -50,7 +51,7 @@ DOMPurify.addHook("uponSanitizeAttribute", (_node, attribute) => {
   if (attribute.attrName === "src" && !/^(?:https?:\/\/|asset:\/\/)/i.test(attribute.attrValue)) {
     attribute.keepAttr = false;
   }
-  if (attribute.attrName === "id" && !footnoteId.test(attribute.attrValue)) attribute.keepAttr = false;
+  if (attribute.attrName === "id" && !articleAnchorId.test(attribute.attrValue)) attribute.keepAttr = false;
 });
 
 export function renderMarkdown(markdownText: string, options?: RenderOptions): DocumentFragment {
