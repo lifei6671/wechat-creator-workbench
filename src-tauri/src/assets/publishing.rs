@@ -64,7 +64,8 @@ impl Assets {
             Ok(Some((profile.id, hash)))
         })?;
         let Some((profile, hash)) = upload else {
-            return Ok(url.to_owned());
+            let address = super::parse_image_url(url)?;
+            return Ok(super::github_raw_image(&address).map_or_else(|| url.to_owned(), String::from));
         };
         let mut status = self.activity.subscribe();
         self.kick();

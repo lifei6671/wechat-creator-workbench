@@ -6,6 +6,108 @@ use tokio::{
     net::TcpListener,
 };
 
+#[test]
+fn external_image_github_blob_urls_use_raw_files() {
+    for (page, raw) in [
+        (
+            "https://github.com/iagoesteevezz/toysRust/blob/main/docs/readme/compare-memory.webp",
+            "https://raw.githubusercontent.com/iagoesteevezz/toysRust/main/docs/readme/compare-memory.webp",
+        ),
+        (
+            "https://github.com/Owner/Repo/blob/feature/ui/a%20b%23c.svg?raw=true#preview",
+            "https://raw.githubusercontent.com/Owner/Repo/feature/ui/a%20b%23c.svg",
+        ),
+        (
+            "https://github.com/owner/blob/blob/a1b2c3/image.png",
+            "https://raw.githubusercontent.com/owner/blob/a1b2c3/image.png",
+        ),
+    ] {
+        assert_eq!(remote_image_url(page).unwrap().as_str(), raw);
+        assert_eq!(remote_image_url(raw).unwrap().as_str(), raw);
+    }
+    for url in [
+        "https://github.com/owner/repo/tree/main/image.png",
+        "https://github.com/owner/repo/blob/main",
+        "https://github.com/owner/repo/blob/main/",
+        "https://github.com.example.org/owner/repo/blob/main/image.png?x=1",
+        "https://github.com:8443/owner/repo/blob/main/image.png",
+        "https://cdn.example.org/owner/repo/blob/main/image.png?token=123",
+    ] {
+        assert_eq!(remote_image_url(url).unwrap().as_str(), url);
+    }
+    assert!(remote_image_url("https://user@github.com/a/b/blob/main/x.png").is_err());
+}
+
+#[tokio::test]
+async fn external_image_github_publication_and_export_only_rewrite_images() {
+    let (folder, db, assets) = setup();
+    let page = "https://github.com/owner/repo/blob/main/docs/image.webp";
+    let raw = "https://raw.githubusercontent.com/owner/repo/main/docs/image.webp";
+    assert_eq!(assets.public_image(&db, page).await.unwrap(), raw);
+    let path = folder.path().join("article.md");
+    let markdown = format!("[查看原文件]({page})\n\n![图片]({page} \"标题\")\n\n<img src=\"{page}\">");
+    assets
+        .export_markdown_file(&db, &markdown, &path)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("[查看原文件]({page})\n\n![图片]({raw} \"标题\")\n\n<img src=\"{raw}\">")
+    );
+}
+
+#[tokio::test]
+async fn external_image_webpages_report_a_direct_link_error() {
+    for (mime, body) in [
+        ("Text/HTML; charset=utf-8", "<p>网页</p>"),
+        ("application/xhtml+xml", "<?xml version=\"1.0\"?><html/>"),
+        ("application/octet-stream", "\u{feff}\n <!DOCTYPE  HTML>\n<html>"),
+        ("image/webp", "  <HTML lang=\"zh\">"),
+    ] {
+        let response = http::Response::builder()
+            .header(http::header::CONTENT_TYPE, mime)
+            .body(body)
+            .unwrap();
+        let error =
+            Assets::read_image_body(response.into(), "外链图片", "IMAGE_NETWORK", "IMAGE_TIMEOUT")
+                .await
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "IMAGE_FORMAT: 该链接指向网页，请使用图片直链"
+        );
+    }
+}
+
+#[tokio::test]
+async fn external_image_html_is_not_cached_and_retry_preserves_http_and_svg_errors() {
+    let (folder, db, assets) = setup();
+    let mut assets = assets.with_image_cache(&folder.path().join("image-cache"));
+    let (listener, url) = image_origin(&mut assets).await;
+    for (status, body, message) in [
+        ("200 OK", "<html>login</html>", "该链接指向网页，请使用图片直链"),
+        ("404 Not Found", "<html>missing</html>", "HTTP 404"),
+        ("200 OK", "<svg>", "SVG 文件格式无效"),
+    ] {
+        let (result, _) = tokio::join!(
+            assets.read(&db, &url),
+            serve_image_response(
+                &listener,
+                status,
+                "Cache-Control: max-age=3600\r\n",
+                body.as_bytes()
+            )
+        );
+        assert!(result.unwrap_err().to_string().contains(message));
+    }
+    let bytes = png();
+    let (result, _) = tokio::join!(
+        assets.read_image(&db, &url, true),
+        serve_image_response(&listener, "200 OK", "", &bytes)
+    );
+    assert_eq!(result.unwrap(), bytes);
+}
+
 #[tokio::test]
 async fn external_resources_reject_loopback_dns() {
     let (_folder, db, assets) = setup();

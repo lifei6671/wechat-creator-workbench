@@ -86,8 +86,8 @@ fn prepare(
     let mut assets = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     let resolve = |url: &str| -> Result<Option<String>> {
-        if prefer_public_urls && super::remote_image_url(url).is_ok() {
-            return Ok(None);
+        if prefer_public_urls && let Ok(address) = super::parse_image_url(url) {
+            return Ok(super::github_raw_image(&address).map(String::from));
         }
         let file = publication_file(conn, url).map_err(|err| {
             if err.code() == "NOT_FOUND" {

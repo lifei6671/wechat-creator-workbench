@@ -8,13 +8,30 @@ const MAX_RENDER_EDGE: f64 = 2048.0;
 const MAX_RENDER_PIXELS: u32 = 1024 * 1024;
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
-pub(super) fn is_xml(bytes: &[u8]) -> bool {
+fn document_start(bytes: &[u8]) -> &[u8] {
     bytes
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(bytes)
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        == Some(&b'<')
+        .trim_ascii_start()
+}
+
+pub(super) fn is_xml(bytes: &[u8]) -> bool {
+    document_start(bytes).starts_with(b"<")
+}
+
+pub(super) fn is_html(bytes: &[u8]) -> bool {
+    let Some(markup) = document_start(bytes).strip_prefix(b"<") else {
+        return false;
+    };
+    let mut words = markup
+        .split(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        .filter(|word| !word.is_empty());
+    let Some(tag) = words.next() else { return false };
+    tag.eq_ignore_ascii_case(b"html")
+        || tag.eq_ignore_ascii_case(b"head")
+        || tag.eq_ignore_ascii_case(b"body")
+        || (tag.eq_ignore_ascii_case(b"!doctype")
+            && words.next().is_some_and(|name| name.eq_ignore_ascii_case(b"html")))
 }
 
 pub(super) async fn normalize(bytes: Vec<u8>) -> Result<Vec<u8>> {

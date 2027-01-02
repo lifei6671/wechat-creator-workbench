@@ -131,11 +131,36 @@ fn public_ip(ip: IpAddr) -> bool {
 }
 
 pub(crate) fn remote_image_url(raw: &str) -> Result<url::Url> {
+    let url = parse_image_url(raw)?;
+    Ok(github_raw_image(&url).unwrap_or(url))
+}
+
+fn parse_image_url(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw).map_err(|_| AppError::invalid("图片地址无效"))?;
     if !is_http_image(&url) {
         return Err(AppError::invalid("图片地址必须使用 HTTP 或 HTTPS"));
     }
     Ok(url)
+}
+
+fn github_raw_image(url: &url::Url) -> Option<url::Url> {
+    if url.host_str() != Some("github.com") || url.port().is_some() {
+        return None;
+    }
+    let mut parts = url.path().strip_prefix('/')?.splitn(4, '/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if owner.is_empty() || repo.is_empty() || parts.next()? != "blob" {
+        return None;
+    }
+    let tail = parts.next()?;
+    let (revision, file) = tail.split_once('/')?;
+    if revision.is_empty() || file.is_empty() || file.ends_with('/') {
+        return None;
+    }
+    // Keep the encoded path intact, without forwarding page parameters to a different host.
+    let raw = format!("https://raw.githubusercontent.com/{owner}/{repo}/{tail}");
+    Some(url::Url::parse(&raw).expect("valid GitHub path"))
 }
 
 fn is_http_image(url: &url::Url) -> bool {
@@ -952,6 +977,17 @@ impl Assets {
                 format!("{label}地址不可用（HTTP {}）", response.status().as_u16()),
             ));
         }
+        let webpage = || AppError::new("IMAGE_FORMAT", "该链接指向网页，请使用图片直链");
+        if let Some(value) = response.headers().get(http::header::CONTENT_TYPE)
+            && let Some(mime) = value.as_bytes().split(|&b| b == b';').next()
+        {
+            let mime = mime.trim_ascii();
+            if mime.eq_ignore_ascii_case(b"text/html")
+                || mime.eq_ignore_ascii_case(b"application/xhtml+xml")
+            {
+                return Err(webpage());
+            }
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -962,6 +998,9 @@ impl Assets {
                 return Err(AppError::new("IMAGE_SIZE", "远程图片超过 20 MB"));
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if remote_image::is_html(&bytes) {
+            return Err(webpage());
         }
         Ok(bytes)
     }
