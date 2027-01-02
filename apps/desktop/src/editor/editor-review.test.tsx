@@ -427,6 +427,141 @@ it.each([
   } finally { m.dispose(); }
 });
 
+const inlineSentence = "搜索 `ToysRust` 然后下载。";
+
+it.each(["type", "right first", "paste ticks", "paste inside", "insert", "replace", "composition"])(
+  "recognizes inline code in a sentence (%s)", async mode => {
+    const plain = "搜索 ToysRust 然后下载。";
+    const m = await mount(mode === "type" ? "搜索  然后下载。" : ["insert", "composition"].includes(mode) ? "" : plain);
+    try {
+      const { view } = m;
+      const select = (from: number, to = from) =>
+        view.dispatch(closeHistory(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to))));
+      const paste = async (text: string) => {
+        m.handle.clipboard("paste", { read: async () => text, write: vi.fn(), onError: error => { throw error; } });
+        await m.handle.pendingEdits();
+      };
+      if (mode === "type") {
+        select(4);
+        type(view, "`ToysRust`");
+      } else if (mode === "insert") view.dispatch(view.state.tr.insertText(inlineSentence));
+      else if (mode === "composition") {
+        view.dom.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        view.dispatch(view.state.tr.insertText(inlineSentence).setMeta("composition", 1));
+        expect(m.container.querySelector("p code")).toBeNull();
+        view.dom.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+        await vi.waitFor(() => expect(m.container.querySelector("p code")).not.toBeNull());
+      } else if (mode === "replace") {
+        select(4, 12);
+        const insert = () => view.state.tr.insertText("`ToysRust`", 4, 12);
+        if (!view.someProp("handleTextInput", handler => handler(view, 4, 12, "`ToysRust`", insert))) view.dispatch(insert());
+      } else if (mode === "paste inside") {
+        view.dispatch(view.state.tr.insertText("``", 4, 12));
+        select(5);
+        await paste("ToysRust");
+      } else {
+        for (const position of [12, 4]) {
+          select(position);
+          if (mode === "paste ticks") await paste("`");
+          else type(view, "`");
+        }
+      }
+      expect(m.container.querySelector("p code")?.textContent).toBe("ToysRust");
+      expect(view.state.doc.textContent).toBe(plain);
+      const saved = m.handle.captureMarkdown().markdown;
+      expect(saved).toBe(inlineSentence);
+      const reopened = await mount(saved);
+      try {
+        expect(reopened.container.querySelector("p code")?.textContent).toBe("ToysRust");
+      } finally { reopened.dispose(); }
+      m.handle.command("undo");
+      expect(m.container.querySelector("p code")).toBeNull();
+      m.handle.command("redo");
+      expect(m.container.querySelector("p code")?.textContent).toBe("ToysRust");
+    } finally { m.dispose(); }
+  },
+);
+
+it("only formats newly completed inline code and keeps escaped and plain-text examples literal", async () => {
+  const m = await mount("&#x20;搜索 \\`示例\\` 和 ToysRust\\` 然后下载。");
+  try {
+    const { view } = m;
+    const pos = view.state.doc.textContent.indexOf("ToysRust") + 1;
+    view.dispatch(view.state.tr.insertText("`", pos));
+    expect(m.handle.captureMarkdown().markdown).toBe("&#x20;搜索 \\`示例\\` 和 `ToysRust` 然后下载。");
+    view.dispatch(view.state.tr.setSelection(TextSelection.atEnd(view.state.doc)));
+    m.handle.clipboard("paste", { read: async () => "`literal`", write: vi.fn(), onError: vi.fn() }, undefined, true);
+    await m.handle.pendingEdits();
+    expect([...m.container.querySelectorAll("p code")].map(node => node.textContent)).toEqual(["ToysRust"]);
+    expect(view.state.doc.textContent).toContain("`literal`");
+  } finally { m.dispose(); }
+});
+
+const windowsPath = "%LOCALAPPDATA%\\Microsoft\\PowerToys";
+const pathFence = "```" + windowsPath + "```";
+
+it.each(["opening", "closing", "source", "insert", "paste", "rapid End"])("turns a standalone path into a code block (%s)", async mode => {
+  const m = await mount(mode === "source" ? "`" + windowsPath + "`" : mode === "insert" || mode === "paste" ? "" : windowsPath);
+  try {
+    const { view } = m;
+    if (mode === "paste") {
+      m.handle.clipboard("paste", { read: async () => pathFence, write: vi.fn(), onError: error => { throw error; } });
+      await m.handle.pendingEdits();
+    } else if (mode === "insert") {
+      view.dispatch(view.state.tr.insertText(pathFence));
+    } else {
+      if (mode === "source") {
+        view.dom.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+        expect(view.state.doc.firstChild!.type.name).toBe("markdown_source");
+      }
+      for (const start of mode === "closing" ? [false, true] : [true, false]) {
+        const pos = start ? 1 : view.state.doc.firstChild!.nodeSize - 1;
+        if (!start && mode === "rapid End") {
+          // The browser reports the insertion at the end before its selectionchange arrives.
+          view.someProp("handleTextInput", handler => handler(view, pos, pos, "`", () => view.state.tr.insertText("`", pos)));
+          type(view, "``");
+          continue;
+        }
+        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos)));
+        type(view, mode === "source" ? "``" : "```");
+      }
+    }
+    expect(m.container.querySelector("pre > code")?.textContent).toBe(windowsPath);
+    const saved = m.handle.captureMarkdown().markdown;
+    expect(saved).toBe("```\n" + windowsPath + "\n```");
+    const reopened = await mount(saved);
+    try {
+      expect(reopened.container.querySelector("pre > code")?.textContent).toBe(windowsPath);
+    } finally { reopened.dispose(); }
+    m.handle.command("undo");
+    expect(m.container.querySelector("pre")).toBeNull();
+    m.handle.command("redo");
+    expect(m.container.querySelector("pre > code")?.textContent).toBe(windowsPath);
+  } finally { m.dispose(); }
+});
+
+it("loads standalone triple ticks as a block without changing inline, escaped or literal code", async () => {
+  const literal = pathFence.replaceAll("`", "\\`");
+  const source = [pathFence, "路径 " + pathFence, "`x`", "``a`b``", literal, "````text\n" + pathFence + "\n````"].join("\n\n");
+  const m = await mount(source);
+  try {
+    expect([...m.container.querySelectorAll("pre > code")].map(element => element.textContent)).toEqual([windowsPath, pathFence]);
+    expect([...m.container.querySelectorAll("p > code")].map(element => element.textContent)).toEqual([windowsPath, "x", "a`b"]);
+    expect(m.handle.captureMarkdown().markdown).toBe(source);
+  } finally { m.dispose(); }
+});
+
+it.each([false, true])("keeps pasted literal fences as text (plainText=%s)", async plainText => {
+  const m = await mount("");
+  try {
+    const text = plainText ? pathFence : pathFence.replaceAll("`", "\\`");
+    m.handle.clipboard("paste", { read: async () => text, write: vi.fn(), onError: error => { throw error; } }, undefined, plainText);
+    await m.handle.pendingEdits();
+    expect(m.view.state.doc.firstChild!.type.name).toBe("paragraph");
+    expect(m.view.state.doc.textContent).toBe(pathFence);
+  } finally { m.dispose(); }
+});
+
 it.each([
   { closingFirst: false, surrounding: false }, { closingFirst: true, surrounding: false },
   { closingFirst: false, surrounding: true }, { closingFirst: true, surrounding: true },

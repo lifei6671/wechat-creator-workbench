@@ -3,11 +3,13 @@ import { Fragment, type Node as ProseNode } from "@milkdown/kit/prose/model";
 import { TextSelection, type EditorState, type Transaction } from "@milkdown/kit/prose/state";
 import { Mapping, ReplaceStep } from "@milkdown/kit/prose/transform";
 import type { EditorView } from "@milkdown/kit/prose/view";
+import { singleLineCodeFence } from "../markdown-core";
 
 const classified = new WeakMap<Transaction, number[] | null>();
 
 type InlineSyntax = {
   type: string;
+  value?: string;
   url?: string;
   alt?: string | null;
   title?: string | null;
@@ -34,14 +36,47 @@ function repairImageOpeningBracket(step: ReplaceStep, transaction: Transaction, 
   return state.tr.replaceWith(from, from + image.position.end.offset!, imageNode(state, image));
 }
 
+function completeInlineCode(step: ReplaceStep, state: EditorState, paste: boolean, parse: (source: string) => InlineSyntax) {
+  const point = state.doc.resolve(step.from);
+  const node = point.parent.maybeChild(point.index());
+  if (point.parent.type.spec.code || !node?.isText || node.marks.some(mark => mark.type.spec.code)) return null;
+  const text = node.text!;
+  const start = point.textOffset, end = start + step.slice.size;
+  if (!text.includes("`") || (paste && start === 0 && end === text.length)) return null;
+  const offset = step.from - start;
+  const tr = state.tr;
+  const visit = (syntax: InlineSyntax) => {
+    if (syntax.type !== "inlineCode") {
+      syntax.children?.forEach(visit);
+      return;
+    }
+    const from = syntax.position!.start.offset!, to = syntax.position!.end.offset!;
+    if (!syntax.value?.trim() || text.startsWith("``", from)) return;
+    const opening = start <= from && from < end;
+    const closing = start < to && to <= end;
+    // Markdown paste has already parsed complete spans, including escaped examples.
+    if (paste ? opening === closing && !(start === from + 1 && end === to - 1) : !opening && !closing) return;
+    const pos = tr.mapping.map(offset + from);
+    tr.delete(pos + to - from - 1, pos + to - from).delete(pos, pos + 1)
+      .addMark(pos, pos + to - from - 2, state.schema.marks.inlineCode.create());
+  };
+  visit(parse(text));
+  return tr.docChanged ? tr : null;
+}
+
 export function completeInlineMarkdown(transaction: Transaction, state: EditorState, parse: (source: string) => InlineSyntax) {
   const [step] = transaction.steps;
   const event = transaction.getMeta("uiEvent");
   const paste = event === "paste" && !transaction.getMeta("plainText");
   if (transaction.steps.length !== 1 || !(step instanceof ReplaceStep)
     || step.slice.openStart || step.slice.openEnd || step.slice.content.childCount !== 1
-    || (!paste && (event || step.from !== step.to)) || isHistoryTransaction(transaction)) return null;
+    || (!paste && event) || isHistoryTransaction(transaction)) return null;
   const inserted = step.slice.content.firstChild?.text;
+  if (inserted && (paste || inserted.includes("`"))) {
+    const code = completeInlineCode(step, state, paste, parse);
+    if (code) return code;
+  }
+  if (!paste && step.from !== step.to) return null;
   if (!paste && inserted === "[") return repairImageOpeningBracket(step, transaction, state, parse);
   if (!inserted || (!paste && !inserted.endsWith(")"))) return null;
   const point = paste ? state.doc.resolve(step.from + inserted.length) : state.selection.$from;
@@ -108,7 +143,9 @@ export function insertCodeFence(view: EditorView, from: number, to: number, text
   const point = state.doc.resolve(from);
   const block = point.parent;
   if (block.type.name !== "paragraph") return false;
-  let adjacent = false;
+  // Keep the cursor at the end of a partially closed fence even before selectionchange.
+  let adjacent = point.depth === 1 && point.parentOffset === block.content.size && block.childCount === 1
+    && block.firstChild!.isText && !block.firstChild!.marks.length && /^```[^`\r\n]+`{0,2}$/.test(block.firstChild!.text!);
   block.forEach((node, offset, index) => {
     if (!node.isText || node.text!.includes("`") || !node.marks.some(mark => mark.type.name === "inlineCode")) return;
     const leading = block.maybeChild(index - 1)?.text?.match(/`+$/)?.[0].length ?? 0;
@@ -120,8 +157,9 @@ export function insertCodeFence(view: EditorView, from: number, to: number, text
     }
   });
   if (!adjacent) return false;
-  // Keep added fence characters literal instead of letting the inline-code rule consume them.
-  view.dispatch(state.tr.replaceWith(from, to, state.schema.text(text)).scrollIntoView());
+  // Do not extend the inline code mark over added fence characters.
+  const tr = state.tr.replaceWith(from, to, state.schema.text(text));
+  view.dispatch(tr.setSelection(TextSelection.create(tr.doc, from + text.length)).scrollIntoView());
   return true;
 }
 
@@ -142,28 +180,35 @@ export function promoteCodeFence(state: EditorState, transactions: readonly Tran
   if (!ranges.length) return null;
   const point = state.selection.$from;
   const block = point.parent;
+  function promote(code: string, offset: number, ticks: number) {
+    const start = point.start() + offset - ticks;
+    const end = point.start() + offset + code.length + ticks;
+    if (!ranges.some(({ from, to }) => from < to && (from < start + ticks && to > start || from < end && to > end - ticks))) return null;
+    const before = block.content.cut(0, offset - ticks);
+    const after = block.content.cut(offset + code.length + ticks);
+    const content = Fragment.fromArray([
+      ...(before.size ? [block.copy(before)] : []),
+      state.schema.nodes.code_block.create(null, state.schema.text(code)),
+      ...(after.size ? [block.copy(after)] : []),
+    ]);
+    if (!point.node(-1).canReplace(point.index(-1), point.index(-1) + 1, content)) return null;
+    const tr = state.tr.replaceWith(point.before(), point.after(), content);
+    const caret = point.before() + (before.size ? before.size + 2 : 0) + 1 + code.length;
+    return tr.setSelection(TextSelection.create(tr.doc, caret)).scrollIntoView();
+  }
+  if (point.depth === 1 && (block.type.name === "paragraph" || block.type.name === "markdown_source")
+    && block.childCount === 1 && block.firstChild!.isText && !block.firstChild!.marks.length
+    && !transactions.some(tr => tr.getMeta("uiEvent") === "paste")) {
+    const match = singleLineCodeFence.exec(block.firstChild!.text!);
+    if (match) return promote(match[1], 3, 3);
+  }
   if (block.type.name !== "paragraph") return null;
   let result: Transaction | null = null;
   block.forEach((node, offset, index) => {
     if (result || !node.isText || node.text!.includes("`") || !node.marks.some(mark => mark.type.name === "inlineCode")) return;
     const leading = block.maybeChild(index - 1)?.text?.match(/`+$/)?.[0].length ?? 0;
     const trailing = block.maybeChild(index + 1)?.text?.match(/^`+/)?.[0].length ?? 0;
-    if (leading !== 2 || trailing !== 2) return;
-    const start = point.start() + offset - leading;
-    const end = point.start() + offset + node.nodeSize + trailing;
-    if (!ranges.some(({ from, to }) => from < to && (from < start + leading && to > start || from < end && to > end - trailing))) return;
-    const before = block.content.cut(0, offset - leading);
-    const after = block.content.cut(offset + node.nodeSize + trailing);
-    const content = Fragment.fromArray([
-      ...(before.size ? [block.copy(before)] : []),
-      state.schema.nodes.code_block.create(null, state.schema.text(node.text!)),
-      ...(after.size ? [block.copy(after)] : []),
-    ]);
-    if (point.node(-1).canReplace(point.index(-1), point.index(-1) + 1, content)) {
-      const tr = state.tr.replaceWith(point.before(), point.after(), content);
-      const caret = point.before() + (before.size ? before.size + 2 : 0) + 1 + node.nodeSize;
-      result = tr.setSelection(TextSelection.create(tr.doc, caret)).scrollIntoView();
-    }
+    if (leading === 2 && trailing === 2) result = promote(node.text!, offset, 2);
   });
   return result;
 }

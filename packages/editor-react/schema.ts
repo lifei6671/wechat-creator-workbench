@@ -1,5 +1,5 @@
 import { parserCtx, serializerCtx } from "@milkdown/kit/core";
-import { blockContainerTypes, blockquoteSchema, commonmark, htmlSchema, imageSchema, remarkHtmlTransformer } from "@milkdown/kit/preset/commonmark";
+import { blockContainerTypes, blockquoteSchema, commonmark, htmlSchema, imageSchema, inlineCodeInputRule, remarkHtmlTransformer } from "@milkdown/kit/preset/commonmark";
 import { footnoteDefinitionSchema, footnoteReferenceSchema, tableCellSchema, tableHeaderSchema } from "@milkdown/kit/preset/gfm";
 import { markRule } from "@milkdown/kit/prose";
 import { InputRule } from "@milkdown/kit/prose/inputrules";
@@ -9,14 +9,15 @@ import type { EditorView, NodeView } from "@milkdown/kit/prose/view";
 import { $inputRule, $markSchema, $nodeSchema, $remark, $view } from "@milkdown/kit/utils";
 import { remarkMarkHighlight } from "@ai-markdown/remark-mark-highlight";
 import remarkMath from "remark-math";
-import { renderMarkdown, sanitizeRenderedMarkdown } from "../markdown-core";
+import { renderMarkdown, sanitizeRenderedMarkdown, singleLineCodeFence } from "../markdown-core";
 import { readCalloutMarker } from "../markdown-core/callouts";
 import { tocMarker } from "../markdown-core/toc";
 import { editorIconButton, imageView, type EditorImages } from "./image-view";
 import { documentLinkFootnotes } from "./link-footnotes";
 
 export const hrefPattern = /^(?:https?:\/\/|mailto:|#)/i;
-export const richCommonmark = commonmark.filter(plugin => !remarkHtmlTransformer.includes(plugin));
+// Resolve code spans after insertion. The input rule assumes only the last tick is new.
+export const richCommonmark = commonmark.filter(plugin => plugin !== inlineCodeInputRule && !remarkHtmlTransformer.includes(plugin));
 
 type Tree = {
   type: string;
@@ -50,6 +51,15 @@ const richNodes = $remark("workbenchRichNodes", ctx =>
         }
         const start = child.position?.start.offset;
         const end = child.position?.end.offset;
+        if (parent === tree && child.type === "paragraph" && child.children?.length === 1
+          && child.children[0].type === "inlineCode" && start !== undefined && end !== undefined) {
+          const match = singleLineCodeFence.exec(source.slice(start, end));
+          if (match) {
+            child.type = "code";
+            child.value = match[1];
+            delete child.children;
+          }
+        }
         if (parent === tree && child.type === "paragraph" && child.children?.[0]?.type === "text"
           && child.children[0].value === tocMarker && source.slice(start, end).trim() === tocMarker) {
           child.type = "tableOfContents";

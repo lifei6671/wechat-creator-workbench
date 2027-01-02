@@ -40,6 +40,14 @@ it("only expands standalone [TOC] paragraphs and omits empty tables of contents"
   expect(body.querySelector("a")?.textContent).toBe("TOC");
 });
 
+it("renders standalone single-line triple ticks as a block and preserves inline code", () => {
+  const path = "%LOCALAPPDATA%\\Microsoft\\PowerToys";
+  const source = "```" + path + "```";
+  const { body } = parseWechat([source, "路径 " + source, "````text\n" + source + "\n````"].join("\n\n"), []);
+  expect([...body.querySelectorAll("pre > code")].map(node => node.textContent)).toEqual([path + "\n", source + "\n"]);
+  expect(body.querySelector("p > code")?.textContent).toBe(path);
+});
+
 it.each(wechatThemes)("preserves code spacing and isolates it from publisher text alignment in $label", async theme => {
   const code = 'sh -c "$(curl -fsSL https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh || wget -qO- https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh)"\n  printf "a  b\\n"\n\tprintf "<tag> & text"\n';
   const markdown = `正文与 \`inline\`。\n\n\`\`\`shell\n${code}\`\`\``;

@@ -5,8 +5,26 @@ import createDOMPurify from "dompurify";
 import { renderCallouts } from "./callouts";
 import { renderToc } from "./toc";
 
+// A whole paragraph wrapped in three backticks is the editor's single-line block shortcut.
+export const singleLineCodeFence = /^```([^`\r\n]+)```$/;
+
 export function createMarkdownParser() {
   const parser = new MarkdownIt({ html: true }).use(mark).use(renderCallouts).use(tasklist, { label: false }).use(renderToc);
+  parser.core.ruler.before("inline", "workbench_single_line_code", state => {
+    if (!state.src.includes("```")) return;
+    const { tokens } = state;
+    for (let i = 0; i < tokens.length; i++) {
+      const paragraph = tokens[i];
+      if (paragraph.type !== "paragraph_open" || paragraph.level !== 0) continue;
+      const match = singleLineCodeFence.exec(tokens[i + 1].content);
+      if (!match) continue;
+      const fence = new state.Token("fence", "code", 0);
+      fence.content = match[1] + "\n";
+      fence.map = paragraph.map;
+      fence.block = true;
+      tokens.splice(i, 3, fence);
+    }
+  });
   parser.core.ruler.before("task_list", "workbench_task_spacing", state => {
     state.tokens.forEach((token, index, tokens) => {
       if (token.type === "inline" && tokens[index - 1]?.type === "paragraph_open" && tokens[index - 2]?.type === "list_item_open") {

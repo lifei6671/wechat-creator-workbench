@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type Ref } from "react";
-import { defaultValueCtx, Editor, editorViewCtx, editorViewOptionsCtx, parserCtx, remarkCtx, rootCtx, serializerCtx } from "@milkdown/kit/core";
+import { defaultValueCtx, Editor, editorViewCtx, editorViewOptionsCtx, parserCtx, remarkCtx, remarkStringifyOptionsCtx, rootCtx, serializerCtx } from "@milkdown/kit/core";
 import { history } from "@milkdown/kit/plugin/history";
 import { codeBlockSchema } from "@milkdown/kit/preset/commonmark";
 import { gfm, tableSchema } from "@milkdown/kit/preset/gfm";
@@ -790,6 +790,19 @@ export function MarkdownEditor(props: Props) {
       .config(ctx => {
         ctx.set(rootCtx, element);
         ctx.set(defaultValueCtx, value);
+        ctx.update(remarkStringifyOptionsCtx, options => ({
+          ...options,
+          handlers: {
+            ...options.handlers,
+            text(node, parent, state, info) {
+              // Milkdown skips escaping text ending with whitespace, including literal ticks.
+              if (node.value.includes("`") || node.value.startsWith(" ") && info.after.startsWith("`")) {
+                return state.safe(node.value, { ...info, encode: [] });
+              }
+              return options.handlers!.text!(node, parent, state, info);
+            },
+          },
+        }));
         ctx.update(editorViewOptionsCtx, options => ({
           ...options,
           editable: () => !latest.current.readOnly,
